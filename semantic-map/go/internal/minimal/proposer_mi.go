@@ -381,9 +381,12 @@ func (p *MICorrelationProposer) ObserveProperty(r types.PropertyReading) error {
 		p.latestAt = at
 	}
 	// In id order: a fold can move the bar and emit a candidate, so the order of folds
-	// is observable, and map iteration would make it differ run to run.
+	// is observable, and map iteration would make it differ run to run. A fold can
+	// regroup and drop later pairs of id; those are skipped, not folded into a stray buffer.
 	for _, otherID := range sortedKeys(p.partners[id]) {
-		p.foldLocked(id, otherID)
+		if p.paired(id, otherID) {
+			p.foldLocked(id, otherID)
+		}
 	}
 	if p.roomLocked() {
 		p.admitAllLocked(id, at)

@@ -1913,3 +1913,30 @@ func TestAnnotateKeepsTheCandidateInTheQueue(t *testing.T) {
 		t.Errorf("annotated: %v review %+v; want pending, undecided and not applied", c.Status, c.Review)
 	}
 }
+
+// TestPairDroppedMidReadingIsNotFolded: a's reading folds a<->b first, which links the
+// group and makes b its representative, dropping a<->x. The rest of that reading's folds
+// must skip a<->x; folding it left a buffer with no slot, counted as a test.
+func TestPairDroppedMidReadingIsNotFolded(t *testing.T) {
+	p := minimal.NewMICorrelationProposer(coveredNone{}, 0.8, 5, 30, 15*time.Second)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 40; i++ {
+		at := t0.Add(time.Duration(i) * 10 * time.Second)
+		v := 0.1 + 0.08*float64(i%10)
+		for _, r := range []types.PropertyReading{
+			{ID: "x", Value: 0.5 + 0.4*math.Sin(float64(i)*1.7), Range: &[2]float64{0, 1}},
+			{ID: "b", Chart: "c", Value: v, Range: &[2]float64{0, 1}},
+			{ID: "a", Chart: "c", Value: v, Range: &[2]float64{0, 10}},
+		} {
+			r.At = at
+			_ = p.ObserveProperty(r)
+		}
+	}
+	d, _ := p.Discovery()
+	if len(d.Groups) != 1 || d.Groups[0].Representative != "b" {
+		t.Fatalf("groups %+v; want {a, b} represented by b", d.Groups)
+	}
+	if d.TestedPairs != 2 || d.PValuesTested != 1 {
+		t.Errorf("%d pairs, %d p-values tested; want 2 and 1 (b<->x): a<->x was dropped and must not be counted", d.TestedPairs, d.PValuesTested)
+	}
+}
