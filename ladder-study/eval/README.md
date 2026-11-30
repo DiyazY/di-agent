@@ -12,7 +12,8 @@ ladder-study/.venv/bin/python ladder-study/eval/harness.py \
   --predictions runs/gbt-seed0.jsonl \
   --out results/gbt-seed0.json [--items-out results/gbt-seed0.items.jsonl] \
   [--snapshots ladder-study/data/snapshots] [--gate-bin path/to/labelgen] [--level full] [--allow-heldout] \
-  [--reweight '{"plain": 0.5, "shared_driver": 0.2, "hidden_exact": 0.1, ...}' | --reweight weights.json]
+  [--reweight '{"plain": 0.5, "shared_driver": 0.2, "hidden_exact": 0.1, ...}' | --reweight weights.json] \
+  [--no-require-transcript] [--no-redact]
 ```
 
 Metrics are reported per `(model_id, technique, seed)`, overall and per stratum. `--items-out` writes one scored row per item. Those rows are the input to the bootstraps in `stats.py`.
@@ -25,10 +26,11 @@ Metrics are reported per `(model_id, technique, seed)`, overall and per stratum.
 |---|---|
 | `metrics.py` | P(causal) and option mass, forced choice with orientation, macro-F1, ECE (15 equal-mass bins), Brier, grounded-correct, Explain tolerance, the correct-outcome table as data, utility, escalation rate, a mirror of `Reviewer.choose` and `Level.permits` |
 | `stats.py` | bootstrap engine with IID (paired), clustered (sessions → configurations) and hierarchical (seeds × scenarios, crossed) designs; one-sided percentile and basic bounds; percentile and re-centred p-values for "difference > margin", "difference < margin" and non-inferiority; seed-level paired t-interval with variance components; best-model selection inside the resample or on validation; Kendall τ-b with a one-sided permutation test; Holm |
-| `gate.py` | `gate_check(answer, snapshot_path)` → `GateResult(passed, violations)` by calling `labelgen gate -snapshot <path>` (answer JSON on stdin, `{"passed": bool, "violations": [...]}` on stdout, exit 0 either way). Raises `GateUnavailable` until Task 0.8 builds the subcommand. `FakeGate` is for tests. |
-| `harness.py` | join, score, aggregate, CLI |
+| `gate.py` | `gate_check(answer, snapshot_path, task=, candidate=, require=, transcript=, redact=)` → `GateResult(passed, violations)` by calling `labelgen gate -snapshot <path>` with the matching flags (answer JSON on stdin, `{"passed": bool, "violations": [...]}` on stdout, exit 0 either way). Raises `GateUnavailable` when the binary is missing. `FakeGate` is for tests. |
+| `harness.py` | join, score, aggregate, CLI; `grounded_reward(pred, rec, gate)`, the RL reward of one tier-2 episode |
 | `SCHEMA.md` | dataset, prediction and items-out record schemas |
-| `testdata/labelgen/` | real labelgen records and snapshots for the integration test |
+| `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
+| `testdata/labelgen/` | real labelgen records and snapshots for the integration tests |
 
 ## Definitions
 
@@ -41,15 +43,71 @@ Metrics are reported per `(model_id, technique, seed)`, overall and per stratum.
   - Bin b holds the items with e_{b−1} < p ≤ e_b. An item equal to an edge goes to the lower bin, so items sharing a value always share a bin.
   - The bins depend only on the multiset of values, so permuting the input never changes ECE. With distinct values the bin sizes differ by at most 1. Ties make bins unequal, and coinciding edges leave empty bins, which are dropped (all values equal gives one bin).
   - ECE = Σ (n_b/N)·|ȳ_b − p̄_b|.
-- **Grounded-correct (tier 2):** the gate passed **and** the forced choice is correct. For Explain: the gate passed **and** |answer − truth| ≤ tolerance (exact equality for non-numeric answers).
+- **Tier-2 review decision:** the gated answer's `suggested_action`, with its `from` for an undirected confirm (a directed confirm runs from the candidate's `from`), scored under the correct-outcome table: a confirm is correct iff the pair it asserts is causal, a reject iff the candidate is not causal, a defer (or a missing or unknown action) never. The p-fields are optional for tier 2 and only reported (`brier`, `n_with_probabilities`); they decide nothing, so the decision scored is the one whose citations the gate checked.
+- **Grounded-correct (tier 2):** the gate passed **and** the decision is correct. For Explain: the gate passed **and** |answer − truth| ≤ tolerance (exact equality for non-numeric answers). `tier2_review` and `tier2_explain` are reported apart; `tier2_pooled` weighs them by the fixed `TIER2_POOL_WEIGHTS` (½, ½), so it does not move with the task mix. Which figure is the H2 endpoint is a pre-registration decision.
+- **Majority baseline (tier 2):** what a constant answer would score per task type: for review, the best of a constant reject, confirm from the `from` end and confirm from the `to` end (`majority_baseline.by_decision`); for Explain, per template the share of its most common answer (numbers to three decimals) and their item-weighted mean. A constant policy cannot pass the gate, so this is the floor a model's decision or answer accuracy has to clear, not a grounded-correct rate.
 - **Utility:** +1 correct, −1 wrong, −0.3 defer/undecided, from `metrics.OUTCOME_TABLE`. A confirm is judged on the ordered pair it asserts. Under `--level`, an action the level does not permit counts as undecided.
 - **Escalation rate:** the share of ladder candidates with `tier_reached = 2`.
+
+## The gate: what it checks and what it cannot
+
+The tier-2 reasoner has no validator of its own (`autonomy.Chat` keeps its analysis as
+free text for the decision model). The gate is the Explain layer's deterministic
+citation validator, `explain.Validate`, applied to the citations a tier-2 answer
+carries, against the map rebuilt from the review moment's snapshot (the same rebuilt
+map `labelgen tools` serves), plus the rules below. Answer forms are in `SCHEMA.md`.
+
+The validator checks, per citation: that the id exists as its kind (property in the
+state model; edge, proposition, construct, peer); for an edge, which relationship is
+meant — by label, and by `from`/`to` whenever the label is shared (every discovered
+relationship is labelled `discovered`, every association `association`), which the
+citation must then give; a property's `value` and `confidence`, an edge's `ema_weight`,
+`established`, `effective`, `confidence` and `n_observations`, and a proposition's
+`effective`, each within 1e-3 of the map (absolute) — a cited 0 included, an omitted
+field not; that a retired relationship is cited with `deprecated: true` and a retired
+property not at all (as current state); that every `Pn` named in the analysis (review)
+or answer text (Explain) is cited; and a proposal's shape.
+
+The harness calls `labelgen gate` with the task's form (`-task`), the review's candidate
+(`-candidate`), the task's `gate_require` (`-require`, `-require-edge`), the episode's
+transcript (`-transcript`, `--require-transcript`, default on) and `-redact`, which adds:
+
+- **grounded:** at least one property or edge citation that states a number; a citation
+  that names an element and states nothing can be wrong only about its existence;
+- **required:** both ends of a review's candidate, and the element an Explain question
+  asks about, cited with their value (an edge with its ends and a number); the
+  validator then checks the number, so a required element passes only when the answer
+  states what the map holds;
+- **form:** a review answer's `suggested_action` is confirm, reject or defer and it has
+  no `answer`/`value`; an Explain answer has a `value` and no `analysis`,
+  `suggested_action` or `from` (so the proposition rule reads the text it should);
+- **decision:** an undirected confirm's `from` is one of the candidate's ends, a directed
+  confirm's is its `from` or empty — and the harness scores this decision, not separate
+  probability fields;
+- **tool use:** every cited element and every number cited for it appears in a response
+  of the episode's tool calls, which the gate replays against the snapshot itself (a
+  recorded response that differs is refused). A review rendering shows both ends'
+  values, so without this rule an answer copied from the prompt passes every other
+  rule having called nothing. A prediction without a `transcript` is an episode that
+  called nothing. The gate compares cited numbers with tool responses within
+  max(1e-3, 1e-3·|x|) (observation counts exactly); the validator's own 1e-3 absolute
+  against the map is unchanged and also applies;
+- no event citations (the validator only parses their timestamp).
+
+**Violations must never be fed back to a model** being trained or evaluated, redacted or
+not: they name what is wrong and can hand it the answer. The harness never writes them
+to its outputs; `-redact` (default here) keeps the map's values out of them for logs.
+
+It cannot check: numbers in the free text (only structured citations); whether the
+citations support the action beyond the required ends; and whether the action,
+orientation or Explain value is right — the harness scores those against the labels and
+`explain_truth`.
 
 ## Record schemas
 
 The record schemas are in [`SCHEMA.md`](SCHEMA.md): dataset record, prediction record and items-out record. labelgen's record is canonical. Predictions join on the dataset `id` (`<scenario key>/<candidate_id>`; `candidate_id` alone is not unique). Orientation keys are the record's `from`/`to` property ids. The dataset `seed` is the scenario seed (`scenario_seed` in items-out), kept apart from the prediction's model `seed`. `scenario` is the scenario unit for the hierarchical bootstrap. A record is tier-0 settled iff `tier0.settled`. `gen/split.py` makes the train/val/test files from a labelgen output directory.
 
-`testdata/labelgen/` is 28 tier-1 and 3 tier-0 records copied from real labelgen output of the realistic-name generator (training families only: the first scenarios of churn, confounded, lagged and linear at seeds 1000+ in `semantic-map/go/cmd/labelgen/testdata/scenarios`, seven tier-1 records per family taken round-robin over strata; including undirected pairs causal one way, candidate ids repeated across scenarios and seven strata), with their snapshots. `TestLabelgenFixture` runs `harness.evaluate` on them.
+`testdata/labelgen/` is 28 tier-1 and 3 tier-0 records copied from real labelgen output of the realistic-name generator (training families only: the first scenarios of churn, confounded, lagged and linear at seeds 1000+ in `semantic-map/go/cmd/labelgen/testdata/scenarios`, seven tier-1 records per family taken round-robin over strata; including undirected pairs causal one way, candidate ids repeated across scenarios and seven strata), with their snapshots (re-exported in the current format, with the `ontology` block the tool server and the gate read; the records are unchanged). `TestLabelgenFixture` runs `harness.evaluate` on them; `test_labelgen_integration.py` runs the real gate, the tool server and the tier-2 tasks on them.
 
 **Strata.** Every summary group reports its metrics per `stratum` (the dataset record's; see SCHEMA.md for how labelgen derives it), and `--reweight '<json>'` adds overall metrics reweighted to a target stratum mix next to the generated mix's, so a different case mix (say on the real testbed) does not masquerade as a ranking change.
 

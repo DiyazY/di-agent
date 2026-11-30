@@ -576,6 +576,24 @@ class TestGate(unittest.TestCase):
         with self.assertRaises(G.GateError):
             G.gate_check({}, self.snap, binary=bad)
 
+    def test_flags(self):
+        b = self._script('printf "%s\\n" "$@" > "$(dirname "$0")/args"; '
+                         'for a in "$@"; do case "$prev" in -transcript) cp "$a" "$(dirname "$0")/tr";; esac; prev="$a"; done; '
+                         'cat >/dev/null; echo \'{"passed": true, "violations": []}\'\n')
+        G.gate_check({}, self.snap, binary=b, task="review", candidate="a->b",
+                     require=[{"kind": "property", "id": "a"}, {"kind": "edge", "id": "discovered", "from": "a",
+                                                               "to": "b"}],
+                     transcript=[{"tool": "get_state"}], redact=True)
+        with open(os.path.join(os.path.dirname(b), "args")) as f:
+            args = f.read().split("\n")
+        for flag, val in (("-task", "review"), ("-candidate", "a->b"), ("-require", "a"),
+                          ("-require-edge", "a|b|discovered")):
+            self.assertEqual(args[args.index(flag) + 1], val)
+        self.assertIn("-redact", args)
+        with open(os.path.join(os.path.dirname(b), "tr")) as f:
+            self.assertEqual([json.loads(line) for line in f], [{"tool": "get_state"}])
+        self.assertFalse(os.path.exists(args[args.index("-transcript") + 1]))  # the temp file is removed
+
     def test_fake(self):
         f = G.FakeGate()
         self.assertTrue(f({"grounded": True}, "x").passed)
@@ -751,29 +769,107 @@ class TestHarness(unittest.TestCase):
 
     def test_tier2_and_explain_with_fake_gate(self):
         ds = H.load_dataset([self.write("data/tier2/val.jsonl", [
-            rec("s/t1", "causal", tier=2),
+            rec("s/t1", "causal", tier=2, gate_require=[{"kind": "property", "id": "x"}]),
             rec("s/t2", "spurious", tier=2),
-            rec("s/e1", "causal", task="explain", explain_truth=0.42, explain_tolerance=0.05),
+            rec("s/e1", "causal", task="explain", template="property_value", explain_truth=0.42,
+                explain_tolerance=0.05, gate_require=[{"kind": "property", "id": "x"}]),
         ])])
         base = {"model_id": "m", "seed": 0, "technique": "rl"}
         preds = [
-            dict(base, item_id="s/t1", p_confirm=0.9, p_reject=0.1, p_defer=0.0, answer={"grounded": True}),
-            dict(base, item_id="s/t2", p_confirm=0.1, p_reject=0.9, p_defer=0.0, answer={"grounded": False}),
+            dict(base, item_id="s/t1", p_confirm=0.9, p_reject=0.1, p_defer=0.0,
+                 answer={"grounded": True, "suggested_action": "confirm"}, transcript=[{"tool": "get_state"}]),
+            dict(base, item_id="s/t2", answer={"grounded": False, "suggested_action": "reject"}),
             dict(base, item_id="s/e1", answer={"grounded": True, "value": 0.45}),
         ]
         fake = G.FakeGate()
-        s, _ = H.evaluate(ds, preds, gate=fake)
+        s, items = H.evaluate(ds, preds, gate=fake)
         g = s["groups"][0]
         self.assertEqual(g["tier2_review"]["grounded_correct_rate"], 0.5)  # t2 correct but ungrounded
-        self.assertEqual(g["tier2_review"]["forced_choice_accuracy"], 1.0)
+        self.assertEqual(g["tier2_review"]["decision_accuracy"], 1.0)
+        self.assertEqual(g["tier2_review"]["actions"], {"confirm": 1, "reject": 1})
+        self.assertEqual(g["tier2_review"]["n_with_probabilities"], 1)
         self.assertEqual(g["tier2_explain"]["grounded_correct_rate"], 1.0)
-        self.assertAlmostEqual(g["tier2"]["grounded_correct_rate"], 2 / 3)
+        self.assertEqual(g["tier2_pooled"]["weights"], H.TIER2_POOL_WEIGHTS)
+        self.assertAlmostEqual(g["tier2_pooled"]["grounded_correct_rate"], 0.75)  # fixed 1:1, not 2/3
         self.assertTrue(all(c[1].endswith(os.path.join("snapshots", "snap1.json")) for c in fake.calls))
-        # a prediction can mark itself tier 2 on an ordinary candidate record
+        # the gate is called with the task's form, candidate, requirements, the
+        # transcript (an empty one when the prediction has none) and redaction
+        opts = {c[0].get("suggested_action", "explain"): o for c, o in zip(fake.calls, fake.options)}
+        self.assertEqual(opts["confirm"], {"task": "review", "candidate": "t1", "require": [{"kind": "property",
+                         "id": "x"}], "transcript": [{"tool": "get_state"}], "redact": True})
+        self.assertEqual(opts["reject"]["transcript"], [])
+        self.assertEqual((opts["explain"]["task"], opts["explain"]["candidate"]), ("explain", None))
+        fake2 = G.FakeGate()
+        H.evaluate(ds, preds, gate=fake2, require_transcript=False, redact=False)
+        self.assertIsNone(fake2.options[1]["transcript"])
+        self.assertFalse(fake2.options[1]["redact"])
+        # a prediction can mark itself tier 2 on an ordinary candidate record; the
+        # decision is the answer's, whatever the probabilities say
         ds1 = H.load_dataset([self.write("data/tier1/val.jsonl", [rec("s/c", "causal")])])
-        s, _ = H.evaluate(ds1, [dict(base, item_id="s/c", tier=2, p_causal=0.9, answer={"grounded": True})],
+        s, _ = H.evaluate(ds1, [dict(base, item_id="s/c", tier=2, p_causal=0.9,
+                                     answer={"grounded": True, "suggested_action": "reject"})],
                           gate=fake, snapshots=os.path.join(self.root, "data", "snapshots"))
-        self.assertEqual(s["groups"][0]["tier2_review"]["grounded_correct_rate"], 1.0)
+        self.assertEqual(s["groups"][0]["tier2_review"]["grounded_correct_rate"], 0.0)
+
+    def test_tier2_review_decision_from_the_answer(self):
+        ds = H.load_dataset([self.write("data/tier2/val.jsonl", [
+            rec("s/u1", "spurious", tier=2, undirected=True, label_reverse="causal"),
+            rec("s/u2", "spurious", tier=2, undirected=True, label_reverse="causal"),
+            rec("s/u3", "spurious", tier=2, undirected=True, label_reverse="causal"),
+            rec("s/d1", "causal", tier=2),
+            rec("s/d2", "confounded", tier=2),
+            rec("s/d3", "confounded", tier=2),
+            rec("s/d4", "causal", tier=2),
+        ])])
+        base = {"model_id": "m", "seed": 0}
+        ans = {"s/u1": {"suggested_action": "confirm", "from": "y"},   # y -> x is causal: correct
+               "s/u2": {"suggested_action": "confirm", "from": "x"},   # x -> y is spurious: wrong
+               "s/u3": {"suggested_action": "confirm"},                # no end: wrong
+               "s/d1": "```json\n{\"suggested_action\": \"confirm\", \"grounded\": true}\n```",  # fenced text
+               "s/d2": {"suggested_action": "reject"},                 # correct
+               "s/d3": {"suggested_action": "defer"},                  # never correct
+               "s/d4": {"suggested_action": "banana"}}                 # undecided: wrong
+        preds = [dict(base, item_id=k, answer=dict(v, grounded=True) if isinstance(v, dict) else v)
+                 for k, v in ans.items()]
+        s, items = H.evaluate(ds, preds, gate=G.FakeGate())
+        got = {r["item_id"]: r["correct"] for r in items}
+        self.assertEqual(got, {"s/u1": True, "s/u2": False, "s/u3": False, "s/d1": True, "s/d2": True,
+                               "s/d3": False, "s/d4": False})
+        rv = s["groups"][0]["tier2_review"]
+        self.assertEqual(rv["actions"], {"confirm": 4, "defer": 1, "reject": 1, "undecided": 1})
+        # majority baseline: the undirected candidates are causal one way round, so a
+        # constant reject is right on d2 and d3 only; a constant confirm from the "to"
+        # end on the three undirected ones and, from the only end there is, on d1 and d4
+        self.assertEqual(rv["majority_baseline"]["by_decision"]["reject"], 2 / 7)
+        self.assertEqual(rv["majority_baseline"]["by_decision"]["confirm_from"], 2 / 7)
+        self.assertEqual(rv["majority_baseline"]["by_decision"]["confirm_to"], 5 / 7)
+        self.assertEqual(rv["majority_baseline"]["decision"], "confirm_to")
+
+    def test_explain_majority_baseline(self):
+        recs = [rec(f"s/e{i}", "causal", task="explain", template="subject_count", explain_truth=t,
+                    explain_tolerance=0) for i, t in enumerate([4, 4, 4, 5])]
+        recs += [rec(f"s/v{i}", "causal", task="explain", template="property_value", explain_truth=t,
+                     explain_tolerance=0.001) for i, t in enumerate([0.1, 0.2])]
+        ds = H.load_dataset([self.write("data/tier2/val.jsonl", recs)])
+        preds = [{"item_id": r["id"], "model_id": "m", "seed": 0, "answer": {"grounded": True, "value": 4}}
+                 for r in recs]
+        s, _ = H.evaluate(ds, preds, gate=G.FakeGate())
+        ex = s["groups"][0]["tier2_explain"]
+        self.assertEqual(ex["by_template"]["subject_count"]["majority_baseline"], {"accuracy": 0.75, "answer": 4})
+        self.assertEqual(ex["by_template"]["property_value"]["majority_baseline"]["accuracy"], 0.5)
+        self.assertAlmostEqual(ex["majority_baseline"]["accuracy"], (3 + 1) / 6)
+        self.assertEqual(ex["grounded_correct_rate"], 0.5)
+
+    def test_grounded_reward(self):
+        ds = H.load_dataset([self.write("data/tier2/val.jsonl", [rec("s/t1", "causal", tier=2)])])
+        r = ds["s/t1"]
+        p = {"item_id": "s/t1", "model_id": "m", "seed": 0, "answer": {"grounded": True, "suggested_action": "confirm"}}
+        fake = G.FakeGate()
+        self.assertEqual(H.grounded_reward(p, r, fake), 1.0)
+        self.assertEqual(fake.options[-1]["transcript"], [])
+        self.assertTrue(fake.options[-1]["redact"])
+        self.assertEqual(H.grounded_reward(dict(p, answer={"grounded": False, "suggested_action": "confirm"}), r,
+                                           fake), 0.0)
 
     def test_ladder(self):
         ds = H.load_dataset([self.write("data/ladder/val.jsonl", [
@@ -995,6 +1091,7 @@ class TestLabelgenFixture(unittest.TestCase):
         k = next(iter(ds1))
         s, _ = H.evaluate(ds1, [{"item_id": k, "model_id": "m", "seed": 0, "tier": 2, "p_causal": 0.5,
                                  "answer": {}}], gate=fake)
+        self.assertEqual(s["groups"][0]["tier2_review"]["actions"], {"undecided": 1})
         self.assertEqual(s["groups"][0]["tier2_review"]["gate_pass_rate"], 1.0)
 
 

@@ -270,6 +270,46 @@ python3 ladder-study/gen/split.py --in <labelgen out> --out ladder-study/data/sp
   counted. Lines are copied verbatim. A path component starting with `real`, or a
   record with `source: "real"`, is refused: the real set is held out whole.
 
+## Tier-2 tasks
+
+`tier2_tasks.py` builds the tier-2 task set from the same labelgen output directory.
+Standard library only.
+
+```bash
+python3 ladder-study/gen/tier2_tasks.py --in <labelgen out> --out ladder-study/data [--seed 0] [--val-fraction 0.05] \
+    [--cap 5000,250,500] [--ratio 1:1]
+#   <out>/tier2/{train,val,test}.jsonl   <out>/tier2/tier2.json (counts, also on stdout)
+```
+
+- **Review tasks**: one per labelled tier-1 record (`id = <tier-1 id>/review`). The
+  model reads the record's `rendering`, calls the snapshot's review tools
+  (`labelgen tools -registry review`) and answers confirm / reject / defer, with the
+  end it runs from for an undirected confirm; the harness scores that gated answer.
+- **Explain questions**: one per template per review moment, from six templates
+  (`property_value`, `property_status`, `relationship_sign`,
+  `relationship_strength`, `subject_count`, `neighbour_max_r`) whose answers are
+  computed from the snapshot, each with a tolerance (1e-3 for numbers, the validator's
+  `Epsilon`; exact otherwise). A question names what it asks about and never the
+  answer (checked as it is built); the truth is read from the fields the tools print,
+  and an integration test reads every truth back through `labelgen tools`.
+  `relationship_sign` and `property_status` are balanced 50/50 by answer class (a
+  negative relationship, a quiet property, wherever a moment has one; common-class
+  items dropped until no class has more than half), and the build fails if any template
+  with 10 or more items has a majority answer above 60% of the batch; `tier2.json`
+  carries the table (`answer_balance`).
+- **Gate requirements**: every task carries `gate_require`, what its answer must cite
+  with a number (a review: both ends; an Explain question: what it asks about). The
+  harness passes it to `labelgen gate`; it is never a model input.
+- **Split**: `split.py`'s assignment, recomputed from the same input, seed and
+  validation fraction, so each scenario's tier-2 tasks land in the set its tier-1
+  records do; the held-out families go to test only.
+- **Mix**: `--cap TRAIN,VAL,TEST` (the plan's 5 000 / 250 / 500) caps each split at
+  review : Explain = `--ratio` (default 1:1), cutting the other kind when one is short
+  so the ratio holds; `tier2.json` records per split what was wanted, available and
+  taken (`mix`). Without `--cap` every task is kept.
+
+Record fields are in `eval/SCHEMA.md` (*Tier-2 task record*).
+
 ## Commands
 
 ```bash

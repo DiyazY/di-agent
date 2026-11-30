@@ -11,6 +11,20 @@ and items-out record schemas are in SCHEMA.md (labelgen's record is canonical:
 predictions join on the dataset ``id``); README.md gives the plan section each
 metric comes from.
 
+Tier 2. A review task is scored from its gated answer: the answer's
+``suggested_action`` and, for an undirected confirm, its ``from`` (the decision the
+gate checked), under the correct-outcome table -- a confirm is correct when the pair it
+asserts is causal, a reject when the candidate is not, a defer never. ``p_confirm`` /
+``p_reject`` / ``p_defer`` are optional there and only reported (calibration). The
+gate is called with the task's form, candidate and ``gate_require``, redacted, and --
+by default, ``--require-transcript`` -- with the episode's tool calls (the
+prediction's ``transcript``): an answer whose citations no tool response of the
+episode showed fails, which is what makes the rendering's values uncopyable. The
+summary reports ``tier2_review`` and ``tier2_explain`` apart, each with the
+majority-class baseline a constant answer per task type would score, and a
+fixed-weight pooled figure (``TIER2_POOL_WEIGHTS``) that does not move with the task
+mix. Violations are never written to the outputs: they must not reach a model.
+
 Held-out rule (plan, Task 0.11): until pre-registration no model is evaluated on
 the ``saturation`` or ``twin`` families or on the real set. The harness refuses,
 with a hard error, any dataset file under a path component starting with
@@ -36,6 +50,12 @@ import metrics as M  # noqa: E402
 from gate import GateResult, GateUnavailable, LabelgenGate  # noqa: E402
 
 HELDOUT_FAMILIES = frozenset({"saturation", "twin"})
+
+# The pooled tier-2 figure weighs review and Explain by these fixed shares, so it does
+# not move with the task mix. Which figure is the H2 endpoint is a pre-registration
+# decision, not this harness's.
+TIER2_POOL_WEIGHTS = {"review": 0.5, "explain": 0.5}
+REVIEW_ACTIONS = (M.CONFIRM, M.REJECT, M.DEFER)
 
 
 class HeldOutError(RuntimeError):
@@ -147,7 +167,32 @@ def _labels(rec: dict) -> tuple[str, Optional[str], bool]:
     return label, rev, undirected
 
 
-def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str], level: str) -> dict:
+def parse_answer(answer) -> Optional[dict]:
+    """A tier-2 answer as a dict: as given, or decoded from the model's text (a code
+    fence or prose around the object is tolerated, as the gate tolerates it). None when
+    there is no JSON object."""
+    if isinstance(answer, dict):
+        return answer
+    if not isinstance(answer, str):
+        return None
+    i, j = answer.find("{"), answer.rfind("}")
+    if i < 0 or j <= i:
+        return None
+    try:
+        out = json.loads(answer[i:j + 1])
+    except json.JSONDecodeError:
+        return None
+    return out if isinstance(out, dict) else None
+
+
+def answer_key(truth):
+    """An Explain answer as the majority baseline compares it (gen/tier2_tasks.py's
+    answer_key): numbers to three decimals, anything else as is."""
+    return round(truth, 3) if isinstance(truth, float) else truth
+
+
+def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str], level: str,
+               require_transcript: bool = True, redact: bool = True) -> dict:
     label, rev, undirected = _labels(rec)
     from_id, to_id = rec["from"], rec["to"]
     row = {"item_id": pred["item_id"], "candidate_id": rec["candidate_id"], "family": rec["family"],
@@ -171,10 +216,12 @@ def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optio
     tier = int(pred.get("tier", rec.get("tier", 1)))
     task = rec.get("task", "review")
     if task == "explain":
-        g = _gate(pred, rec, gate, snapshots)
-        val = (pred.get("answer") or {}).get("value") if isinstance(pred.get("answer"), dict) else None
+        g = _gate(pred, rec, gate, snapshots, require_transcript, redact)
+        ans = parse_answer(pred.get("answer"))
+        val = ans.get("value") if ans else None
         ok = M.explain_correct(val, rec["explain_truth"], rec.get("explain_tolerance", 0.0))
-        row.update(kind="explain", gate_passed=g.passed, correct=ok, grounded_correct=M.grounded_correct(g.passed, ok))
+        row.update(kind="explain", template=rec.get("template"), answer_key=answer_key(rec["explain_truth"]),
+                   gate_passed=g.passed, correct=ok, grounded_correct=M.grounded_correct(g.passed, ok))
         return row
 
     if t0 is not None:
@@ -182,6 +229,8 @@ def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optio
                         "tier-2 sets")
     if tier not in (1, 2):
         raise DataError(f"{pred['item_id']}: tier must be 1 or 2, got {tier}")
+    if tier == 2:
+        return _score_tier2_review(pred, rec, row, gate, snapshots, require_transcript, redact)
     prob = _prob(pred, undirected)
     orientation = pred.get("orientation")
     fc = M.forced_choice(prob, label, rev, undirected, orientation, from_id, to_id)
@@ -189,16 +238,47 @@ def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optio
                low_mass=prob.low_mass, defined=prob.defined, confirm=fc.confirm, end=fc.end,
                correct=fc.correct, y_true=fc.y_true, y_pred=fc.y_pred,
                wrong_orientation=bool(prob.valid and fc.confirm and undirected and not fc.correct and fc.y_true == 1),
-               no_orientation=bool(prob.valid and fc.confirm and undirected and not orientation))
-    if tier == 1:
-        row["kind"] = "tier1"
-    else:
-        g = _gate(pred, rec, gate, snapshots)
-        row.update(kind="tier2", gate_passed=g.passed, grounded_correct=M.grounded_correct(g.passed, fc.correct))
+               no_orientation=bool(prob.valid and fc.confirm and undirected and not orientation),
+               kind="tier1")
     return row
 
 
-def _gate(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str]) -> GateResult:
+def _score_tier2_review(pred, rec, row, gate, snapshots, require_transcript, redact) -> dict:
+    """A tier-2 review scored from its gated answer: the action and, for a confirm, the
+    end it runs from (directed: the candidate's from). The p-fields, if given, are
+    reported for calibration and decide nothing."""
+    label, rev, undirected = _labels(rec)
+    from_id, to_id = rec["from"], rec["to"]
+    g = _gate(pred, rec, gate, snapshots, require_transcript, redact)
+    ans = parse_answer(pred.get("answer")) or {}
+    action = ans.get("suggested_action")
+    if action not in REVIEW_ACTIONS:
+        action = M.UNDECIDED
+    end = None
+    if action == M.CONFIRM:
+        end = ans.get("from") if undirected else from_id
+    outcome = M.ladder_outcome(label, rev, undirected, action, end, from_id, to_id)
+    correct = outcome == M.CORRECT
+    y_true = int(row["label"] == M.CAUSAL)
+    # What each constant decision would have scored here: the majority baseline. A
+    # directed candidate has one confirm, from its from, so "confirm from the to end"
+    # is that confirm there.
+    const = {"reject": M.ladder_outcome(label, rev, undirected, M.REJECT) == M.CORRECT,
+             "confirm_from": M.ladder_outcome(label, rev, undirected, M.CONFIRM, from_id, from_id, to_id) == M.CORRECT}
+    const["confirm_to"] = (M.ladder_outcome(label, rev, undirected, M.CONFIRM, to_id, from_id, to_id) == M.CORRECT
+                           if undirected else const["confirm_from"])
+    row.update(kind="tier2", action=action, end=end, outcome=outcome, confirm=action == M.CONFIRM,
+               correct=correct, y_true=y_true, y_pred=y_true if correct else 1 - y_true, constant_correct=const,
+               gate_passed=g.passed, grounded_correct=M.grounded_correct(g.passed, correct))
+    if any(k in pred for k in ("p_causal", "p_confirm")):
+        prob = _prob(pred, undirected)
+        row.update(p_causal=prob.p_causal, option_mass=prob.option_mass, low_mass=prob.low_mass,
+                   defined=prob.defined)
+    return row
+
+
+def _gate(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str],
+          require_transcript: bool = True, redact: bool = True) -> GateResult:
     if gate is None:
         raise DataError("tier-2 items need a gate")
     if "answer" not in pred:
@@ -208,7 +288,23 @@ def _gate(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[s
         raise DataError(f"tier-2 item {pred['item_id']} has no snapshot_id")
     base = snapshots or str(Path(rec["_file"]).resolve().parent.parent / "snapshots")
     path = os.path.join(base, sid if str(sid).endswith(".json") else f"{sid}.json")
-    return gate(pred["answer"], path)
+    task = rec.get("task", "review")
+    transcript = pred.get("transcript")
+    if transcript is None and require_transcript:
+        transcript = []  # no transcript: an episode that called nothing
+    return gate(pred["answer"], path, task=task, candidate=rec["candidate_id"] if task == "review" else None,
+                require=rec.get("gate_require") or (), transcript=transcript, redact=redact)
+
+
+def grounded_reward(pred: dict, rec: dict, gate: Callable, snapshots: Optional[str] = None,
+                    require_transcript: bool = True) -> float:
+    """The RL reward of one tier-2 episode: 1.0 when the item is grounded-correct
+    (redacted gate, transcript required by default), else 0.0. The gate's violations
+    are not returned: they must never be fed back to the model."""
+    row = score_item(pred, rec, gate, snapshots, "full", require_transcript=require_transcript, redact=True)
+    if row["kind"] not in ("tier2", "explain"):
+        raise DataError(f"{pred.get('item_id')}: not a tier-2 item")
+    return 1.0 if row["grounded_correct"] else 0.0
 
 
 # --- aggregation ----------------------------------------------------------------------
@@ -279,6 +375,47 @@ def summarise_reweighted(rows: list[dict], target: dict) -> dict:
     return out
 
 
+def summarise_tier2_review(t2: list[dict]) -> dict:
+    n = len(t2)
+    const = {k: sum(r["constant_correct"].get(k, False) for r in t2) / n
+             for k in ("reject", "confirm_from", "confirm_to")}
+    best = max(const, key=const.get)
+    block = {"n": n, "grounded_correct_rate": sum(r["grounded_correct"] for r in t2) / n,
+             "gate_pass_rate": sum(r["gate_passed"] for r in t2) / n,
+             "decision_accuracy": sum(r["correct"] for r in t2) / n,
+             "actions": dict(sorted(Counter(r["action"] for r in t2).items())),
+             "majority_baseline": {"accuracy": const[best], "decision": best, "by_decision": const}}
+    withp = [r for r in t2 if "p_causal" in r]
+    block["n_with_probabilities"] = len(withp)
+    if withp:
+        block["brier"] = M.brier([r["p_causal"] for r in withp], [r["y_true"] for r in withp])
+        block["n_low_option_mass"] = sum(r["low_mass"] for r in withp)
+    return block
+
+
+def _majority(keys: list) -> tuple[float, object]:
+    top, k = Counter(map(json.dumps, keys)).most_common(1)[0]
+    return k / len(keys), json.loads(top)
+
+
+def summarise_tier2_explain(ex: list[dict]) -> dict:
+    n = len(ex)
+    by_t: dict = {}
+    hits = 0
+    for tpl in sorted({str(r.get("template")) for r in ex}):
+        rs = [r for r in ex if str(r.get("template")) == tpl]
+        share, top = _majority([r["answer_key"] for r in rs])
+        hits += share * len(rs)
+        by_t[tpl] = {"n": len(rs), "grounded_correct_rate": sum(r["grounded_correct"] for r in rs) / len(rs),
+                     "answer_accuracy": sum(r["correct"] for r in rs) / len(rs),
+                     "majority_baseline": {"accuracy": share, "answer": top}}
+    return {"n": n, "grounded_correct_rate": sum(r["grounded_correct"] for r in ex) / n,
+            "gate_pass_rate": sum(r["gate_passed"] for r in ex) / n,
+            "answer_accuracy": sum(r["correct"] for r in ex) / n,
+            # The constant answer per template (the template is in the question).
+            "majority_baseline": {"accuracy": hits / n}, "by_template": by_t}
+
+
 def summarise(rows: list[dict], preds: list[dict], level: str, reweight: Optional[dict] = None) -> dict:
     out: dict = {"n": len(rows), "families": dict(Counter(r["family"] for r in rows)),
                  "n_scenarios": len({r["scenario"] for r in rows})}
@@ -297,23 +434,17 @@ def summarise(rows: list[dict], preds: list[dict], level: str, reweight: Optiona
         }
     t2 = [r for r in rows if r["kind"] == "tier2"]
     if t2:
-        out["tier2_review"] = {
-            "n": len(t2), "grounded_correct_rate": M.grounded_correct_rate([r["gate_passed"] for r in t2],
-                                                                           [r["correct"] for r in t2]),
-            "gate_pass_rate": sum(r["gate_passed"] for r in t2) / len(t2),
-            "forced_choice_accuracy": sum(r["correct"] for r in t2) / len(t2),
-            "n_low_option_mass": sum(r["low_mass"] for r in t2),
-        }
+        out["tier2_review"] = summarise_tier2_review(t2)
     ex = [r for r in rows if r["kind"] == "explain"]
     if ex:
-        out["tier2_explain"] = {
-            "n": len(ex), "grounded_correct_rate": sum(r["grounded_correct"] for r in ex) / len(ex),
-            "gate_pass_rate": sum(r["gate_passed"] for r in ex) / len(ex),
-            "answer_accuracy": sum(r["correct"] for r in ex) / len(ex),
-        }
-    if t2 or ex:
-        both = t2 + ex
-        out["tier2"] = {"n": len(both), "grounded_correct_rate": sum(r["grounded_correct"] for r in both) / len(both)}
+        out["tier2_explain"] = summarise_tier2_explain(ex)
+    if t2 and ex:
+        w = TIER2_POOL_WEIGHTS
+        out["tier2_pooled"] = {
+            "weights": dict(w), "n_review": len(t2), "n_explain": len(ex),
+            "grounded_correct_rate": (w["review"] * out["tier2_review"]["grounded_correct_rate"]
+                                      + w["explain"] * out["tier2_explain"]["grounded_correct_rate"])
+                                     / (w["review"] + w["explain"])}
     ld = [r for r in rows if r["kind"] == "ladder"]
     if ld:
         out["ladder"] = {
@@ -335,7 +466,8 @@ def summarise(rows: list[dict], preds: list[dict], level: str, reweight: Optiona
 
 def evaluate(dataset: dict[str, dict], predictions: list[dict], gate: Optional[Callable] = None,
              snapshots: Optional[str] = None, level: str = "full", allow_heldout: bool = False,
-             reweight: Optional[dict] = None) -> tuple[dict, list]:
+             reweight: Optional[dict] = None, require_transcript: bool = True,
+             redact: bool = True) -> tuple[dict, list]:
     if level not in M.LEVELS:
         raise DataError(f"unknown level {level!r}")
     joined, seen = [], set()
@@ -361,14 +493,15 @@ def evaluate(dataset: dict[str, dict], predictions: list[dict], gate: Optional[C
     groups: dict = defaultdict(lambda: ([], []))
     items = []
     for p, rec in joined:
-        row = score_item(p, rec, gate, snapshots, level)
+        row = score_item(p, rec, gate, snapshots, level, require_transcript, redact)
         row.update(model_id=p["model_id"], technique=p.get("technique"), seed=p["seed"])
         g = groups[(p["model_id"], p.get("technique"), p["seed"])]
         g[0].append(row)
         g[1].append(p)
         items.append(row)
     summary = {"min_option_mass": M.MIN_OPTION_MASS, "level": level, "thresholds": M.DEFAULT_THRESHOLDS,
-               "allow_heldout": allow_heldout, "groups": []}
+               "allow_heldout": allow_heldout, "require_transcript": require_transcript, "redact": redact,
+               "groups": []}
     if reweight is not None:
         summary["reweight_target"] = dict(sorted(reweight.items()))
     for (model, tech, seed), (rows, preds) in sorted(groups.items(), key=lambda kv: tuple(map(str, kv[0]))):
@@ -407,12 +540,17 @@ def main(argv=None) -> int:
                     help="permit saturation/twin families and the real set (only after pre-registration)")
     ap.add_argument("--reweight", help="target stratum weights, as a JSON object or a JSON file: adds overall "
                                        "metrics reweighted to that stratum mix (see SCHEMA.md)")
+    ap.add_argument("--require-transcript", action=argparse.BooleanOptionalAction, default=True,
+                    help="tier 2: gate each answer against its episode's tool calls (the prediction's "
+                         "`transcript`); an answer without one fails (default on)")
+    ap.add_argument("--redact", action=argparse.BooleanOptionalAction, default=True,
+                    help="tier 2: keep the map's values out of the gate's violations (default on)")
     a = ap.parse_args(argv)
     try:
         reweight = load_reweight(a.reweight) if a.reweight else None
         ds = load_dataset(a.dataset, a.allow_heldout)
         summary, items = evaluate(ds, read_jsonl(a.predictions), LabelgenGate(a.gate_bin), a.snapshots,
-                                  a.level, a.allow_heldout, reweight)
+                                  a.level, a.allow_heldout, reweight, a.require_transcript, a.redact)
     except (HeldOutError, DataError, GateUnavailable) as e:
         print(f"harness: {e}", file=sys.stderr)
         return 2

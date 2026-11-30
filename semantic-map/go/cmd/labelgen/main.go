@@ -27,9 +27,26 @@
 // so a scenario's name reaches the output only in the scenario and id fields.
 //
 // The same scenario files give byte-identical output.
+//
+// Replaying a review moment (toolserver.go, gate.go):
+//
+//	labelgen tools -snapshot <snapshot.json> [-registry review|explain] [-transcript <out.jsonl>]
+//	labelgen tools -schemas [-registry review|explain]
+//	labelgen gate -snapshot <snapshot.json> [-task review|explain] [-candidate <id>]
+//	              [-require <property>]... [-require-edge <from>|<to>|<label>]...
+//	              [-transcript <episode.jsonl>] [-redact]      # the answer JSON on stdin
+//
+// tools reads one tool call per line on stdin, {"tool": ..., "args": {...}} with an
+// optional "registry", and writes one line per call on stdout: the content the live
+// loop would put in the tool message, byte for byte; -transcript also appends each
+// answered call with its response to a file, the episode's transcript. -schemas
+// prints the tools a replayed model is offered. gate prints {"passed": bool,
+// "violations": [...]} and exits 0 whether or not the answer passed; a non-zero exit
+// is a fault in the call. gate.go lists the rules each flag turns on.
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -42,11 +59,147 @@ import (
 	"github.com/DiyazY/di-agent/pkg/domain"
 )
 
+const usage = `usage:
+  labelgen export -scenarios <dir-or-files> -out <dir> [-split-by-family] [-domain <path|none>] [-max-pairs N]
+  labelgen tools -snapshot <snapshot.json> [-registry review|explain] [-transcript <out.jsonl>]   (tool calls on stdin)
+  labelgen tools -schemas [-registry review|explain]
+  labelgen gate -snapshot <snapshot.json> [-task review|explain] [-candidate <id>] [-require <property>]...
+                [-require-edge <from>|<to>|<label>]... [-transcript <episode.jsonl>] [-redact]   (answer JSON on stdin)`
+
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "export" {
-		fmt.Fprintln(os.Stderr, "usage: labelgen export -scenarios <dir-or-files> -out <dir> [-split-by-family]")
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
+	// Times in the output are rendered in the local zone; UTC keeps the output the
+	// same wherever the command runs.
+	time.Local = time.UTC
+	switch os.Args[1] {
+	case "export":
+		export(os.Args[2:])
+	case "tools":
+		tools(os.Args[2:])
+	case "gate":
+		gate(os.Args[2:])
+	default:
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	}
+}
+
+func tools(args []string) {
+	fs := flag.NewFlagSet("tools", flag.ExitOnError)
+	snapshot := fs.String("snapshot", "", "snapshot file written by labelgen export")
+	registry := fs.String("registry", RegistryReview, "tool registry for calls that name none: review or explain")
+	schemas := fs.Bool("schemas", false, "print the tools a replayed model is offered, and exit")
+	transcript := fs.String("transcript", "", "also append every answered call, with its response, to this "+
+		"file: the episode's transcript for `labelgen gate -transcript`")
+	_ = fs.Parse(args)
+	log.SetOutput(io.Discard)
+	if *schemas {
+		out, err := ToolSchemas(*registry)
+		if err != nil {
+			fatal(err)
+		}
+		b, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Println(string(b))
+		return
+	}
+	if *snapshot == "" {
+		fs.Usage()
+		os.Exit(2)
+	}
+	if _, err := ToolSchemas(*registry); err != nil {
+		fatal(err)
+	}
+	s, err := LoadSnapshot(*snapshot)
+	if err != nil {
+		fatal(err)
+	}
+	var tw io.Writer
+	if *transcript != "" {
+		f, err := os.OpenFile(*transcript, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			fatal(err)
+		}
+		defer f.Close()
+		tw = f
+	}
+	if err := serveTools(s, *registry, os.Stdin, os.Stdout, tw); err != nil {
+		fatal(err)
+	}
+}
+
+// multiFlag is a repeatable string flag.
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+func gate(args []string) {
+	fs := flag.NewFlagSet("gate", flag.ExitOnError)
+	snapshot := fs.String("snapshot", "", "snapshot file written by labelgen export")
+	task := fs.String("task", "", "the answer form required: review or explain (empty: inferred)")
+	candidate := fs.String("candidate", "", "the reviewed candidate's id (review): its ends are required "+
+		"citations and a confirm's from is checked against them")
+	transcript := fs.String("transcript", "", "the episode's tool calls, as `labelgen tools -transcript` writes "+
+		"them: every cited element and number must appear in a response")
+	redactFlag := fs.Bool("redact", false, "keep the values the map holds out of the violations")
+	var reqProps, reqEdges multiFlag
+	fs.Var(&reqProps, "require", "a property the answer must cite with its value (repeatable)")
+	fs.Var(&reqEdges, "require-edge", "a relationship <from>|<to>|<label> the answer must cite with its ends "+
+		"and a number (repeatable)")
+	_ = fs.Parse(args)
+	log.SetOutput(io.Discard)
+	if *snapshot == "" || fs.NArg() > 0 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	opts := GateOptions{Task: *task, Candidate: *candidate, Redact: *redactFlag}
+	for _, id := range reqProps {
+		opts.Require = append(opts.Require, Requirement{Kind: "property", ID: id})
+	}
+	for _, e := range reqEdges {
+		req, err := ParseEdgeRequirement(e)
+		if err != nil {
+			fatal(err)
+		}
+		opts.Require = append(opts.Require, req)
+	}
+	if *transcript != "" {
+		f, err := os.Open(*transcript)
+		if err != nil {
+			fatal(err)
+		}
+		opts.Transcript, err = ReadTranscript(f)
+		f.Close()
+		if err != nil {
+			fatal(err)
+		}
+	}
+	s, err := LoadSnapshot(*snapshot)
+	if err != nil {
+		fatal(err)
+	}
+	answer, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fatal(err)
+	}
+	res, err := GateWith(s, string(answer), opts)
+	if err != nil {
+		fatal(err)
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Println(string(b))
+}
+
+func export(args []string) {
 	fs := flag.NewFlagSet("export", flag.ExitOnError)
 	scenarios := fs.String("scenarios", "", "scenario files or directories (searched recursively for *.json), comma-separated")
 	out := fs.String("out", "", "output directory")
@@ -55,13 +208,10 @@ func main() {
 	maxPairs := fs.Int("max-pairs", minimal.FallbackPairBudget,
 		"the proposer's pair budget; fixed rather than derived from this machine, so output does not depend on it")
 	verbose := fs.Bool("v", false, "keep the agent's own log lines (the proposer's, for one)")
-	_ = fs.Parse(os.Args[2:])
+	_ = fs.Parse(args)
 	if !*verbose {
 		log.SetOutput(io.Discard)
 	}
-	// Times in the output are rendered in the local zone; UTC keeps the output the
-	// same wherever the command runs.
-	time.Local = time.UTC
 	if *scenarios == "" || *out == "" {
 		fs.Usage()
 		os.Exit(2)

@@ -337,11 +337,24 @@ semantic-map/
     │   │                       candidate at its first review (Evidence, text-v2 rendering,
     │   │                       tier 0 outcome, label) to tier0/ and tier1/ JSONL, later
     │   │                       reviews and re-proposals to reviews/, plus map snapshots
-    │   │                       for tier-2 replay
-    │   ├── main.go             `labelgen export -scenarios <dirs|files> -out <dir> [-split-by-family]`
+    │   │                       for tier-2 replay; serves the read-only tools and the
+    │   │                       groundedness gate from a snapshot
+    │   ├── main.go             `labelgen export|tools|gate` (usage in the file comment)
     │   ├── export.go           Scenario run, capture decider, records, snapshots
+    │   ├── toolserver.go       SnapshotMap: the map rebuilt from a snapshot
+    │   │                       (statemap.Replica), serving the review tools and the
+    │   │                       Explain registry through their own code; `labelgen tools`
+    │   ├── gate.go             The Explain citation validator over a tier-2 answer's
+    │   │                       citations, against a snapshot, plus the study's rules
+    │   │                       (numeric grounding, required citations, answer form,
+    │   │                       decision binding, tool-use transcript); `labelgen gate`
     │   ├── export_test.go      confounded.json end to end; byte-identical runs over the
     │   │                       generated set; no family name in what a reviewer reads
+    │   ├── toolserver_test.go  every served tool, replayed vs live, byte for byte at every
+    │   │                       review moment; no study metadata in a response; read-only
+    │   ├── gate_test.go        grounded answers pass; fabricated, wrong-valued, bare, retired-
+    │   │                       as-live, uncited and event citations fail with a named
+    │   │                       violation; required ends, form, decision, transcript, redaction
     │   └── testdata/scenarios/ 30 scenarios from ladder-study/gen, a few per family
     │
     └── cmd/replay/             Parquet replay binary — drives the 225 Netdata
@@ -1302,6 +1315,8 @@ Property names are metric types (`[A-Za-z0-9._-]`); the runner addresses a subje
 See `scenarios/` for five seed scenario files to drive a `script` collector with a known ground truth: `linear` and `saturation` (single-subject couplings, one that extrapolates and one that saturates), `confounded` (one subject drives a node property while another merely co-varies with it — the map proposes both, because correlation alone cannot separate them), `decoupled` (a correlated subject plus an uncorrelated noise subject) and `churn` (a subject that departs and returns, exercising staleness and retirement).
 
 `go run ./cmd/labelgen export -scenarios ../scenarios -out /tmp/labels -split-by-family` exports every candidate those scenarios raise, at the review cycle that first reads it, with its ground-truth label from `scripted.Labels` and its `stratum` (`scripted.StratumOf`: `pod_pod`, `composition`, `identity`, `hidden_exact`, `hidden_other`, `alternative_driver`, `shared_driver` or `plain`, from the ends' `mechanism` tags and the label) for per-stratum evaluation: `tier0/` holds what the default rules settle, `tier1/` the rest, `reviews/` every later review of a candidate (`review_index`, and `reproposal` when it was forgotten and raised again since), `snapshots/` the map at each review moment. A candidate with an end the scenario does not emit has no label and is only counted. `summary.json` counts per family, tier, label and stratum; it and every record pin the domain spec (`-domain`, default: searched upward) by path and sha256. Scripted samples carry the constant source `system-script`, so a scenario's name or family never reaches a rendering. The same files give byte-identical output.
+
+A snapshot replays its review moment. `labelgen tools -snapshot <snapshots>/<id>.json [-registry review|explain]` reads one tool call per line on stdin, `{"tool": "get_property", "args": {"property": "cpu_utilization"}}` (`args` may also be the arguments text as a JSON string, as an OpenAI tool call carries it; an optional `"registry"` overrides the flag), and writes one line per call: the content the live loop would put in the tool message, byte for byte. The `review` registry is the tier-2 tools (`get_property`, `get_state`, `get_candidates`); `explain` is the Explain registry less `get_cost` (it journals a decision), `get_recommend` (it queries peers, then `get_cost`) and `get_history` (the journal's order and revisions follow map iteration, so it differs between runs), which answer with an error saying so. `labelgen tools -schemas [-registry …]` prints the tools a replayed model is offered. The map is rebuilt with `statemap.Replica` and the tools are the daemon's own, so a replay cannot drift from them; `get_candidates` lists by candidate id, live or replayed. `labelgen tools … -transcript <file>` also appends each answered call, with its response, to a JSONL file: the episode's transcript. `labelgen gate -snapshot <path> [-task review|explain] [-candidate <id>] [-require <property>]... [-require-edge <from>|<to>|<label>]... [-transcript <file>] [-redact]` reads a tier-2 answer on stdin and prints `{"passed": bool, "violations": [...]}` (exit 0 either way; non-zero is a fault in the call): the Explain citation validator applied to the answer's citations against the rebuilt map, plus the study's rules — at least one property or edge citation that states a number; each required element (`-require`, `-require-edge`; `-candidate` adds both ends of the reviewed candidate) cited with its value; the answer form `-task` names (a review answer's `suggested_action` is confirm, reject or defer; an Explain answer gives a `value` and no review field); an undirected confirm's `from` is one of the candidate's ends; with `-transcript`, every cited element and number shown by a response the gate obtains by replaying the episode's calls (a review rendering shows both ends' values, so without it an answer copied from the prompt passes having called nothing); and no event citations, which the validator does not look up. `-redact` keeps the map's values out of the violations, which must never be shown to a model. The record and answer formats are in `ladder-study/eval/SCHEMA.md`.
 
 **State model** — the properties this system exhibits, their lifecycle, and what this agent holds about other nodes.
 

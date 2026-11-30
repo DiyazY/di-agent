@@ -32,6 +32,11 @@ type Options struct {
 	Domain        *domain.Spec // nil: no domain model, as with domain.path none
 	DomainRef     DomainRef    // where Domain came from, recorded in the output
 	MaxPairs      int
+
+	// onSnapshot, when set, is called with the live map at each review moment a
+	// snapshot is taken, while the map is in the state the snapshot records. Tests
+	// use it to compare the live tools with the snapshot-backed ones.
+	onSnapshot func(sm *semmap.SemanticMap, id string, snap []byte)
 }
 
 // DomainRef pins the domain spec an export ran with: the resolved path ("none"
@@ -474,19 +479,22 @@ func runScenario(sf scenarioFile, opt Options) (*scenarioResult, error) {
 		}
 		// The first model call of a cycle comes after the rules have settled what they
 		// settle, and before any model's answer is recorded: the map tier 1 reads.
-		dec.onDecide = func() {
-			if snap == nil && snapErr == nil {
-				snap, snapErr = snapshotOf(sm, reviewer, sf, id, start, sec, cycle)
+		take := func() {
+			if snap != nil || snapErr != nil {
+				return
+			}
+			snap, snapErr = snapshotOf(sm, reviewer, sf, id, start, sec, cycle)
+			if snapErr == nil && opt.onSnapshot != nil {
+				opt.onSnapshot(sm, id, snap)
 			}
 		}
+		dec.onDecide = take
 		reviewer.Cycle(context.Background())
 		tap, dec.onDecide = nil, nil
 		if len(captured) == 0 && len(later) == 0 {
 			return nil
 		}
-		if snap == nil && snapErr == nil {
-			snap, snapErr = snapshotOf(sm, reviewer, sf, id, start, sec, cycle)
-		}
+		take()
 		if snapErr != nil {
 			return snapErr
 		}
@@ -636,6 +644,19 @@ type Snapshot struct {
 	Explanations map[string]string `json:"explanations"`
 	// Candidates is the proposer's whole history, which get_candidates filters.
 	Candidates []*types.CandidateEdge `json:"candidates"`
+	// Ontology is the domain model's vocabulary as the map reports it, which
+	// get_graph lists and the Explain validator checks construct and proposition
+	// citations against. Empty lists without a domain model.
+	Ontology *SnapshotOntology `json:"ontology"`
+}
+
+// SnapshotOntology is semmap's Constructs and Propositions at the review moment.
+// Propositions are as the map reports them, with the strength in force and the
+// retirement overlaid from the state model. The overlay is idempotent, so a replay
+// that overlays them again from the same relationships reports the same.
+type SnapshotOntology struct {
+	Constructs   []*types.Construct   `json:"constructs"`
+	Propositions []*types.Proposition `json:"propositions"`
 }
 
 // StateResponse is GET /state's body (agentmain's stateResponse).
@@ -649,7 +670,12 @@ type StateResponse struct {
 // GET /state would not be: pace_since, which the state model stamps from the wall
 // clock when it is built, is the scenario's start (the pace never changes here); and
 // the candidate history is sorted by id, where the proposer keeps emission order, so
-// a snapshot reads the same whatever order one reading raised its candidates in.
+// a snapshot reads the same whatever order one reading raised its candidates in
+// (get_candidates sorts by id too, live or replayed).
+//
+// The peer registry is not recorded: labelgen registers no peers, and a snapshot of
+// a map that had some is refused rather than replayed with an empty registry. Nor is
+// the journal, which get_history reads (see notServed in toolserver.go).
 func snapshotOf(sm *semmap.SemanticMap, r *autonomy.Reviewer, sf scenarioFile, id string, start time.Time,
 	sec, cycle int) ([]byte, error) {
 	st := sm.State()
@@ -677,6 +703,22 @@ func snapshotOf(sm *semmap.SemanticMap, r *autonomy.Reviewer, sf scenarioFile, i
 		return nil, err
 	}
 	sort.SliceStable(s.Candidates, func(i, j int) bool { return s.Candidates[i].CandidateID < s.Candidates[j].CandidateID })
+	s.Ontology = &SnapshotOntology{Constructs: []*types.Construct{}, Propositions: []*types.Proposition{}}
+	cs, err := sm.Constructs()
+	if err != nil {
+		return nil, err
+	}
+	ps, err := sm.Propositions()
+	if err != nil {
+		return nil, err
+	}
+	s.Ontology.Constructs = append(s.Ontology.Constructs, cs...)
+	s.Ontology.Propositions = append(s.Ontology.Propositions, ps...)
+	if list, err := sm.Peers().List(); err != nil {
+		return nil, err
+	} else if len(list) > 0 {
+		return nil, fmt.Errorf("the map has %d peers, which a snapshot does not record", len(list))
+	}
 	b, err := json.Marshal(s)
 	if err != nil {
 		return nil, err

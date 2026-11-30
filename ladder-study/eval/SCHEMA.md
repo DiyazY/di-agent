@@ -55,12 +55,157 @@ orders). The first rule that holds decides:
 A scenario without mechanism tags (hand-written) never yields `hidden_*` or
 `alternative_driver`.
 
-**Extensions not yet produced by labelgen** (tier-2 tasks, real set). Each one is
-optional:
+**Extensions.** Each one is optional:
 
-- `tier` (1 or 2, default 1);
-- `task` (`review` or `explain`) with `explain_truth` and `explain_tolerance`;
-- `session` and `config` (real set: the clustered-bootstrap keys).
+- `tier` (1 or 2, default 1) and `task` (`review` or `explain`, default `review`): written
+  by `gen/tier2_tasks.py` (below);
+- `explain_truth` and `explain_tolerance`, on `task: "explain"`;
+- `gate_require` (tier 2): the elements the answer must cite with a number, passed to the
+  gate (below);
+- `session` and `config` (real set: the clustered-bootstrap keys; not produced yet).
+
+## Tier-2 task record (`gen/tier2_tasks.py`)
+
+`<out>/tier2/{train,val,test}.jsonl`, split as `gen/split.py` splits tier 1 (same input,
+seed and validation fraction → every scenario in the same set; `saturation` and `twin`
+in test only). Every record is `tier: 2` and carries the dataset-record fields above, so
+the harness reads it unchanged.
+
+**Review task** (`task: "review"`): one per labelled tier-1 record, the record itself
+with
+
+| Field | Meaning |
+|---|---|
+| `id` | `<tier-1 id>/review` |
+| `tier1_id` | the tier-1 record's `id` |
+| `registry` | `review`: the tools the model may call |
+| `gate_require` | `[{"kind": "property", "id": <from>}, {"kind": "property", "id": <to>}]`: both ends, cited with their values |
+
+The model's input is `rendering` (the reasoning model's prompt) and the tools of
+`labelgen tools -snapshot <snapshots>/<snapshot_id>.json -registry review`. Its decision
+is its gated `answer` (below): `suggested_action` confirm / reject / defer and, for an
+undirected confirm, `from`. `p_confirm/p_reject/p_defer` and `orientation` are optional
+for tier 2 and only reported.
+
+**Explain question** (`task: "explain"`): at most one per template per review moment,
+anchored to the first tier-1 record (by id) reviewed at that moment, whose
+`candidate_id source scenario family seed review_at_seconds cycle from to undirected
+label label_reverse stratum tier0 snapshot_id` it copies (the harness's join and
+bootstrap keys; `label` is not what the question asks).
+
+| Field | Meaning |
+|---|---|
+| `id` | `<snapshot_id>/explain/<template>` |
+| `anchor_id` | the anchor record's `id` |
+| `registry` | the tool registry that answers it: `explain`, or `review` for `neighbour_max_r` |
+| `template` | below |
+| `question` | the model's input, with the tools; names what it asks about, never the answer |
+| `answer_type` | `number`, `integer` or `string` |
+| `explain_truth` | computed from the snapshot, from the fields the tools print |
+| `explain_tolerance` | absolute; numbers: 1e-3 (the validator's `Epsilon`), counts 0; strings are compared exactly |
+| `gate_require` | what the answer must cite with a number: the asked property (`{"kind": "property", "id"}`), the asked relationship (`{"kind": "edge", "id": <label>, "from", "to"}`), both ends of the anchor candidate (`neighbour_max_r`), or nothing (`subject_count`, a count of the whole map) |
+
+| Template | Asks | Truth from |
+|---|---|---|
+| `property_value` | the current value of an active property (one of the candidate's ends half the time) | `state.properties[].value` |
+| `property_status` | the status of a non-retired property: a quiet (stale or unobservable) one at a moment that has one, an active one otherwise; balanced 50/50 active : quiet | `.status` |
+| `relationship_sign` | `+` or `-` for a live relationship, any label (cited by label and ends): a negative one at a moment that has one, a positive one (an association when there is one) otherwise; balanced 50/50 | `relationships[].sign` (`get_edges` `direction`) |
+| `relationship_strength` | the effective strength of a live relationship that has one, any label | `relationships[].effective` |
+| `subject_count` | the subjects with at least one non-retired property | `state.counts.subjects` |
+| `neighbour_max_r` | among the candidates touching either end of the anchor candidate (any status, not itself), the one with the highest \|r\|; skipped on a tie | `candidates[].MIScore` (`get_candidates` `abs_r`) |
+
+Retired properties are not asked about: the validator refuses a citation of one as
+current state, so a grounded answer could not pass. A relationship is named in the
+question by its ends and label, which is how its citation names it.
+
+**Balance.** For `relationship_sign` and `property_status`, items of the common class are
+dropped (largest hash first) until no class holds more than half the template's items
+on the batch; a template left with one class is dropped whole (`balance_dropped` in
+`tier2.json`). The build then fails if any template with at least 10 items has a
+majority answer above 60% (numbers compared to three decimals); `tier2.json` carries
+the table (`answer_balance`: n, distinct answers, entropy, majority share).
+
+**Mix.** `--cap TRAIN,VAL,TEST` (the plan: `5000,250,500`) caps each split, review :
+Explain in `--ratio` (default `1:1`): reviews in hash order, Explain questions
+round-robin over (template, answer class). When one kind is short the other is cut to
+keep the ratio, so a short split is under its cap; `tier2.json`'s `mix` records per split
+the cap, ratio, wanted, available and taken counts.
+
+## Tool calls (`labelgen tools`)
+
+```sh
+labelgen tools -snapshot <snapshots>/<snapshot_id>.json [-registry review|explain]
+labelgen tools -schemas [-registry review|explain]     # the tools a replayed model is offered
+```
+
+One request per stdin line, one answer per stdout line, in order (each answer is
+flushed before the next request is read). `-transcript <file>` also appends every
+answered request to `<file>` as `{"tool", "args": "<arguments text>", "registry",
+"response": "<the answer line>"}`: the episode's transcript, which the harness passes to
+the gate as the prediction's `transcript` (the records as a list, or the file's path).
+
+```json
+{"tool": "get_property", "args": {"property": "cpu_utilization@pod:etl-ac"}}
+{"tool": "get_property", "args": "{\"property\": \"cpu_utilization@pod:etl-ac\"}"}
+{"tool": "explain_property", "args": {"property": "io_pressure_ratio"}, "registry": "explain"}
+```
+
+`args` is the arguments object or, as an OpenAI tool call carries it, the arguments text
+as a JSON string; `registry` overrides `-registry` (default `review`). The answer line is
+the content the live loop would put in the tool message, byte for byte: the tool's JSON
+result, or the loop's error object (`{"error": ...}` from the review loop, `{"error": ...,
+"hint": ...}` from the Explain loop) for a bad argument, an unknown property or a made-up
+tool. A line that is not a request gets `{"error": "labelgen tools: ..."}`.
+
+| Registry | Tools |
+|---|---|
+| `review` | `get_property`, `get_state`, `get_candidates` (`autonomy.DefaultTools`) |
+| `explain` | `get_edges`, `get_peers`, `get_state`, `explain_property`, `get_graph`; `get_cost`, `get_recommend` and `get_history` answer `{"error": "<tool> is not served from a snapshot: <why>"}` |
+
+No answer carries the snapshot's `family`, `scenario`, `seed` or `snapshot_id`.
+
+## Gate answer (`labelgen gate`)
+
+```sh
+labelgen gate -snapshot <path> [-task review|explain] [-candidate <candidate_id>] \
+    [-require <property>]... [-require-edge '<from>|<to>|<label>']... \
+    [-transcript <episode.jsonl>] [-redact]          # one answer on stdin
+```
+
+prints `{"passed": bool, "violations": [...]}`, exiting 0 either way (non-zero: a fault
+in the call, such as a candidate the snapshot does not have).
+
+```json
+{"analysis": "...", "suggested_action": "confirm|reject|defer", "from": "<end>", "citations": [...]}
+{"answer": "...", "value": 0.6003, "citations": [...]}
+```
+
+The first is a review answer (`autonomy`'s reasoning answer plus citations): its
+`suggested_action` and `from` are the decision the harness scores. The second is an
+Explain answer, whose `value` the harness compares with `explain_truth`. A citation is
+`explain.Citation`: `{"kind": "property", "id": ..., "value": ..., "confidence": ...}`,
+`{"kind": "edge", "id": "<label>", "from": ..., "to": ..., "effective": ...,
+"established": ..., "ema_weight": ..., "confidence": ..., "n_observations": ...,
+"deprecated": bool}`, `{"kind": "proposition" | "construct" | "peer", "id": ...}`. An
+edge whose label more than one relationship carries must give `from` and `to` (an
+association's in either order). A present `value`, `confidence`, `established` or
+`effective` is checked, 0 included.
+
+The rules (`semantic-map/go/cmd/labelgen/gate.go`; the harness turns all of them on for
+tier 2):
+
+| Rule | Flag | Fails when |
+|---|---|---|
+| validator | always | a cited element does not exist, a cited number differs from the map by more than 1e-3, a shared edge label is cited without its ends, a retired element is cited as current, an uncited `Pn` is named |
+| grounded | always | no property or edge citation states a number |
+| events | always | an event citation is given (never looked up) |
+| form | `-task` (inferred when absent; both forms' fields at once fail) | review: `suggested_action` missing or not confirm/reject/defer, or an `answer`/`value` field; Explain: no `value`, or an `analysis`/`suggested_action`/`from` field |
+| required | `-require`, `-require-edge`, `-candidate` (both ends) | a required property is not cited with its value, or a required relationship not with its ends (or alone, if its label is unique) and a number |
+| decision | `-candidate` | an undirected confirm's `from` is not one of the candidate's ends; a directed confirm's is neither its `from` nor empty |
+| tool use | `-transcript` | a citation, or a number cited for it, appears in no response of the episode (replayed by the gate; numbers within max(1e-3, 1e-3·\|x\|), counts exactly); a recorded response differs from the replay |
+
+`-redact` keeps the map's values out of the violations. Violations must never be shown
+to a model being trained or evaluated.
 
 ## Prediction record
 
@@ -72,7 +217,8 @@ One line per item × model × seed.
  "p_confirm": 0.6, "p_reject": 0.3, "p_defer": 0.1, "option_mass": 0.93,
  "p_causal": 0.71,
  "orientation": {"<from>": 0.7, "<to>": 0.2, "unclear": 0.1}, "orientation_mass": 0.9,
- "answer": {"...": "tier-2 payload given to the gate; Explain puts its value in answer.value"},
+ "answer": {"...": "tier-2 payload given to the gate; a review's decision, an Explain question's value"},
+ "transcript": [{"tool": "get_property", "args": "{\"property\": \"...\"}", "registry": "review", "response": "..."}],
  "ladder_action": "confirm|associate|reject|defer|undecided", "ladder_from": "<from or to>", "tier_reached": 0,
  "latency_ms": 12.5, "peak_mem_mb": 812, "energy_j": 0.4}
 ```
@@ -87,7 +233,15 @@ One line per item × model × seed.
   to a classical model. **Without `orientation`, every undirected confirm is scored
   wrong**, and the count is reported as `n_undirected_confirm_without_orientation`.
 - `tier: 2` (or the dataset's `tier`) scores the item as a tier-2 review and requires
-  `answer`.
+  `answer`. The decision is the answer's `suggested_action` (and `from` for an
+  undirected confirm), scored under the correct-outcome table: a confirm is correct iff
+  the pair it asserts is causal, a reject iff the candidate is not causal, a defer or a
+  missing or unknown action never. The p-fields are optional there (reported as
+  `brier`).
+- `transcript` (tier 2): the episode's tool calls, as `labelgen tools -transcript` writes
+  them (a list of the records, or a path to the file). With `--require-transcript`
+  (default) a tier-2 prediction without one is gated as an episode that called nothing,
+  so every citation fails.
 - A record with `ladder_action` is scored as a whole-ladder record only.
 
 ## Items-out record (`--items-out`)
@@ -103,7 +257,9 @@ One scored row per prediction. This is the input to the `stats.py` bootstraps.
 | `stratum` | the dataset record's `stratum` (null if it has none) |
 | `kind` | `tier1`, `tier2`, `explain`, `ladder` |
 | `p_causal`, `option_mass`, `decision_share`, `low_mass`, `defined` | tier 1/2 |
-| `confirm`, `end`, `correct`, `y_true`, `y_pred`, `wrong_orientation`, `no_orientation` | forced choice (tier 1/2) |
+| `confirm`, `end`, `correct`, `y_true`, `y_pred`, `wrong_orientation`, `no_orientation` | forced choice (tier 1); tier 2 has `confirm`, `end`, `correct`, `y_true`, `y_pred` from the answer's decision |
+| `action`, `outcome`, `constant_correct` | tier 2: the answer's action (`undecided` if missing or unknown), its outcome, and whether each constant decision (`reject`, `confirm_from`, `confirm_to`) would have been correct |
+| `template`, `answer_key` | explain: the template and the truth as the majority baseline compares it |
 | `gate_passed`, `grounded_correct` | tier 2 and explain |
 | `action`, `tier_reached`, `outcome`, `utility` | ladder |
 
@@ -116,7 +272,16 @@ Bootstrap keys:
 ## Summary (`--out`)
 
 Per `(model_id, technique, seed)` group, next to the overall blocks (`tier1`,
-`tier2_review`, `tier2_explain`, `ladder`, `cost`):
+`tier2_review`, `tier2_explain`, `tier2_pooled`, `ladder`, `cost`):
+
+- `tier2_review`: `n`, `grounded_correct_rate`, `gate_pass_rate`, `decision_accuracy`,
+  `actions`, `majority_baseline` (`accuracy`, the best constant `decision`, and
+  `by_decision`), `n_with_probabilities` (and `brier`, `n_low_option_mass` when any);
+- `tier2_explain`: `n`, `grounded_correct_rate`, `gate_pass_rate`, `answer_accuracy`,
+  `majority_baseline.accuracy` (a constant answer per template), and `by_template`
+  with each template's rates and majority baseline;
+- `tier2_pooled` (when both are present): the two grounded-correct rates weighted by the
+  fixed `weights` (`TIER2_POOL_WEIGHTS`, ½ each), whatever the mix;
 
 - `strata`: `{stratum: {n, labels, tier1: {n, n_positive, macro_f1, accuracy, brier},
   ladder: {n, utility_mean}}}`, over the generated mix. Rows without a stratum are under
