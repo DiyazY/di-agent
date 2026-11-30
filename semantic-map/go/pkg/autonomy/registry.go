@@ -146,6 +146,11 @@ func Build(m Map, p Parts) (Config, error) {
 		if cfg.Decider, err = f(p.Decision, render); err != nil {
 			return cfg, fmt.Errorf("decision backend %s: %w", p.DecisionBackend, err)
 		}
+		if b, ok := cfg.Decider.(mapBinder); ok {
+			if err := b.bindMap(m); err != nil {
+				return cfg, fmt.Errorf("decision backend %s: %w", p.DecisionBackend, err)
+			}
+		}
 	}
 	if on(p.ReasoningBackend) {
 		f, err := reasoners.get("reasoning backend", p.ReasoningBackend)
@@ -169,5 +174,9 @@ func Build(m Map, p Parts) (Config, error) {
 	}
 	return cfg, nil
 }
+
+// mapBinder is a Decider that reads the map it reviews (the capture backend
+// snapshots it). Build binds it.
+type mapBinder interface{ bindMap(Map) error }
 
 func on(backend string) bool { return backend != "" && backend != "none" }

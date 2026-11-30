@@ -223,6 +223,8 @@ type Status struct {
 	Due       int    `json:"due"`
 	Errors    int    `json:"errors"`
 	LastError string `json:"last_error,omitempty"`
+	// Capture is the capture backend's counts, when it is the decision backend.
+	Capture *CaptureCounts `json:"capture,omitempty"`
 }
 
 // Reviewer runs the review loop.
@@ -273,14 +275,30 @@ func New(m Map, cfg Config) (*Reviewer, error) {
 	if cfg.Reasoner != nil {
 		r.status.ReasoningModel = cfg.Reasoner.Name()
 	}
+	if b, ok := cfg.Decider.(reviewerBinder); ok {
+		b.bindReviewer(r)
+	}
 	return r, nil
 }
+
+// reviewerBinder is a Decider that reads the reviewer it serves: its status, log
+// and clock. New binds it.
+type reviewerBinder interface{ bindReviewer(*Reviewer) }
+
+// cycleEnder is a Decider told when each review cycle ends, after its counts are
+// updated. The reviewer calls it under the cycle lock, not under the status lock.
+type cycleEnder interface{ endCycle() }
 
 // Status reports the reviewer's configuration and counts.
 func (r *Reviewer) Status() Status {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.status
+	s := r.status
+	r.mu.Unlock()
+	if c, ok := r.cfg.Decider.(*Capture); ok {
+		counts := c.Counts()
+		s.Capture = &counts
+	}
+	return s
 }
 
 // Cycle reviews the candidates that are due: never reviewed, or with evidence that
@@ -382,6 +400,9 @@ func (r *Reviewer) Cycle(ctx context.Context) {
 	r.status.Cycles++
 	r.status.LastCycle = r.cfg.Now()
 	r.mu.Unlock()
+	if e, ok := r.cfg.Decider.(cycleEnder); ok {
+		e.endCycle()
+	}
 }
 
 // outcome is what a review settled on.

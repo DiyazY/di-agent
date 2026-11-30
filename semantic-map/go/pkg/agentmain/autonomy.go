@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/DiyazY/di-agent/pkg/autonomy"
@@ -24,13 +25,21 @@ func buildReviewer(sm *semmap.SemanticMap, opt spec.Review) (*autonomy.Reviewer,
 	if err != nil {
 		return nil, err
 	}
+	if d := opt.Decision; d.CaptureDir != "" && d.Backend != autonomy.CaptureBackend {
+		// Not an error (the backend ignores it), but a run meant to capture would
+		// otherwise record nothing and say nothing.
+		log.Printf("agent: loops.review.decision.capture_dir is %s but decision.backend is %q, not %s: nothing is captured",
+			d.CaptureDir, d.Backend, autonomy.CaptureBackend)
+	}
 	cfg, err := autonomy.Build(sm, autonomy.Parts{
 		Renderer:        opt.Renderer,
 		Rules:           opt.Rules,
 		DecisionBackend: opt.Decision.Backend,
 		Decision: autonomy.Spec{URL: opt.Decision.URL, Model: opt.Decision.Model, KeepAlive: opt.Decision.KeepAlive,
 			APIKey: opt.Decision.APIKey, Timeout: opt.Decision.Timeout,
-			Options: map[string]string{"reasoning_effort": opt.Decision.ReasoningEffort}},
+			Options: map[string]string{"reasoning_effort": opt.Decision.ReasoningEffort,
+				autonomy.CaptureDirOption:      opt.Decision.CaptureDir,
+				autonomy.CaptureMaxBytesOption: strconv.FormatInt(opt.Decision.CaptureMaxBytes, 10)}},
 		ReasoningBackend: opt.Reasoning.Backend,
 		Reasoning: autonomy.Spec{URL: opt.Reasoning.URL, Model: opt.Reasoning.Model, KeepAlive: opt.Reasoning.KeepAlive,
 			APIKey: opt.Reasoning.APIKey, Timeout: opt.Reasoning.Timeout},

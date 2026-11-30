@@ -2645,6 +2645,24 @@ records comparable. The `text` renderer (`text-v2`) opens with the machine's fac
 18.3 GiB disk, Ubuntu 24.04.5 LTS` — so a model reads a correlation between two
 utilisations against how much machine there is.
 
+**Capture.** The third tier 1 backend, `capture`, evaluates no model. It exists so tier 1
+and tier 2 can be replayed against a real system later, offline, without a model ever running
+on the node while the data are collected: it abstains on every candidate (the map evolves as
+an abstaining tier 1 leaves it), appends each review's rendering to an append-only index, and
+at the cycle's first model call — after the rules settled what they settle, before any tier 1
+answer is recorded — writes the map (`TakeSnapshot`: what the read-only reasoning tools
+read) in a snapshot format a replayer can serve. Ingestion runs beside the reviewer, so a
+snapshot is read again until the map's revision and candidate history are the same before
+and after, and marked inconsistent otherwise. It only reads the map; it is bound to the map
+by `Build` and to the reviewer (for cycle numbers, log and clock) by `New`, and told where
+each cycle ends, so a cycle that tier 0 settled alone is snapshotted too and every cycle line
+carries the journal's sequence numbers where the previous cycle ended and where this one
+did, which places the tier 0 reviews no Decider sees and lets a reader tell a review of a
+cycle whose line was lost from one of the next. The directory is capped; at the cap the
+backend stops writing and counts what it drops, and a write failure is counted and logged,
+never returned, so the disk cannot stop the review loop; a failed write is cut back off the
+index so no line follows a torn one.
+
 **Models.** On a 24 GB Apple-silicon machine, `nimble-v3:9b-nvfp4` (6.9 GB, MLX) as tier 1
 and `qwen3.8:27b-nvfp4` (18 GB) as tier 2; the two do not stay resident together, so a
 tier 2 review pays a model load. On an 8 GB node, `tev1:4b` (4.4 GB) as tier 1 with no tier
@@ -2656,6 +2674,7 @@ tier 2 review pays a model load. On an 8 GB node, `tev1:4b` (4.4 GB) as tier 1 w
 | `pkg/autonomy/evidence_test.go` | The evidence names the machine from its facts, and says nothing of one when none were read |
 | `pkg/autonomy/autonomy_test.go` | The models are given the machine's facts and the decision keeps them; which tier acts at each level; an unsure model goes to tier 2 and then the operator; tier 2's analysis is scored by the decision model; the decision record's inputs; a reviewed candidate is not reviewed again; an undirected confirmation needs a driver; an unreachable model records nothing, stops the cycle and is retried |
 | `internal/minimal/proposer_mi_test.go` | An agent's rejection reopens when the evidence moves, an operator's does not; annotate keeps a candidate pending; a reopened candidate is held to the pending cap |
+| `pkg/autonomy/capture_test.go` | `capture` leaves statuses and relationships as `none` does and records open candidates undecided at tier 1; a cycle's reviews share one snapshot, renderings equal the decision's tier 1 text; the cap stops writing, logs once and counts; a capture call changes nothing in the map; concurrent cycles, readings and status reads (race detector); each cycle line's `seq_from` is the previous cycle's end; a capture bound to no map ends its cycles without a panic; no `capture_dir` or no semantic map is refused. `capture_bench_test.go`: per-cycle snapshot and per-review cost on a case-study-sized map |
 | `pkg/autonomy/rules_test.go` | A rule settles a composition the proposer withdrew; a withdrawn candidate whose confirmation is refused is reviewed once, not every cycle; `persistent-correlation` associates a cap-deferred candidate |
 
 All run against fake models. No test requires Ollama.

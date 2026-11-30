@@ -198,6 +198,8 @@ semantic-map/
     │   │   ├── decider.go      Tier 1 systemone: Ollama decision models over /v1/systemone
     │   │   ├── logprobs.go     Tier 1 openai-logprobs: a general model's letter probabilities
     │   │   ├── reasoner.go     Tier 2 openai-tools: a tool-calling model reading the map
+    │   │   ├── capture.go      Tier 1 capture: no model; abstains, writes renderings and snapshots
+    │   │   ├── snapshot.go     TakeSnapshot: the map the read-only tools read, at one moment
     │   │   ├── tools.go        Tool, and the read-only tools over the map
     │   │   ├── openai.go       The OpenAI-compatible chat client both share
     │   │   └── evidence.go     Renderer, and the candidate's evidence as text
@@ -739,7 +741,7 @@ The five summaries above are the original control-plane queries. Phase 1 of the 
 | POST | `/relief/pause`                     | JSON content type — every lever stops making changes; verifying, reverting a failed action and expiry go on; journalled as `relief.paused` (and `/relief/resume` as `relief.resumed`) with actor `operator`; answers as `GET /relief` | relief   |
 | POST | `/relief/resume`                    | JSON content type — undo pause, on every lever            | relief   |
 | GET  | `/groups`                           | —                                                        | groups | The node's topology: `groups` (`id`, `name`, `source`, `members`, `consumers` — whether the map holds the group's sums as `cpu_utilization@group:<name>` and `memory_utilization@group:<name>`) and `parents` (a container's or a `veth`'s pod) |
-| GET  | `/autonomy`                         | —                                                        | autonomy | The reviewer's level, models, thresholds and counts (`waiting`: due candidates passed over for an inactive end; `due`: those with active ends, the work a cycle can act on); `{"level":"off"}` without one |
+| GET  | `/autonomy`                         | —                                                        | autonomy | The reviewer's level, models, thresholds and counts (`waiting`: due candidates passed over for an inactive end; `due`: those with active ends, the work a cycle can act on); with `decision.backend: capture`, a `capture` object (`dir` — the capture directory's path on the host —, `reviews`, `snapshots`, `bytes`, `max_bytes`, `full`, `dropped`, `inconsistent`, `errors`, `last_error`); `{"level":"off"}` without one. `GET /state` carries the same status under `autonomy`, `capture` and its host path included |
 | GET  | `/peers`                            | —                                                        | Step 4.9 |
 | POST | `/peers`                            | `{url, note?}`                                           | Step 4.9 |
 | DELETE | `/peers/{id}`                     | path only                                                | Step 4.9 |
@@ -1332,7 +1334,9 @@ See `scenarios/` for five seed scenario files to drive a `script` collector with
 | `loops.review.per_cycle`       | `10`                  | Candidates reviewed per cycle, strongest first. |
 | `loops.review.rules`           | `composition, persistent-correlation` | Tier 0 rules, a list, first match decides; `[composition]` drops the correlation rule; `[]` for none. |
 | `loops.review.renderer`        | `text`                | How a candidate's evidence is written for the models. |
-| `loops.review.decision.backend` | `none`               | Tier 1 (off by default): `systemone` (Ollama decision models, `/v1/systemone`), `openai-logprobs` (any OpenAI-compatible server returning token log-probabilities: llama.cpp, vLLM, Ollama `/v1`), or `none` — then what rules cannot settle is undecided. |
+| `loops.review.decision.backend` | `none`               | Tier 1 (off by default): `systemone` (Ollama decision models, `/v1/systemone`), `openai-logprobs` (any OpenAI-compatible server returning token log-probabilities: llama.cpp, vLLM, Ollama `/v1`), `capture` (no model: abstains on every candidate, as `none` leaves it, but reviews each one and writes its rendering and each cycle's map snapshot to `capture_dir`, for replaying tier 1 and tier 2 offline; see §9), or `none` — then what rules cannot settle is undecided. |
+| `loops.review.decision.capture_dir` | `""`               | `capture` only, required: the directory it writes `index.jsonl` (one line per review: cycle, candidate, snapshot id, time, renderer and rendering; one per cycle with the journal's seq where the previous cycle ended and at its own end) and `snapshots/<id>.json` (`MapSnapshot`, a snapshot format a replayer can serve) to. Set with another backend, the agent warns at startup. |
+| `loops.review.decision.capture_max_bytes` | `0` (1 GiB)  | `capture` only: the directory's cap, what an earlier run left counted. At the cap it logs once, writes one `cap` line, stops writing, and counts each review or snapshot not written in `GET /autonomy` `capture.dropped`; reviews go on abstaining. |
 | `loops.review.decision.url`    | `http://localhost:11434` | Ollama's root for `systemone`; the `/v1` base for `openai-logprobs`. |
 | `loops.review.decision.model`  | `tev1:4b`             | Tier 1 model. `nimble-v3:9b-nvfp4` on an Apple-silicon machine with memory to spare. |
 | `loops.review.decision.keep_alive` | `""`              | Ollama `keep_alive` for an `openai-logprobs` tier 1 model. |
@@ -1850,6 +1854,30 @@ loops:
       backend: openai-tools       # tier 2
 ```
 
+### Capturing what a model would be given (`decision.backend: capture`)
+
+`capture` evaluates no model and abstains on every candidate, so the map evolves as with
+`none`; unlike `none`, every due candidate is reviewed (recorded `undecided` at tier 1, by
+`capture`), as with a model that never reaches a threshold. For each review it appends the
+rendering to `capture_dir/index.jsonl`, and once per cycle writes the map's exact snapshot
+to `capture_dir/snapshots/`: a snapshot format a replayer can serve, so tier 1 and tier 2
+can be replayed against a real system later, offline, without a model running on the node.
+
+```yaml
+loops:
+  review:
+    decision: {backend: capture, capture_dir: /var/lib/di-agent/capture, capture_max_bytes: 1073741824}
+```
+
+`GET /autonomy` and `GET /state` (under `autonomy`) report `capture`: the directory's path on
+the host (`dir`), what was written, dropped at the cap, inconsistent snapshots and errors. A
+cycle line carries `seq_from` and `seq`, the journal's sequence numbers when the previous
+cycle and this one ended, so a reader can tell a review of a cycle whose line was lost from
+one of the next; a failed write is cut back off the index. With `capture_dir` set and
+another backend the agent logs a warning at startup: nothing is captured. A snapshot of a
+case-study-sized map (372 properties, 606 candidates) is about 0.5 MB and costs about 2.5 ms
+on an Apple M5 Pro; a review, 7 µs (`go test -bench Capture ./pkg/autonomy`).
+
 To run without the correlation rule, list only `composition`:
 
 ```yaml
@@ -1914,7 +1942,8 @@ until then, so the models are not asked the same question every cycle.
 A candidate whose end is stale waits, and is counted in the status's `waiting`, not in `due`. The decision record holds the candidate, both
 properties as read, the text each model was given, each model's answer, the tool calls,
 and the level and thresholds in force. `GET /state` carries the same `autonomy` status, so
-a reader of the map can see the level it was shaped under.
+a reader of the map can see the level it was shaped under — with the capture backend, its
+`capture` counts too, including `capture.dir`, the directory's path on the agent's host.
 
 Every part is chosen by name — the rules, the evidence renderer, each tier's backend, URL
 and model, and the reasoning tools — from registries in `pkg/autonomy`. Each tier has its
