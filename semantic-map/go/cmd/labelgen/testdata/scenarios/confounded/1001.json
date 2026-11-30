@@ -1,0 +1,245 @@
+{
+  "name": "s-bfcfcd36eb",
+  "family": "confounded",
+  "seed": 1001,
+  "tick_seconds": 15,
+  "duration_seconds": 7200,
+  "noise": 0.0296,
+  "node": {
+    "cpu_idle_ratio": {
+      "coupling": "sum",
+      "base": 0.8629,
+      "of": "cpu_utilization",
+      "gain": -1.0,
+      "mechanism": "free_idle"
+    },
+    "memory_available_ratio": {
+      "coupling": "sum",
+      "base": 0.7633,
+      "of": "memory_utilization",
+      "gain": -1.0,
+      "mechanism": "free_idle"
+    },
+    "cpu_pressure_ratio": {
+      "coupling": "logistic",
+      "base": 0.019,
+      "of": "ext_cpu_pressure_ratio",
+      "theta": 0.4019,
+      "k": 0.2192,
+      "mechanism": "hidden_other"
+    },
+    "cpu_steal_ratio": {
+      "coupling": "logistic",
+      "base": 0.0244,
+      "of": "ext_cpu_steal_ratio",
+      "theta": 0.208,
+      "k": 0.1532,
+      "mechanism": "hidden_other"
+    },
+    "memory_pressure_ratio": {
+      "coupling": "logistic",
+      "of": "memory_available_ratio",
+      "theta": 0.4827,
+      "k": 0.1609,
+      "gain": -1.0,
+      "mechanism": "pod_obvious"
+    },
+    "io_pressure_ratio": {
+      "coupling": "logistic",
+      "base": 0.0076,
+      "of": "ext_io_pressure_ratio",
+      "theta": 0.2266,
+      "k": 0.1573,
+      "mechanism": "hidden_other"
+    },
+    "network_latency_ms": {
+      "coupling": "logistic",
+      "base": 0.0309,
+      "of": "ext_network_latency_ms",
+      "theta": 0.3133,
+      "k": 0.1925,
+      "mechanism": "hidden_exact"
+    }
+  },
+  "subjects": [
+    {
+      "id": "pod:api-0a",
+      "arrive": 405,
+      "properties": {
+        "cpu_utilization": {
+          "pattern": "burst",
+          "min": 0.0197,
+          "max": 0.2155,
+          "period": 640,
+          "burst_start": 360,
+          "burst_duration": 165
+        }
+      }
+    },
+    {
+      "id": "pod:api-00",
+      "arrive": 405,
+      "properties": {
+        "block_io_util": {
+          "pattern": "burst",
+          "min": 0.0082,
+          "max": 0.265,
+          "period": 640,
+          "burst_start": 360,
+          "burst_duration": 165
+        }
+      }
+    },
+    {
+      "id": "pod:report-f4",
+      "arrive": 30,
+      "properties": {
+        "cpu_utilization": {
+          "pattern": "sine",
+          "min": 0.0133,
+          "max": 0.1265,
+          "period": 500
+        }
+      }
+    },
+    {
+      "id": "pod:batch-4f",
+      "arrive": 285,
+      "properties": {
+        "cpu_utilization": {
+          "pattern": "burst",
+          "min": 0.0282,
+          "max": 0.3142,
+          "period": 540,
+          "burst_start": 195,
+          "burst_duration": 195
+        },
+        "network_rx_bps": {
+          "pattern": "burst",
+          "min": 0.0287,
+          "max": 0.2842,
+          "period": 540,
+          "burst_start": 195,
+          "burst_duration": 195
+        }
+      }
+    },
+    {
+      "id": "pod:cache-29",
+      "arrive": 270,
+      "properties": {
+        "memory_utilization": {
+          "pattern": "sine",
+          "min": 0.0376,
+          "max": 0.2288,
+          "period": 380
+        }
+      }
+    },
+    {
+      "id": "pod:etl-21",
+      "arrive": 15,
+      "properties": {
+        "block_io_util": {
+          "pattern": "sine",
+          "min": 0.0246,
+          "max": 0.1959,
+          "period": 160
+        }
+      }
+    },
+    {
+      "id": "ext:peer-bf",
+      "arrive": -255,
+      "properties": {
+        "ext_network_latency_ms": {
+          "pattern": "burst",
+          "min": 0.0307,
+          "max": 0.2645,
+          "period": 540,
+          "burst_start": 195,
+          "burst_duration": 195
+        }
+      },
+      "hidden": true
+    },
+    {
+      "id": "ext:tenant-57",
+      "arrive": 60,
+      "properties": {
+        "ext_cpu_pressure_ratio": {
+          "pattern": "sine",
+          "min": 0.0314,
+          "max": 0.3162,
+          "period": 220
+        }
+      },
+      "hidden": true
+    },
+    {
+      "id": "ext:uplink-0e",
+      "arrive": 15,
+      "properties": {
+        "ext_cpu_steal_ratio": {
+          "pattern": "burst",
+          "min": 0.0362,
+          "max": 0.2117,
+          "period": 440,
+          "burst_start": 60,
+          "burst_duration": 165
+        }
+      },
+      "hidden": true
+    },
+    {
+      "id": "ext:neighbour-d2",
+      "arrive": 105,
+      "properties": {
+        "ext_io_pressure_ratio": {
+          "pattern": "burst",
+          "min": 0.039,
+          "max": 0.2118,
+          "period": 120,
+          "burst_start": 75,
+          "burst_duration": 30
+        }
+      },
+      "hidden": true
+    }
+  ],
+  "expect": {
+    "admitted_within_ticks": 1
+  },
+  "generator": {
+    "hidden_exact_p": 0.3,
+    "ext_weight": 1.0,
+    "derived_weights": {
+      "cpu_pressure_ratio": {
+        "cpu_utilization": 0.5,
+        "ext": 0.25
+      },
+      "memory_pressure_ratio": {
+        "memory_utilization": 0.5,
+        "block_io_util": 0.3,
+        "ext": 0.2
+      },
+      "io_pressure_ratio": {
+        "block_io_util": 0.4,
+        "memory_utilization": 0.3,
+        "ext": 0.3
+      },
+      "network_latency_ms": {
+        "network_rx_bps": 0.4,
+        "cpu_utilization": 0.3,
+        "ext": 0.3
+      },
+      "network_loss_ratio": {
+        "network_rx_bps": 0.6,
+        "ext": 0.4
+      },
+      "cpu_steal_ratio": {
+        "ext": 1.0
+      }
+    }
+  }
+}

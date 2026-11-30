@@ -242,7 +242,10 @@ semantic-map/
     │   │   ├── scenario_test.go
     │   │   ├── system.go       SystemScript — CollectorContract over a Scenario:
     │   │   │                   subjects on a schedule + a coupled node model
-    │   │   └── system_test.go
+    │   │   ├── system_test.go
+    │   │   ├── labels.go       Labels — ground truth per ordered property pair from the
+    │   │   │                   coupling graph (composition / causal / confounded / spurious)
+    │   │   └── labels_test.go
     │   └── minimal/            edge-minimal profile implementations
     │       ├── collector_cgroup.go   CgroupCollector   (cgroups v2, no daemon)
     │       ├── cgroup_recognise.go   Subject recognisers: pod cgroups (systemd + cgroupfs
@@ -328,6 +331,18 @@ semantic-map/
     │   └── render/             Output formatters
     │       ├── table.go        tablewriter wrapper honoring --no-color
     │       └── json.go         render.JSON(w, v) for --json mode
+    │
+    ├── cmd/labelgen/           Labelled-candidate exporter: runs scenarios through the
+    │   │                       edge-minimal profile and the autonomy reviewer, records each
+    │   │                       candidate at its first review (Evidence, text-v2 rendering,
+    │   │                       tier 0 outcome, label) to tier0/ and tier1/ JSONL, later
+    │   │                       reviews and re-proposals to reviews/, plus map snapshots
+    │   │                       for tier-2 replay
+    │   ├── main.go             `labelgen export -scenarios <dirs|files> -out <dir> [-split-by-family]`
+    │   ├── export.go           Scenario run, capture decider, records, snapshots
+    │   ├── export_test.go      confounded.json end to end; byte-identical runs over the
+    │   │                       generated set; no family name in what a reviewer reads
+    │   └── testdata/scenarios/ 30 scenarios from ladder-study/gen, a few per family
     │
     └── cmd/replay/             Parquet replay binary — drives the 225 Netdata
         │                       parquets (P1–P5 dataset) into POST /ingest-sample
@@ -1274,17 +1289,19 @@ the shape of the real thing.
 
 #### Scenario file format
 
-A scenario is JSON with a name, `seed`, `tick_seconds`, `duration_seconds`, optional `noise`, and three blocks:
+A scenario is JSON with a name, `seed`, `tick_seconds`, `duration_seconds`, optional `noise`, optional `family` (the generated family it belongs to; `labelgen` otherwise uses the file's directory name), optional `generator` (the generator's parameters, kept as provenance and read by nothing), and three blocks:
 
 | Block | Fields |
 | --- | --- |
-| `node` | one entry per node-level property, `{"coupling": "sum" \| "logistic" \| "none", "base", "of", "theta", "k"}`. `sum` is `base + Σ` over active subjects of their property `of`; `logistic` is `σ((x − theta)/k)` where `x` is the node property `of` (or, if `of` names a subject property, `base +` its sum); `none` is `base`, a property nothing drives. |
-| `subjects` | `{"id": "<kind>:<identity>", "arrive", "depart", "return", "properties": {...}}`, times in seconds from the start; `depart` absent means never, `return` revives the same subject. Each property is `{"pattern": "constant" \| "ramp" \| "sine" \| "burst", "value", "min", "max", "period", "burst_start", "burst_duration", "unit", "range"}` — `constant` holds `value`; `ramp` goes `min → max` over `period` seconds then holds; `sine` oscillates between `min` and `max` with `period`; `burst` is `min` except `max` during `[burst_start, burst_start + burst_duration)`, repeating every `period` when it is positive. Schedules are relative to the subject's arrival or return. |
+| `node` | one entry per node-level property, `{"coupling": "sum" \| "logistic" \| "none", "base", "of", "theta", "k", "gain"}`. `sum` is `base + gain·Σ` over active subjects of their property `of`; `logistic` is `σ(gain·(x − theta)/k)` where `x` is the node property `of` (or, if `of` names a subject property, `base +` its sum); `none` is `base`, a property nothing drives. `gain` (default +1 when absent; an explicit 0 is refused) is the sign and strength of the drive: −1 makes the property fall as its input rises (free memory, headroom); labels ignore it, since a path is causal whatever its sign. `delay_seconds` (default 0) lags the coupling: the node property follows its input as it was that many seconds earlier. `mechanism` (optional) is the generator's tag for how the property is driven (`total`, `free_idle`, `pod_obvious`, `pod_alternative`, `hidden_exact`, `hidden_other`, `undriven`): ground truth that only `labelgen`'s `stratum` reads, never emitted. |
+| `subjects` | `{"id": "<kind>:<identity>", "hidden", "arrive", "depart", "return", "properties": {...}}`; `hidden: true` is load the node feels but no collector attributes (never emitted, no labels, but it counts in every sum over its properties and drives like any subject), times in seconds from the start; `depart` absent means never, `return` revives the same subject; only a hidden subject may have a negative `arrive` (load already running at the start, its schedule's phase counted from then). Each property is `{"pattern": "constant" \| "ramp" \| "sine" \| "burst", "value", "min", "max", "period", "burst_start", "burst_duration", "unit", "range"}` — `constant` holds `value`; `ramp` goes `min → max` over `period` seconds then holds; `sine` oscillates between `min` and `max` with `period`; `burst` is `min` except `max` during `[burst_start, burst_start + burst_duration)`, repeating every `period` when it is positive. Schedules are relative to the subject's arrival or return. For the labels, two subject schedules are one driver when they differ at most in amplitude and offset while both are present: a sine or burst by pattern, period, burst window and phase (start modulo period), anything else by its literal timing. |
 | `expect` | what the runner asserts: `admitted_within_ticks`, `stale_within_seconds`, `retired_within_seconds`; `candidates` (`{"from", "to", "sign", "within_seconds", "reproposed_after_return"}`), `no_candidates_from` (subject ids that must never be proposed), and `counterfactuals` (`{"target", "assume": {"<property>@<subject>": value}, "regime": "linear" \| "saturated", "tolerance", "min_error"}` — `linear` asserts the projection is within `tolerance` of the model's truth, `saturated` asserts it is at least `min_error` off and that the standing slope caveat is present). |
 
 Property names are metric types (`[A-Za-z0-9._-]`); the runner addresses a subject's property as `<property>@<subject>`. The loader validates all of this and refuses a file it cannot run: every `of` must name an existing subject property (or, for `logistic`, a non-logistic node property), a `linear` counterfactual needs `tolerance > 0` and a `saturated` one `min_error > 0`, its target must be a node property and its `assume` keys must name existing subject properties. Past `duration_seconds` the script emits nothing and logs once that the scenario finished.
 
 See `scenarios/` for five seed scenario files to drive a `script` collector with a known ground truth: `linear` and `saturation` (single-subject couplings, one that extrapolates and one that saturates), `confounded` (one subject drives a node property while another merely co-varies with it — the map proposes both, because correlation alone cannot separate them), `decoupled` (a correlated subject plus an uncorrelated noise subject) and `churn` (a subject that departs and returns, exercising staleness and retirement).
+
+`go run ./cmd/labelgen export -scenarios ../scenarios -out /tmp/labels -split-by-family` exports every candidate those scenarios raise, at the review cycle that first reads it, with its ground-truth label from `scripted.Labels` and its `stratum` (`scripted.StratumOf`: `pod_pod`, `composition`, `identity`, `hidden_exact`, `hidden_other`, `alternative_driver`, `shared_driver` or `plain`, from the ends' `mechanism` tags and the label) for per-stratum evaluation: `tier0/` holds what the default rules settle, `tier1/` the rest, `reviews/` every later review of a candidate (`review_index`, and `reproposal` when it was forgotten and raised again since), `snapshots/` the map at each review moment. A candidate with an end the scenario does not emit has no label and is only counted. `summary.json` counts per family, tier, label and stratum; it and every record pin the domain spec (`-domain`, default: searched upward) by path and sha256. Scripted samples carry the constant source `system-script`, so a scenario's name or family never reaches a rendering. The same files give byte-identical output.
 
 **State model** — the properties this system exhibits, their lifecycle, and what this agent holds about other nodes.
 

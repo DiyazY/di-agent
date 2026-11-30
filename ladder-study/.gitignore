@@ -1,0 +1,5 @@
+# generated, regenerable: python3 ladder-study/gen/families.py ...
+data/
+# local virtualenv
+.venv/
+__pycache__/

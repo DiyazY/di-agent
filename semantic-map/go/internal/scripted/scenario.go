@@ -3,6 +3,7 @@ package scripted
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 
@@ -13,7 +14,10 @@ import (
 // a schedule and leave, and a node model that derives unscoped properties from them
 // through a small coupling catalogue. It is data, so a new test case is a new file.
 type Scenario struct {
-	Name            string              `json:"name"`
+	Name string `json:"name"`
+	// Family groups generated scenarios of one shape (linear, twin, lagged, ...) for
+	// the label exporter; empty means the exporter names it by the file's directory.
+	Family          string              `json:"family,omitempty"`
 	Seed            int64               `json:"seed"`
 	TickSeconds     int                 `json:"tick_seconds"`
 	DurationSeconds int                 `json:"duration_seconds"`
@@ -21,26 +25,68 @@ type Scenario struct {
 	Node            map[string]Coupling `json:"node"`
 	Subjects        []SubjectSpec       `json:"subjects"`
 	Expect          Expectations        `json:"expect"`
+	// Generator is the generator's provenance (the parameters a scenario was drawn
+	// with), kept so a file says how it was made. Nothing here reads it.
+	Generator json.RawMessage `json:"generator,omitempty"`
 }
 
 // Coupling says how one node property follows the subjects.
 //
-//	sum:      base + Σ over active subjects of their property `of`
-//	logistic: σ((x − theta)/k) where x is the node property `of` (or, if `of` names
-//	          a subject property, base + its sum)
+//	sum:      base + gain·Σ over active subjects of their property `of`
+//	logistic: σ(gain·(x − theta)/k) where x is the node property `of` (or, if `of`
+//	          names a subject property, base + its sum)
 //	none:     base — a node property nothing drives
+//
+// Gain is the sign and strength with which the input drives the node property:
+// absent means +1, today's behaviour; −1 makes a sum fall as its subjects rise
+// (free memory as pods use more) and a logistic fall as its input rises (headroom
+// as memory fills). On a logistic its magnitude only rescales k. An explicit 0 is
+// refused: it would make the coupling a constant while the truth table still calls
+// its inputs drivers. The labels do not look at it: a path is causal whatever its
+// sign. Ignored by none.
+//
+// DelaySeconds lags the coupling: the node property follows its input as it was
+// that many seconds earlier, and before the scenario's first second the input is
+// what was present then — nothing, unless a hidden subject arrived before the start.
+// 0 is the input as it is now.
+//
+// Mechanism is the generator's tag for how the property is driven (total,
+// free_idle, pod_obvious, pod_alternative, hidden_exact, hidden_other, undriven):
+// ground-truth metadata for stratified evaluation (see Stratum). The simulation and
+// the labels ignore it, and it must never reach a sample, the map, a rendering or a
+// tool's output.
 type Coupling struct {
-	Coupling string  `json:"coupling"`
-	Base     float64 `json:"base"`
-	Theta    float64 `json:"theta"`
-	K        float64 `json:"k"`
-	Of       string  `json:"of"`
+	Coupling     string   `json:"coupling"`
+	Base         float64  `json:"base"`
+	Theta        float64  `json:"theta"`
+	K            float64  `json:"k"`
+	Of           string   `json:"of"`
+	Gain         *float64 `json:"gain,omitempty"`
+	DelaySeconds int      `json:"delay_seconds,omitempty"`
+	Mechanism    string   `json:"mechanism,omitempty"`
+}
+
+// GainOrDefault is the coupling's gain: +1 when none is set.
+func (c Coupling) GainOrDefault() float64 {
+	if c.Gain == nil {
+		return 1
+	}
+	return *c.Gain
 }
 
 // SubjectSpec is one subject's lifetime and schedule. Times are seconds from the
 // scenario start; Depart nil means never; Return revives the same subject.
+//
+// Hidden marks load the node feels but no collector attributes — a host backup
+// job's I/O, a noisy neighbour's steal, congestion on the path to a peer. A hidden
+// subject is never emitted, so its properties are not the map's and get no labels,
+// but it contributes to every sum over its properties and is a driver like any
+// other: a node property it alone drives moves without any emitted cause. Only a
+// hidden subject may arrive before the start (Arrive < 0): load that was already
+// running, whose schedule's phase counts from then.
 type SubjectSpec struct {
 	ID         string                  `json:"id"`
+	Hidden     bool                    `json:"hidden,omitempty"`
 	Arrive     int                     `json:"arrive"`
 	Depart     *int                    `json:"depart,omitempty"`
 	Return     *int                    `json:"return,omitempty"`
@@ -145,6 +191,9 @@ func (s *Scenario) Validate() error {
 				return fmt.Errorf("subject %s property %s: empty range", sub.ID, name)
 			}
 		}
+		if sub.Arrive < 0 && !sub.Hidden {
+			return fmt.Errorf("subject %s arrives before the start; only hidden load may", sub.ID)
+		}
 		if sub.Depart != nil && *sub.Depart <= sub.Arrive {
 			return fmt.Errorf("subject %s departs before it arrives", sub.ID)
 		}
@@ -170,6 +219,12 @@ func (s *Scenario) Validate() error {
 		}
 		if c.Coupling != "none" && c.Of == "" {
 			return fmt.Errorf("node %s: coupling %s needs `of`", name, c.Coupling)
+		}
+		if c.DelaySeconds < 0 {
+			return fmt.Errorf("node %s: delay_seconds must not be negative", name)
+		}
+		if c.Gain != nil && (*c.Gain == 0 || math.IsNaN(*c.Gain) || math.IsInf(*c.Gain, 0)) {
+			return fmt.Errorf("node %s: gain must be a finite non-zero number (omit it for +1)", name)
 		}
 		if c.Coupling == "logistic" && c.K <= 0 {
 			return fmt.Errorf("node %s: logistic needs k > 0", name)

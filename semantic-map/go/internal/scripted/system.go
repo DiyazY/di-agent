@@ -54,6 +54,9 @@ func NewSystemScript(nodeID string, sc *Scenario, start time.Time) (*SystemScrip
 	}
 	sort.Strings(s.nodeNames)
 	for _, sub := range sc.Subjects {
+		if sub.Hidden {
+			continue // never emitted
+		}
 		for name := range sub.Properties {
 			seen[name] = true
 		}
@@ -66,6 +69,11 @@ func NewSystemScript(nodeID string, sc *Scenario, start time.Time) (*SystemScrip
 }
 
 func (s *SystemScript) SourceID() string { return s.sid }
+
+// SetSourceID replaces the source the samples name, "system-script:<scenario name>"
+// by default, for a caller whose output must not carry the scenario's name. Call it
+// before the first Collect.
+func (s *SystemScript) SetSourceID(id string) { s.sid = id }
 
 func (s *SystemScript) log(format string, args ...any) {
 	if s.Logf != nil {
@@ -127,41 +135,51 @@ func (s *SystemScript) subjectValue(sub SubjectSpec, prop string, sec int, overr
 }
 
 // NodeValues is the noiseless truth of every node property at sec, optionally under
-// overridden subject values — the ground truth a counterfactual is scored against.
+// overridden subject values — the ground truth a counterfactual is scored against. A
+// lagged coupling reads its input at sec − delay_seconds.
 func (s *SystemScript) NodeValues(sec int, override map[string]float64) map[string]float64 {
-	sum := func(prop string) float64 {
+	sum := func(prop string, at int) float64 {
 		var total float64
 		for _, sub := range s.sc.Subjects {
-			if v, ok := s.subjectValue(sub, prop, sec, override); ok {
+			if v, ok := s.subjectValue(sub, prop, at, override); ok {
 				total += v
 			}
 		}
 		return total
 	}
-	out := map[string]float64{}
-	for _, name := range s.nodeNames {
+	// plain is a non-logistic node property at a second, which is what a logistic
+	// over a node property reads, at its own lag.
+	plain := func(name string, at int) float64 {
 		c := s.sc.Node[name]
 		switch c.Coupling {
 		case "sum":
-			out[name] = clip01(c.Base + sum(c.Of))
+			return clip01(c.Base + c.GainOrDefault()*sum(c.Of, at-c.DelaySeconds))
 		case "none":
-			out[name] = clip01(c.Base)
-		case "logistic":
-			// second pass below, once the sums it may read are in place
-		default:
-			panic("scripted: coupling " + c.Coupling + " reached NodeValues; Validate refuses it, and NewSystemScript validates")
+			return clip01(c.Base)
 		}
+		panic("scripted: coupling " + c.Coupling + " reached NodeValues; Validate refuses it, and NewSystemScript validates")
+	}
+	out := map[string]float64{}
+	for _, name := range s.nodeNames {
+		c := s.sc.Node[name]
+		if c.Coupling == "logistic" {
+			continue // second pass below, once the sums it may read are in place
+		}
+		out[name] = plain(name, sec)
 	}
 	for _, name := range s.nodeNames {
 		c := s.sc.Node[name]
 		if c.Coupling != "logistic" {
 			continue
 		}
-		x, ok := out[c.Of]
-		if !ok {
-			x = c.Base + sum(c.Of)
+		at := sec - c.DelaySeconds
+		var x float64
+		if _, isNode := s.sc.Node[c.Of]; isNode {
+			x = plain(c.Of, at)
+		} else {
+			x = c.Base + sum(c.Of, at)
 		}
-		out[name] = clip01(1 / (1 + math.Exp(-(x-c.Theta)/c.K)))
+		out[name] = clip01(1 / (1 + math.Exp(-c.GainOrDefault()*(x-c.Theta)/c.K)))
 	}
 	return out
 }
@@ -185,7 +203,7 @@ func (s *SystemScript) Collect() ([]*types.MetricSample, error) {
 	at := s.At(s.tick).Unix()
 	var out []*types.MetricSample
 	for _, sub := range s.sc.Subjects {
-		if !s.Active(sub, sec) {
+		if sub.Hidden || !s.Active(sub, sec) {
 			continue
 		}
 		names := make([]string, 0, len(sub.Properties))

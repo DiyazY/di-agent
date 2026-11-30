@@ -96,6 +96,7 @@ func TestValidateCoversEveryRule(t *testing.T) {
 		{"sum without of", rep(`"coupling":"sum","base":0.1,"of":"cpu_utilization"`, `"coupling":"sum","base":0.1`), "`of`"},
 		{"of names nothing", rep(`"of":"cpu_utilization"`, `"of":"cpu_utilisation"`), "names no"},
 		{"logistic k <= 0", rep(`"k":0.05`, `"k":0`), "k > 0"},
+		{"explicit zero gain", rep(`"coupling":"sum","base":0.1,"of":"cpu_utilization"`, `"coupling":"sum","base":0.1,"of":"cpu_utilization","gain":0`), "gain"},
 		{"logistic of logistic", rep(`"idle":{"coupling":"none","base":0.02}`, `"idle":{"coupling":"logistic","theta":0.5,"k":0.05,"of":"pressure"}`), "logistic"},
 		{"bad subject id", rep(`"id":"pod:a"`, `"id":"pod/a"`), "subject"},
 		{"no properties", rep(`"properties":{"cpu_utilization":{"pattern":"sine","min":0.1,"max":0.6,"period":100}}`, `"properties":{}`), "no properties"},

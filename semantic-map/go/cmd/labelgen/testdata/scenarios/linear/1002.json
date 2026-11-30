@@ -1,0 +1,162 @@
+{
+  "name": "s-565e8b9367",
+  "family": "linear",
+  "seed": 1002,
+  "tick_seconds": 15,
+  "duration_seconds": 5400,
+  "noise": 0.028,
+  "node": {
+    "cpu_utilization": {
+      "coupling": "sum",
+      "base": 0.0572,
+      "of": "cpu_utilization",
+      "mechanism": "total"
+    },
+    "memory_utilization": {
+      "coupling": "sum",
+      "base": 0.2356,
+      "of": "memory_utilization",
+      "mechanism": "total"
+    },
+    "cpu_pressure_ratio": {
+      "coupling": "logistic",
+      "of": "cpu_utilization",
+      "theta": 0.5693,
+      "k": 0.47,
+      "mechanism": "pod_obvious"
+    },
+    "memory_pressure_ratio": {
+      "coupling": "logistic",
+      "of": "memory_utilization",
+      "theta": 0.9562,
+      "k": 0.4976,
+      "mechanism": "pod_obvious"
+    },
+    "network_latency_ms": {
+      "coupling": "logistic",
+      "base": 0.0227,
+      "of": "ext_network_latency_ms",
+      "theta": 0.3513,
+      "k": 0.3104,
+      "mechanism": "hidden_other"
+    }
+  },
+  "subjects": [
+    {
+      "id": "pod:web-37",
+      "arrive": 90,
+      "properties": {
+        "cpu_utilization": {
+          "pattern": "sine",
+          "min": 0.0167,
+          "max": 0.2894,
+          "period": 500
+        },
+        "memory_utilization": {
+          "pattern": "burst",
+          "min": 0.0602,
+          "max": 0.2563,
+          "period": 620,
+          "burst_start": 390,
+          "burst_duration": 195
+        }
+      }
+    },
+    {
+      "id": "pod:api-ae",
+      "arrive": 270,
+      "properties": {
+        "cpu_utilization": {
+          "pattern": "burst",
+          "min": 0.0479,
+          "max": 0.2718,
+          "period": 720,
+          "burst_start": 90,
+          "burst_duration": 330
+        },
+        "memory_utilization": {
+          "pattern": "burst",
+          "min": 0.0522,
+          "max": 0.1888,
+          "period": 720,
+          "burst_start": 90,
+          "burst_duration": 330
+        }
+      }
+    },
+    {
+      "id": "pod:auth-b4",
+      "arrive": 75,
+      "properties": {
+        "memory_utilization": {
+          "pattern": "sine",
+          "min": 0.0905,
+          "max": 0.1754,
+          "period": 280
+        }
+      }
+    },
+    {
+      "id": "pod:etl-b8",
+      "arrive": 135,
+      "properties": {
+        "block_io_util": {
+          "pattern": "sine",
+          "min": 0.014,
+          "max": 0.2195,
+          "period": 360
+        }
+      }
+    },
+    {
+      "id": "ext:neighbour-d6",
+      "arrive": 225,
+      "properties": {
+        "ext_network_latency_ms": {
+          "pattern": "burst",
+          "min": 0.0021,
+          "max": 0.276,
+          "period": 300,
+          "burst_start": 210,
+          "burst_duration": 90
+        }
+      },
+      "hidden": true
+    }
+  ],
+  "expect": {
+    "admitted_within_ticks": 1
+  },
+  "generator": {
+    "hidden_exact_p": 0.4,
+    "ext_weight": 1.0,
+    "derived_weights": {
+      "cpu_pressure_ratio": {
+        "cpu_utilization": 0.5,
+        "ext": 0.25
+      },
+      "memory_pressure_ratio": {
+        "memory_utilization": 0.5,
+        "block_io_util": 0.3,
+        "ext": 0.2
+      },
+      "io_pressure_ratio": {
+        "block_io_util": 0.4,
+        "memory_utilization": 0.3,
+        "ext": 0.3
+      },
+      "network_latency_ms": {
+        "network_rx_bps": 0.4,
+        "cpu_utilization": 0.3,
+        "ext": 0.3
+      },
+      "network_loss_ratio": {
+        "network_rx_bps": 0.6,
+        "ext": 0.4
+      },
+      "cpu_steal_ratio": {
+        "ext": 1.0
+      }
+    }
+  }
+}

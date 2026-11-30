@@ -1,0 +1,4 @@
+# ladder-study Python dependencies (eval harness). Python >= 3.10.
+numpy==2.5.5
+# scipy is used only by eval/test_metrics.py to cross-check Kendall tau-b
+scipy==1.18.1
