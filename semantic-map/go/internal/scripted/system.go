@@ -34,6 +34,7 @@ type SystemScript struct {
 
 	nodeNames []string
 	available []types.MetricType
+	subjects  map[string]int // subject id → index in sc.Subjects, for coupled inputs
 }
 
 // NewSystemScript builds the collector. Samples at tick n carry the timestamp
@@ -47,6 +48,10 @@ func NewSystemScript(nodeID string, sc *Scenario, start time.Time) (*SystemScrip
 	}
 	s := &SystemScript{sc: sc, nodeID: nodeID, sid: "system-script:" + sc.Name, start: start,
 		rng: rand.New(rand.NewSource(sc.Seed))}
+	s.subjects = make(map[string]int, len(sc.Subjects))
+	for i, sub := range sc.Subjects {
+		s.subjects[sub.ID] = i
+	}
 	seen := map[string]bool{}
 	for name := range sc.Node {
 		s.nodeNames = append(s.nodeNames, name)
@@ -116,6 +121,8 @@ func (s *SystemScript) Active(sub SubjectSpec, sec int) bool {
 
 // subjectValue is the noiseless value of one subject property at sec, honouring an
 // override keyed <property>@<subject>. ok is false when the subject is not active.
+// A coupled property is computed from its inputs as they are (under the same
+// overrides) at sec − delay_seconds, so a counterfactual on a hog reaches its victim.
 func (s *SystemScript) subjectValue(sub SubjectSpec, prop string, sec int, override map[string]float64) (float64, bool) {
 	if !s.Active(sub, sec) {
 		return 0, false
@@ -127,11 +134,47 @@ func (s *SystemScript) subjectValue(sub SubjectSpec, prop string, sec int, overr
 	if !ok {
 		return 0, false
 	}
+	if ps.Coupled() {
+		return clipRange(s.coupledValue(ps, sec, override), ps.Range), true
+	}
 	since := sec - sub.Arrive
 	if sub.Return != nil && sec >= *sub.Return {
 		since = sec - *sub.Return
 	}
 	return clipRange(evalPattern(ps, since), ps.Range), true
+}
+
+// coupledValue is a coupled subject property before its range clip: base + gain·Σ
+// inputs (sum) or σ(gain·(base + Σ inputs − theta)/k) (logistic), the inputs read at
+// sec − delay_seconds. Validate refuses cycles, so the recursion ends.
+func (s *SystemScript) coupledValue(ps PropertySpec, sec int, override map[string]float64) float64 {
+	at := sec - ps.DelaySeconds
+	var total float64
+	for _, in := range ps.Inputs {
+		metric, id, _ := splitRef(in)
+		if v, ok := s.subjectValue(s.sc.Subjects[s.subjects[id]], metric, at, override); ok {
+			total += v
+		}
+	}
+	switch ps.Coupling {
+	case "sum":
+		return ps.Base + ps.GainOrDefault()*total
+	case "logistic":
+		return 1 / (1 + math.Exp(-ps.GainOrDefault()*(ps.Base+total-ps.Theta)/ps.K))
+	}
+	panic("scripted: subject coupling " + ps.Coupling + " reached coupledValue; Validate refuses it, and NewSystemScript validates")
+}
+
+// SubjectValue is the noiseless truth of one subject property at sec under
+// overridden subject values; ok is false when the subject is absent or has no such
+// property. For a coupled property it is the truth a counterfactual on its inputs is
+// scored against.
+func (s *SystemScript) SubjectValue(subject, prop string, sec int, override map[string]float64) (float64, bool) {
+	i, ok := s.subjects[subject]
+	if !ok {
+		return 0, false
+	}
+	return s.subjectValue(s.sc.Subjects[i], prop, sec, override)
 }
 
 // NodeValues is the noiseless truth of every node property at sec, optionally under

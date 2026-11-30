@@ -2,11 +2,19 @@
 
     python ladder-study/eval/harness.py --dataset data/tier1/val.jsonl \
         --predictions runs/gbt.jsonl --out results/gbt.json [--items-out items.jsonl] \
-        [--reweight '{"plain": 0.6, "shared_driver": 0.2, ...}' | --reweight weights.json]
+        [--reweight '{"pod_node_same": 0.4, "pod_pod_same": 0.3, ...}' | --reweight weights.json] \
+        [--name-cells results/name_cells.json]
 
-Metrics are computed per (model_id, technique, seed), overall and per stratum
-(labelgen's ``stratum``); ``--reweight`` adds overall metrics reweighted to a target
-stratum mix next to those of the generated mix. The dataset, prediction
+Metrics are computed per (model_id, technique, seed), overall, per structural stratum
+(labelgen's ``h1_stratum``: the kinds of the candidate's ends and whether their metrics
+measure one resource, label-blind and the same for simulated and real records; a
+stratum whose evaluated tier-1 items are all of one class is flagged ``single_class``,
+its macro-F1 undefined) and per descriptive stratum (labelgen's mechanism/label-defined
+``stratum``). ``--reweight`` adds overall metrics reweighted to a target mix of
+``h1_stratum`` (``--reweight-by stratum`` for the descriptive one) next to those of the
+generated mix. ``--name-cells`` (name_cells.py, computed from the training split only)
+marks each item ``name_cell_mixed`` -- its metric-name pair occurs with both classes in
+training -- and adds metrics on the mixed and unmixed subsets. The dataset, prediction
 and items-out record schemas are in SCHEMA.md (labelgen's record is canonical:
 predictions join on the dataset ``id``); README.md gives the plan section each
 metric comes from.
@@ -47,6 +55,7 @@ from typing import Callable, Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import metrics as M  # noqa: E402
+import name_cells as NC  # noqa: E402
 from gate import GateResult, GateUnavailable, LabelgenGate  # noqa: E402
 
 HELDOUT_FAMILIES = frozenset({"saturation", "twin"})
@@ -192,14 +201,17 @@ def answer_key(truth):
 
 
 def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str], level: str,
-               require_transcript: bool = True, redact: bool = True) -> dict:
+               require_transcript: bool = True, redact: bool = True, name_cells: Optional[dict] = None) -> dict:
     label, rev, undirected = _labels(rec)
     from_id, to_id = rec["from"], rec["to"]
+    cell = NC.name_cell(from_id, to_id, undirected)
     row = {"item_id": pred["item_id"], "candidate_id": rec["candidate_id"], "family": rec["family"],
            "scenario": rec["scenario"], "scenario_seed": rec["seed"],
            "session": rec.get("session"), "config": rec.get("config"),
            "label": M.candidate_label(label, rev, undirected), "undirected": undirected,
-           "stratum": rec.get("stratum")}
+           "stratum": rec.get("stratum"), "h1_stratum": rec.get("h1_stratum"), "name_cell": cell,
+           "name_cell_mixed": (cell in name_cells["mixed"]) if name_cells is not None else None,
+           "name_cell_seen": (cell in name_cells["seen"]) if name_cells is not None else None}
     t0 = _tier0(rec)
 
     if "ladder_action" in pred:
@@ -320,10 +332,11 @@ def _finite(x: float) -> Optional[float]:
 
 
 NO_STRATUM = "none"  # the strata key of rows whose record has no stratum
+REWEIGHT_KEYS = ("h1_stratum", "stratum")
 
 
-def _stratum(r: dict) -> str:
-    return r.get("stratum") or NO_STRATUM
+def _stratum(r: dict, key: str = "stratum") -> str:
+    return r.get(key) or NO_STRATUM
 
 
 def _tier1_core(t1: list[dict], w=None) -> dict:
@@ -337,15 +350,23 @@ def _tier1_core(t1: list[dict], w=None) -> dict:
             "brier": M.weighted_brier(p, y, w)}
 
 
-def summarise_strata(rows: list[dict]) -> dict:
-    """Per stratum: the tier-1 metrics and label mix, and the ladder's mean utility."""
+def _tier1_block(t1: list[dict]) -> dict:
+    """The tier-1 metrics of a subset, flagged ``single_class`` when its items are all of
+    one class (macro-F1 is then undefined, and the subset cannot test H1)."""
+    npos = sum(r["y_true"] for r in t1)
+    return {"n": len(t1), "n_positive": npos, "single_class": npos in (0, len(t1)), **_tier1_core(t1)}
+
+
+def summarise_strata(rows: list[dict], key: str = "stratum") -> dict:
+    """Per stratum (``key``: ``stratum`` or ``h1_stratum``): the tier-1 metrics and label
+    mix, and the ladder's mean utility."""
     out: dict = {}
-    for s in sorted({_stratum(r) for r in rows}):
-        rs = [r for r in rows if _stratum(r) == s]
+    for s in sorted({_stratum(r, key) for r in rows}):
+        rs = [r for r in rows if _stratum(r, key) == s]
         block: dict = {"n": len(rs), "labels": dict(sorted(Counter(r["label"] for r in rs).items()))}
         t1 = [r for r in rs if r["kind"] == "tier1"]
         if t1:
-            block["tier1"] = {"n": len(t1), "n_positive": sum(r["y_true"] for r in t1), **_tier1_core(t1)}
+            block["tier1"] = _tier1_block(t1)
         ld = [r for r in rs if r["kind"] == "ladder"]
         if ld:
             block["ladder"] = {"n": len(ld), "utility_mean": statistics.fmean(r["utility"] for r in ld)}
@@ -353,20 +374,33 @@ def summarise_strata(rows: list[dict]) -> dict:
     return out
 
 
-def summarise_reweighted(rows: list[dict], target: dict) -> dict:
-    """Overall tier-1 and ladder metrics with each stratum given its ``target`` share
-    (metrics.stratum_weights)."""
+def summarise_name_cells(rows: list[dict]) -> dict:
+    """Tier-1 metrics on the mixed-name-cell subset (the item's metric-name pair holds both
+    classes in the training split) and on the rest, with the count of items whose cell
+    the training split never held."""
+    t1 = [r for r in rows if r["kind"] == "tier1" and r.get("name_cell_mixed") is not None]
+    out: dict = {"n_unseen_in_training": sum(not r["name_cell_seen"] for r in t1)}
+    for name, flag in (("mixed", True), ("unmixed", False)):
+        rs = [r for r in t1 if r["name_cell_mixed"] is flag]
+        if rs:
+            out[name] = _tier1_block(rs)
+    return out
+
+
+def summarise_reweighted(rows: list[dict], target: dict, key: str = "h1_stratum") -> dict:
+    """Overall tier-1 and ladder metrics with each stratum (``key``) given its ``target``
+    share (metrics.stratum_weights)."""
     out: dict = {}
     for kind in ("tier1", "ladder"):
         rs = [r for r in rows if r["kind"] == kind]
         if not rs:
             continue
-        missing = [r["item_id"] for r in rs if not r.get("stratum")]
+        missing = [r["item_id"] for r in rs if not r.get(key)]
         if missing:
-            raise DataError(f"--reweight needs a stratum on every record; {len(missing)} have none "
-                            f"(e.g. {missing[:3]}): re-export with a labelgen that writes `stratum`")
-        w, rep = M.stratum_weights([r["stratum"] for r in rs], target)
-        block = {"n": len(rs), **rep}
+            raise DataError(f"--reweight needs `{key}` on every record; {len(missing)} have none "
+                            f"(e.g. {missing[:3]}): re-export with a labelgen that writes `{key}`")
+        w, rep = M.stratum_weights([r[key] for r in rs], target)
+        block = {"n": len(rs), "by": key, **rep}
         if kind == "tier1":
             block.update(_tier1_core(rs, w))
         else:
@@ -416,7 +450,8 @@ def summarise_tier2_explain(ex: list[dict]) -> dict:
             "majority_baseline": {"accuracy": hits / n}, "by_template": by_t}
 
 
-def summarise(rows: list[dict], preds: list[dict], level: str, reweight: Optional[dict] = None) -> dict:
+def summarise(rows: list[dict], preds: list[dict], level: str, reweight: Optional[dict] = None,
+              reweight_by: str = "h1_stratum") -> dict:
     out: dict = {"n": len(rows), "families": dict(Counter(r["family"] for r in rows)),
                  "n_scenarios": len({r["scenario"] for r in rows})}
     t1 = [r for r in rows if r["kind"] == "tier1"]
@@ -453,9 +488,12 @@ def summarise(rows: list[dict], preds: list[dict], level: str, reweight: Optiona
             "escalation_rate": M.escalation_rate(r["tier_reached"] for r in ld),
             "outcomes": dict(Counter(r["outcome"] for r in ld)), "actions": dict(Counter(r["action"] for r in ld)),
         }
-    out["strata"] = summarise_strata(rows)
+    out["h1_strata"] = summarise_strata(rows, "h1_stratum")
+    out["strata"] = summarise_strata(rows, "stratum")
+    if any(r.get("name_cell_mixed") is not None for r in rows):
+        out["name_cells"] = summarise_name_cells(rows)
     if reweight is not None:
-        out["reweighted"] = summarise_reweighted(rows, reweight)
+        out["reweighted"] = summarise_reweighted(rows, reweight, reweight_by)
     out["cost"] = {
         "median_latency_ms": _median([p.get("latency_ms") for p in preds]),
         "peak_mem_mb": max((p["peak_mem_mb"] for p in preds if p.get("peak_mem_mb") is not None), default=None),
@@ -467,9 +505,12 @@ def summarise(rows: list[dict], preds: list[dict], level: str, reweight: Optiona
 def evaluate(dataset: dict[str, dict], predictions: list[dict], gate: Optional[Callable] = None,
              snapshots: Optional[str] = None, level: str = "full", allow_heldout: bool = False,
              reweight: Optional[dict] = None, require_transcript: bool = True,
-             redact: bool = True) -> tuple[dict, list]:
+             redact: bool = True, reweight_by: str = "h1_stratum",
+             name_cells: Optional[dict] = None) -> tuple[dict, list]:
     if level not in M.LEVELS:
         raise DataError(f"unknown level {level!r}")
+    if reweight_by not in REWEIGHT_KEYS:
+        raise DataError(f"--reweight-by must be one of {REWEIGHT_KEYS}, got {reweight_by!r}")
     joined, seen = [], set()
     for p in predictions:
         for f in ("item_id", "model_id", "seed"):
@@ -493,7 +534,7 @@ def evaluate(dataset: dict[str, dict], predictions: list[dict], gate: Optional[C
     groups: dict = defaultdict(lambda: ([], []))
     items = []
     for p, rec in joined:
-        row = score_item(p, rec, gate, snapshots, level, require_transcript, redact)
+        row = score_item(p, rec, gate, snapshots, level, require_transcript, redact, name_cells)
         row.update(model_id=p["model_id"], technique=p.get("technique"), seed=p["seed"])
         g = groups[(p["model_id"], p.get("technique"), p["seed"])]
         g[0].append(row)
@@ -504,9 +545,13 @@ def evaluate(dataset: dict[str, dict], predictions: list[dict], gate: Optional[C
                "groups": []}
     if reweight is not None:
         summary["reweight_target"] = dict(sorted(reweight.items()))
+        summary["reweight_by"] = reweight_by
+    if name_cells is not None:
+        summary["name_cells"] = {"n_mixed_in_training": len(name_cells["mixed"]),
+                                 "n_cells_in_training": len(name_cells["seen"])}
     for (model, tech, seed), (rows, preds) in sorted(groups.items(), key=lambda kv: tuple(map(str, kv[0]))):
         summary["groups"].append({"model_id": model, "technique": tech, "seed": seed,
-                                  **summarise(rows, preds, level, reweight)})
+                                  **summarise(rows, preds, level, reweight, reweight_by)})
     return summary, items
 
 
@@ -540,6 +585,10 @@ def main(argv=None) -> int:
                     help="permit saturation/twin families and the real set (only after pre-registration)")
     ap.add_argument("--reweight", help="target stratum weights, as a JSON object or a JSON file: adds overall "
                                        "metrics reweighted to that stratum mix (see SCHEMA.md)")
+    ap.add_argument("--reweight-by", default="h1_stratum", choices=REWEIGHT_KEYS,
+                    help="the record field --reweight's keys name (default: the structural h1_stratum)")
+    ap.add_argument("--name-cells", help="name_cells.py output, computed from the training split only: marks "
+                                         "each item name_cell_mixed and reports the mixed-name-cell subset")
     ap.add_argument("--require-transcript", action=argparse.BooleanOptionalAction, default=True,
                     help="tier 2: gate each answer against its episode's tool calls (the prediction's "
                          "`transcript`); an answer without one fails (default on)")
@@ -548,9 +597,16 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         reweight = load_reweight(a.reweight) if a.reweight else None
+        cells = None
+        if a.name_cells:
+            try:
+                cells = NC.load(a.name_cells)
+            except (OSError, ValueError) as e:
+                raise DataError(f"--name-cells: {e}") from e
         ds = load_dataset(a.dataset, a.allow_heldout)
         summary, items = evaluate(ds, read_jsonl(a.predictions), LabelgenGate(a.gate_bin), a.snapshots,
-                                  a.level, a.allow_heldout, reweight, a.require_transcript, a.redact)
+                                  a.level, a.allow_heldout, reweight, a.require_transcript, a.redact,
+                                  a.reweight_by, cells)
     except (HeldOutError, DataError, GateUnavailable) as e:
         print(f"harness: {e}", file=sys.stderr)
         return 2

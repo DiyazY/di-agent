@@ -44,18 +44,26 @@ func (p Pair) String() string { return p.From + "->" + p.To }
 // properties are not emitted and get no labels, but they are drivers: a node
 // property only a hidden subject drives is spurious against every emitted subject.
 //
-// The generating graph has an edge from each input of a coupling to the node property
-// it drives: every subject's property `of` into a sum, and into a logistic over a
-// subject property; the node property `of` into a logistic over it. A property's
-// drivers are the subject schedules it depends on through that graph — a subject
-// property is its own driver — and two schedules are one driver when they differ at
-// most in amplitude and offset while both are present (see driverSegments).
+// The generating graph has an edge from each input of a coupling to the property it
+// drives: every subject's property `of` into a node sum, and into a node logistic
+// over a subject property; the node property `of` into a logistic over it; each of a
+// coupled subject property's inputs into it (pod → pod: a hog's CPU into its victim's
+// throttling). A property's drivers are the subject schedules it depends on through
+// that graph — a scheduled subject property is its own driver; a coupled one has its
+// inputs' drivers over the time its subject is present — and two schedules are one
+// driver when they differ at most in amplitude and offset while both are present (see
+// driverSegments). So a hog's CPU → its victim's throttling is causal, any chain
+// through it (into a node property that reads the victim's) is causal, the victim's
+// throttling and the node's CPU total are confounded (the hog drives both), and the
+// reverse of a causal pair is spurious.
 func Labels(s Scenario) map[Pair]Label {
 	var props []string
-	parents := map[string][]string{} // node property → the properties its coupling reads
+	parents := map[string][]string{} // property → the properties its coupling reads
 	composition := map[Pair]bool{}
-	drivers := map[string][]driverSeg{} // property → its drivers' schedule segments
-	byMetric := map[string][]string{}   // subject metric → its properties, one per subject
+	drivers := map[string][]driverSeg{}  // property → its drivers' schedule segments
+	byMetric := map[string][]string{}    // subject metric → its properties, one per subject
+	var coupled []string                 // coupled subject properties
+	presence := map[string][]driverSeg{} // coupled subject property → its subject's stretches
 	for _, sub := range s.Subjects {
 		for _, name := range sortedKeys(sub.Properties) {
 			id := name + "@" + sub.ID
@@ -63,7 +71,14 @@ func Labels(s Scenario) map[Pair]Label {
 				props = append(props, id) // a hidden subject drives, but is not emitted
 			}
 			byMetric[name] = append(byMetric[name], id)
-			drivers[id] = driverSegments(sub, sub.Properties[name], s.DurationSeconds)
+			ps := sub.Properties[name]
+			if ps.Coupled() {
+				coupled = append(coupled, id)
+				parents[id] = append([]string(nil), ps.Inputs...)
+				presence[id] = presenceOf(sub)
+				continue
+			}
+			drivers[id] = driverSegments(sub, ps, s.DurationSeconds)
 		}
 	}
 	nodeNames := sortedKeys(s.Node)
@@ -90,9 +105,8 @@ func Labels(s Scenario) map[Pair]Label {
 		}
 	}
 
-	// Ancestors and drivers of node properties: a logistic reads at most one node
-	// property, which is not itself logistic (Validate), so the graph is two levels
-	// deep at most, but the walk does not rely on it.
+	// Ancestors and drivers of coupled subject properties and node properties: the
+	// graph is acyclic (Validate), and the walk does not rely on its depth.
 	ancestors := map[string]map[string]bool{}
 	var walk func(id string, seen map[string]bool) map[string]bool
 	walk = func(id string, seen map[string]bool) map[string]bool {
@@ -112,9 +126,15 @@ func Labels(s Scenario) map[Pair]Label {
 			}
 			d = append(d, drivers[p]...)
 		}
+		if win, ok := presence[id]; ok {
+			d = within(d, win) // a coupled property is there only while its subject is
+		}
 		drivers[id] = d
 		ancestors[id] = a
 		return a
+	}
+	for _, id := range coupled {
+		walk(id, map[string]bool{})
 	}
 	for _, name := range nodeNames {
 		walk(name, map[string]bool{})
@@ -219,6 +239,35 @@ func driverSegments(sub SubjectSpec, ps PropertySpec, duration int) []driverSeg 
 	}
 	key := strings.Join([]string{head, fmt.Sprint(sub.Arrive), opt(sub.Depart), opt(sub.Return)}, "|")
 	return clip(driverSeg{key: key, from: 0, to: math.MaxInt})
+}
+
+// presenceOf is the stretches over which a subject is present, as driverSegs without
+// a key: [arrive, depart) and, after a return, [return, ∞).
+func presenceOf(sub SubjectSpec) []driverSeg {
+	first := driverSeg{from: sub.Arrive, to: math.MaxInt}
+	if sub.Depart != nil {
+		first.to = *sub.Depart
+	}
+	out := []driverSeg{first}
+	if sub.Return != nil {
+		out = append(out, driverSeg{from: *sub.Return, to: math.MaxInt})
+	}
+	return out
+}
+
+// within clips each driver segment to each presence stretch, dropping what falls
+// outside them all.
+func within(segs, win []driverSeg) []driverSeg {
+	var out []driverSeg
+	for _, d := range segs {
+		for _, w := range win {
+			c := driverSeg{key: d.key, from: max(d.from, w.from), to: min(d.to, w.to)}
+			if c.from < c.to {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
 }
 
 // intersects reports whether two driver sets share a schedule over a time both run it.

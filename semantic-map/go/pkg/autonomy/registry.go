@@ -112,6 +112,16 @@ func NewTool(name string, m Map) (Tool, error) {
 	return f(m), nil
 }
 
+// NewRenderer builds the named evidence renderer, as Build does. A reader of the
+// journal re-renders a recorded review's evidence this way.
+func NewRenderer(name string) (Renderer, error) {
+	f, err := renderers.get("renderer", name)
+	if err != nil {
+		return nil, err
+	}
+	return f(), nil
+}
+
 // Parts names what to build. "none" (or empty) for a backend leaves that tier out.
 type Parts struct {
 	Renderer string

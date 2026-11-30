@@ -93,13 +93,36 @@ type SubjectSpec struct {
 	Properties map[string]PropertySpec `json:"properties"`
 }
 
-// PropertySpec is a load schedule, relative to the subject's arrival (or return).
+// PropertySpec is either a load schedule (Pattern) or a coupling to other subjects'
+// properties (Coupling), never both.
+//
+// A schedule runs relative to the subject's arrival (or return):
 //
 //	constant: Value
 //	ramp:     Min → Max over Period seconds, then Max
 //	sine:     between Min and Max with Period seconds
 //	burst:    Min, except Max during [BurstStart, BurstStart+BurstDuration), repeating
 //	          every Period seconds when Period > 0
+//
+// A coupled property is computed from Inputs, each <metric>@<subject> naming another
+// subject property (hidden subjects included, a coupled one too, but no cycle):
+//
+//	sum:      base + gain·Σ inputs
+//	logistic: σ(gain·(base + Σ inputs − theta)/k)
+//
+// with Gain and DelaySeconds as on a node Coupling: an input absent at the second it
+// is read (its subject not present, or before the start) contributes nothing. The
+// property exists only while its own subject is present, and Range clips it as it
+// clips a schedule. This is how one subject drives another — a CPU hog taking cycles
+// a co-located victim needs, so the victim's cpu_contention_ratio rises (a logistic)
+// and its cpu_utilization falls (a sum with a negative gain) with the hog's load: the
+// labels call each input → the property causal (and every path through it).
+// Subject properties are evaluated before node properties, so a node coupling may
+// read a coupled subject property; a coupled property cannot read a node property.
+//
+// Mechanism is the generator's tag for the coupling (contention), ground truth like
+// Coupling.Mechanism: ignored by the simulation and the labels, and it must never
+// reach a sample, the map, a rendering or a tool's output.
 type PropertySpec struct {
 	Pattern       string      `json:"pattern"`
 	Value         float64     `json:"value"`
@@ -110,6 +133,32 @@ type PropertySpec struct {
 	BurstDuration int         `json:"burst_duration"`
 	Unit          string      `json:"unit"`
 	Range         *[2]float64 `json:"range,omitempty"`
+
+	Coupling     string   `json:"coupling,omitempty"`
+	Inputs       []string `json:"inputs,omitempty"`
+	Base         float64  `json:"base,omitempty"`
+	Theta        float64  `json:"theta,omitempty"`
+	K            float64  `json:"k,omitempty"`
+	Gain         *float64 `json:"gain,omitempty"`
+	DelaySeconds int      `json:"delay_seconds,omitempty"`
+	Mechanism    string   `json:"mechanism,omitempty"`
+}
+
+// Coupled reports whether the property is computed from other subjects' properties.
+func (p PropertySpec) Coupled() bool { return p.Coupling != "" }
+
+// GainOrDefault is the coupled property's gain: +1 when none is set.
+func (p PropertySpec) GainOrDefault() float64 {
+	if p.Gain == nil {
+		return 1
+	}
+	return *p.Gain
+}
+
+// splitRef splits <metric>@<subject>.
+func splitRef(ref string) (metric, subject string, ok bool) {
+	metric, subject, ok = strings.Cut(ref, "@")
+	return metric, subject, ok && metric != "" && subject != ""
 }
 
 // Expectations are the assertions the runner checks against the scenario's truth.
@@ -148,6 +197,7 @@ type ExpectedCounterfactual struct {
 
 var patterns = map[string]bool{"constant": true, "ramp": true, "sine": true, "burst": true}
 var couplings = map[string]bool{"sum": true, "logistic": true, "none": true}
+var subjectCouplings = map[string]bool{"sum": true, "logistic": true}
 
 // LoadScenario reads and validates a scenario file.
 func LoadScenario(path string) (*Scenario, error) {
@@ -184,7 +234,11 @@ func (s *Scenario) Validate() error {
 			if !types.ValidMetricType(name) {
 				return fmt.Errorf("subject %s property %q is not a metric type over [A-Za-z0-9._-]", sub.ID, name)
 			}
-			if !patterns[p.Pattern] {
+			if p.Coupled() {
+				if p.Pattern != "" {
+					return fmt.Errorf("subject %s property %s: a property has a pattern or a coupling, not both", sub.ID, name)
+				}
+			} else if !patterns[p.Pattern] {
 				return fmt.Errorf("subject %s property %s: unknown pattern %q", sub.ID, name, p.Pattern)
 			}
 			if p.Range != nil && p.Range[1] <= p.Range[0] {
@@ -200,6 +254,9 @@ func (s *Scenario) Validate() error {
 		if sub.Return != nil && (sub.Depart == nil || *sub.Return <= *sub.Depart) {
 			return fmt.Errorf("subject %s returns without departing first", sub.ID)
 		}
+	}
+	if err := s.validateSubjectCouplings(); err != nil {
+		return err
 	}
 	// What `of` may name: a subject property (for sum, and for logistic over a sum)
 	// or a non-logistic node property (for logistic). A name that matches nothing
@@ -290,6 +347,87 @@ func (s *Scenario) Validate() error {
 			if !found {
 				return fmt.Errorf("counterfactual on %s: assume key %q names no subject property", cf.Target, key)
 			}
+		}
+	}
+	return nil
+}
+
+// validateSubjectCouplings checks every coupled subject property: a known coupling,
+// inputs that name existing subject properties (each once, never itself), a finite
+// non-zero gain, k > 0 on a logistic, no negative delay, and no cycle — a coupled
+// property evaluated from itself would have no value.
+func (s *Scenario) validateSubjectCouplings() error {
+	props := map[string]PropertySpec{}
+	for _, sub := range s.Subjects {
+		for name, p := range sub.Properties {
+			props[name+"@"+sub.ID] = p
+		}
+	}
+	ids := sortedKeys(props)
+	for _, id := range ids {
+		p := props[id]
+		if !p.Coupled() {
+			continue
+		}
+		if !subjectCouplings[p.Coupling] {
+			return fmt.Errorf("subject property %s: unknown coupling %q (sum or logistic)", id, p.Coupling)
+		}
+		if len(p.Inputs) == 0 {
+			return fmt.Errorf("subject property %s: coupling %s needs inputs", id, p.Coupling)
+		}
+		seen := map[string]bool{}
+		for _, in := range p.Inputs {
+			if _, _, ok := splitRef(in); !ok {
+				return fmt.Errorf("subject property %s: input %q must be <metric>@<subject>", id, in)
+			}
+			if _, ok := props[in]; !ok {
+				return fmt.Errorf("subject property %s: input %q names no subject property", id, in)
+			}
+			if in == id {
+				return fmt.Errorf("subject property %s reads itself", id)
+			}
+			if seen[in] {
+				return fmt.Errorf("subject property %s: input %q listed twice", id, in)
+			}
+			seen[in] = true
+		}
+		if p.DelaySeconds < 0 {
+			return fmt.Errorf("subject property %s: delay_seconds must not be negative", id)
+		}
+		if p.Gain != nil && (*p.Gain == 0 || math.IsNaN(*p.Gain) || math.IsInf(*p.Gain, 0)) {
+			return fmt.Errorf("subject property %s: gain must be a finite non-zero number (omit it for +1)", id)
+		}
+		if p.Coupling == "logistic" && p.K <= 0 {
+			return fmt.Errorf("subject property %s: logistic needs k > 0", id)
+		}
+	}
+	// Cycles: depth-first over the inputs, grey while on the stack.
+	const (
+		white = iota
+		grey
+		black
+	)
+	colour := map[string]int{}
+	var visit func(id string, path []string) error
+	visit = func(id string, path []string) error {
+		switch colour[id] {
+		case grey:
+			return fmt.Errorf("subject couplings form a cycle: %s", strings.Join(append(path, id), " -> "))
+		case black:
+			return nil
+		}
+		colour[id] = grey
+		for _, in := range props[id].Inputs {
+			if err := visit(in, append(path, id)); err != nil {
+				return err
+			}
+		}
+		colour[id] = black
+		return nil
+	}
+	for _, id := range ids {
+		if err := visit(id, nil); err != nil {
+			return err
 		}
 	}
 	return nil

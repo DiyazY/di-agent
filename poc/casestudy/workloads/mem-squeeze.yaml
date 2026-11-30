@@ -7,7 +7,11 @@ spec:
     image: busybox:1.36
     # 86 s of buffered writes through a 64 Mi limit: the page cache must be reclaimed
     # as fast as it fills, which is memory pressure. Then 87 s idle: a 173 s cycle.
-    command: ["sh", "-c", "while true; do end=$(( $(date +%s) + 86 )); while [ $(date +%s) -lt $end ]; do dd if=/dev/zero of=/data/f bs=1M count=256 2>/dev/null; done; sleep 87; done"]
+    # Optional (ladder-study/realset; unset = as described): BUSY / IDLE, BLOCK_MB (per dd,
+    # default 256), PAUSE (s after each dd), KEEP (each dd a new file, written through with
+    # fsync and kept, all removed at the end of the busy phase: page cache that grows, is
+    # written back and is freed, under a memory limit set large enough to hold it).
+    command: ["sh", "-c", "i=0; while true; do end=$(( $(date +%s) + ${BUSY:-86} )); while [ $(date +%s) -lt $end ]; do dd if=/dev/zero of=/data/f${KEEP:+$i} bs=1M count=${BLOCK_MB:-256} ${KEEP:+conv=fsync} 2>/dev/null; i=$((i + 1)); ${PAUSE:+sleep $PAUSE}; done; ${KEEP:+rm -f /data/f*}; sleep ${IDLE:-87}; done"]
     resources: { requests: { cpu: 50m, memory: 16Mi }, limits: { cpu: 300m, memory: 64Mi } }
     volumeMounts: [{ name: data, mountPath: /data }]
   volumes: [{ name: data, emptyDir: {} }]

@@ -1,6 +1,7 @@
 """Tests for families.py. Run: python3 -m unittest discover ladder-study/gen"""
 
 import json
+import math
 import os
 import re
 import sys
@@ -92,12 +93,24 @@ class TestValidity(unittest.TestCase):
             props = set()
             ids = [s["id"] for s in sc["subjects"]]
             self.assertEqual(len(ids), len(set(ids)), ctx)
+            refs = {"%s@%s" % (m, s["id"]) for s in sc["subjects"] for m in s["properties"]}
             for sub in sc["subjects"]:
                 self.assertRegex(sub["id"], subject, ctx)
                 self.assertTrue(sub["properties"], ctx)
                 for name, ps in sub["properties"].items():
                     self.assertRegex(name, metric)
-                    self.assertIn(ps["pattern"], ("constant", "ramp", "sine", "burst"))
+                    if F.coupled(ps):
+                        # a coupled subject property: pattern or coupling, never both
+                        self.assertNotIn("pattern", ps, ctx)
+                        self.assertIn(ps["coupling"], ("sum", "logistic"), ctx)
+                        self.assertTrue(ps["inputs"], ctx)
+                        for ref in ps["inputs"]:
+                            self.assertIn(ref, refs, ctx)
+                            self.assertNotEqual(ref, "%s@%s" % (name, sub["id"]), ctx)
+                        if ps["coupling"] == "logistic":
+                            self.assertGreater(ps["k"], 0, ctx)
+                    else:
+                        self.assertIn(ps["pattern"], ("constant", "ramp", "sine", "burst"))
                     props.add(name)
                 if "depart" in sub:
                     self.assertGreater(sub["depart"], sub["arrive"], ctx)
@@ -122,19 +135,29 @@ class TestValidity(unittest.TestCase):
             catalogue = set(re.findall(r'MetricType = "([a-z_]+)"', fh.read()))
         allowed = catalogue | set(F.FREE_BASE)
         pod_names = set(F.POD_METRICS)
+        self.assertIn(F.VICTIM_METRIC, catalogue)
         for fam, seed, sc, _ in all_scenarios():
             ctx = "%s/%d" % (fam, seed)
             for sub in sc["subjects"]:
-                for m in sub["properties"]:
+                for m, ps in sub["properties"].items():
                     if sub.get("hidden"):
-                        # hidden load carries ext_<the node property it drives>
+                        # hidden load carries ext_<the property it drives>: a node
+                        # property, or a victim's cpu_contention_ratio and share
                         self.assertTrue(m.startswith("ext_"), ctx)
                         self.assertIn(m[4:], allowed, ctx)
-                        self.assertEqual(sc["node"][m[4:]]["of"], m, ctx)
+                        if m[4:] == F.VICTIM_METRIC:
+                            ref = "%s@%s" % (m, sub["id"])
+                            self.assertTrue(any(ref in p.get("inputs", ()) for s in pods(sc)
+                                                for p in s["properties"].values()), ctx)
+                        else:
+                            self.assertEqual(sc["node"][m[4:]]["of"], m, ctx)
                     else:
                         self.assertIn(m, allowed, ctx)
-                        self.assertIn(m, pod_names, ctx)
                         self.assertTrue(sub["id"].startswith("pod:"), ctx)
+                        if m == F.VICTIM_METRIC:
+                            self.assertTrue(F.coupled(ps), ctx)
+                        else:
+                            self.assertIn(m, pod_names, ctx)
             for name, c in sc["node"].items():
                 self.assertIn(name, allowed, ctx)
                 self.assertNotEqual(name, "memory_admission_headroom_ratio", ctx)  # kept out of discovery
@@ -166,7 +189,10 @@ class TestValidity(unittest.TestCase):
             for name, c in sc["node"].items():
                 if c["coupling"] != "logistic":
                     continue
-                xs = [F.logistic_input(sc, c, t) for t in F.ticks(sc)]
+                # the input as read inside the run: a lagged logistic's first reads fall
+                # before the start, where no pod is present yet (place_logistics places
+                # against the input as it is over the run)
+                xs = [F.logistic_input(sc, c, t) for t in F.ticks(sc) if t >= c.get("delay_seconds", 0)]
                 width = max(xs) - min(xs)
                 if fam == "saturation":
                     self.assertLessEqual(c["k"], 0.08 * width + 0.002, "%s/%d" % (fam, seed))
@@ -194,6 +220,17 @@ class TestValidity(unittest.TestCase):
 
 def mech(sc, name):
     return sc["node"][name]["mechanism"]
+
+
+def hidden_target_mech(sc, sub, hm):
+    """The mechanism of what hidden load `hm` on `sub` drives: a node property, or the
+    victim properties that read it."""
+    if hm[4:] in sc["node"]:
+        return mech(sc, hm[4:])
+    ref = "%s@%s" % (hm, sub["id"])
+    (m,) = {p["mechanism"] for s in sc["subjects"] for p in s["properties"].values()
+            if ref in p.get("inputs", ())}
+    return m
 
 
 class TestMechanisms(unittest.TestCase):
@@ -232,8 +269,7 @@ class TestMechanisms(unittest.TestCase):
                 if not sub.get("hidden"):
                     continue
                 (hm, ps), = sub["properties"].items()
-                name = hm[4:]
-                if mech(sc, name) != "hidden_exact":
+                if hidden_target_mech(sc, sub, hm) != "hidden_exact":
                     continue
                 seen += 1
                 ctx = "%s/%d %s" % (fam, seed, sub["id"])
@@ -294,6 +330,7 @@ class TestParams(unittest.TestCase):
             self.assertEqual(g["hidden_exact_p"], F.FAMILY_PARAMS[fam]["hidden_exact_p"])
             self.assertEqual(g["ext_weight"], F.FAMILY_PARAMS[fam]["ext_weight"])
             self.assertEqual(g["derived_weights"], {n: dict(o) for n, o in F.DERIVED.items()})
+            self.assertEqual(g["contention_p"], F.FAMILY_PARAMS[fam]["contention_p"])
 
     def test_overrides_change_the_mix_and_are_recorded(self):
         p = F.family_params("linear", hidden_exact_p=0.0, ext_weight=0.0)
@@ -316,6 +353,176 @@ class TestParams(unittest.TestCase):
                 g = json.load(fh)["generator"]
             self.assertEqual((g["hidden_exact_p"], g["ext_weight"]), (1.0, 2.0))
             self.assertEqual(g["derived_weights"]["io_pressure_ratio"]["memory_utilization"], 0.6)
+
+
+def throttles(sc):
+    """[(victim subject, its coupled cpu_contention_ratio spec)]."""
+    return [(s, s["properties"][m]) for _, s, m in F.coupled_ids(sc) if m == F.VICTIM_METRIC]
+
+
+def shares(sc):
+    """[(victim subject, its coupled, falling cpu_utilization spec)]."""
+    return [(s, s["properties"][m]) for _, s, m in F.coupled_ids(sc) if m == F.HOG_METRIC]
+
+
+class TestContention(unittest.TestCase):
+    """Pod -> pod contention: a CPU hog raises a co-located pod's cpu_contention_ratio
+    and lowers its CPU share."""
+
+    def test_victims_carry_contention_and_a_falling_share(self):
+        # crowding shows as run-queue wait and lost share, not as CFS throttling
+        n = 0
+        for fam, seed, sc, _ in all_scenarios():
+            ctx = "%s/%d" % (fam, seed)
+            for sub in pods(sc):
+                self.assertNotIn("cpu_throttle_ratio", sub["properties"], ctx)
+            for victim, share in shares(sc):
+                n += 1
+                cont = victim["properties"][F.VICTIM_METRIC]
+                self.assertEqual(share["coupling"], "sum", ctx)
+                self.assertEqual(share["inputs"], cont["inputs"], ctx)
+                self.assertEqual(share["mechanism"], cont["mechanism"], ctx)
+                self.assertEqual(share.get("delay_seconds", 0), cont.get("delay_seconds", 0), ctx)
+                self.assertLess(share["gain"], 0, ctx)
+                self.assertGreaterEqual(share["gain"], -F.VICTIM_MAX_GAIN - 1e-9, ctx)
+                ys = [v for v in F.property_series(sc, victim, F.HOG_METRIC) if v is not None]
+                self.assertGreaterEqual(max(ys) - min(ys), 0.03, ctx)
+                self.assertLessEqual(max(ys), share["base"] + 1e-9, ctx)
+                self.assertGreater(min(ys), 0, ctx)
+            self.assertEqual(len(shares(sc)), len(throttles(sc)), ctx)
+        self.assertGreater(n, 10)
+
+    def test_contention_and_decoys_are_well_formed(self):
+        counts = {"contention": 0, "hidden_exact": 0, "hidden_other": 0}
+        for fam, seed, sc, groups in all_scenarios():
+            ctx = "%s/%d" % (fam, seed)
+            by_id = {s["id"]: s for s in sc["subjects"]}
+            for victim, ps in throttles(sc):
+                self.assertEqual(ps["coupling"], "logistic", ctx)
+                self.assertIn(ps["mechanism"], F.SUBJECT_MECHANISMS, ctx)
+                counts[ps["mechanism"]] += 1
+                (ref,) = ps["inputs"]
+                m, sid = ref.split("@", 1)
+                src = by_id[sid]
+                self.assertNotEqual(sid, victim["id"], ctx)
+                self.assertFalse(victim.get("hidden"), ctx)
+                if ps["mechanism"] == "contention":
+                    # an emitted pod's moving CPU
+                    self.assertEqual(m, F.HOG_METRIC, ctx)
+                    self.assertFalse(src.get("hidden"), ctx)
+                    self.assertNotEqual(src["properties"][m]["pattern"], "constant", ctx)
+                else:
+                    self.assertTrue(src.get("hidden"), ctx)
+                    self.assertEqual(m, "ext_" + F.VICTIM_METRIC, ctx)
+                    pid = "%s@%s" % (m, sid)
+                    cpu_groups = {groups["%s@%s" % (F.HOG_METRIC, s["id"])] for s in pods(sc)
+                                  if F.HOG_METRIC in s["properties"]}
+                    # hidden_exact runs a CPU pod's schedule; hidden_other its own, and
+                    # the victim is not on that pod
+                    self.assertEqual(groups[pid] in cpu_groups, ps["mechanism"] == "hidden_exact", ctx)
+                    if ps["mechanism"] == "hidden_exact":
+                        for vm in victim["properties"]:
+                            self.assertNotEqual(groups.get("%s@%s" % (vm, victim["id"])), groups[pid], ctx)
+                ys = [v for v in F.property_series(sc, victim, F.VICTIM_METRIC) if v is not None]
+                self.assertGreaterEqual(max(ys) - min(ys), 0.03, ctx)
+                # a victim is a pod of its own: its share and its contention, nothing else
+                self.assertEqual(set(victim["properties"]), set(F.VICTIM_PROPS), ctx)
+        for k, n in counts.items():
+            self.assertGreater(n, 5, "%s: %s" % (k, counts))
+
+    def test_contention_rate_keeps_pod_pairs_mostly_negative(self):
+        # per scenario: at most a handful of causal pod -> pod pairs among many pod pairs
+        n_sc = with_contention = 0
+        for fam in TRAINING:
+            for seed in SEEDS:
+                sc = F.generate(fam, seed)
+                n_sc += 1
+                causal = sum(1 for _, ps in throttles(sc) if ps["mechanism"] == "contention")
+                with_contention += causal > 0
+                n_props = sum(len(s["properties"]) for s in pods(sc))
+                self.assertLessEqual(causal, 2)
+                self.assertLess(causal, n_props * (n_props - 1) / 2 / 4, "%s/%d" % (fam, seed))
+        self.assertTrue(0.25 < with_contention / n_sc < 0.75, with_contention / n_sc)
+
+    def test_contention_p_zero_and_one(self):
+        for fam in ("linear", "churn"):
+            for seed in range(4):
+                sc = F.generate(fam, seed, F.family_params(fam, contention_p=0.0))
+                self.assertEqual(throttles(sc), [], "%s/%d" % (fam, seed))
+                self.assertEqual(sc["generator"]["contention_p"], 0.0)
+                sc = F.generate(fam, seed, F.family_params(fam, contention_p=1.0))
+                mechs = [ps["mechanism"] for _, ps in throttles(sc)]
+                # a hog needs a pod whose CPU moves (a constant pod drives nothing)
+                movers = [s for s in pods(sc) if F.HOG_METRIC in s["properties"]
+                          and s["properties"][F.HOG_METRIC].get("pattern", "constant") != "constant"]
+                self.assertEqual("contention" in mechs, bool(movers), "%s/%d" % (fam, seed))
+                self.assertTrue(set(mechs) & {"hidden_exact", "hidden_other"}, "%s/%d" % (fam, seed))
+        with self.assertRaises(ValueError):
+            F.family_params("linear", contention_p=1.5)
+
+    def test_cli_contention_p(self):
+        with tempfile.TemporaryDirectory() as d:
+            F.main(["--family", "linear", "--count", "1", "--seed", "5", "--out", d, "--contention-p", "0"])
+            with open(os.path.join(d, "linear", "5.json")) as fh:
+                sc = json.load(fh)
+            self.assertEqual(sc["generator"]["contention_p"], 0.0)
+            self.assertEqual(throttles(sc), [])
+
+    def test_victim_levels_do_not_reveal_contention(self):
+        # level parity for both victim properties: contention-driven and decoy victims
+        # go through one placement, so their levels match
+        scs = [F.generate(f, s, F.family_params(f, contention_p=0.9)) for f in TRAINING for s in range(200, 208)]
+        rows = [r[0] for r in F.check_level_parity(scs, min_n=10)]
+        self.assertIn(F.VICTIM_METRIC + "@pod", rows, "too few contention properties of each kind")
+        self.assertIn(F.HOG_METRIC + "@pod", rows, "too few victim shares of each kind")
+
+    def test_saturation_contention_is_steep(self):
+        seen = 0
+        for seed in SEEDS:
+            sc = F.generate("saturation", seed)
+            for victim, ps in throttles(sc):
+                seen += 1
+                xs = [F.coupled_input(sc, ps, t) for t in F.ticks(sc) if F.active(victim, t)]
+                self.assertLessEqual(ps["k"], 0.08 * (max(xs) - min(xs)) + 0.002)
+        self.assertGreater(seen, 0)
+
+    def test_coupled_delay_only_in_lagged(self):
+        lagged = 0
+        for fam, seed, sc, _ in all_scenarios():
+            for _, ps in throttles(sc):
+                d = ps.get("delay_seconds", 0)
+                if fam != "lagged":
+                    self.assertEqual(d, 0, "%s/%d" % (fam, seed))
+                else:
+                    self.assertEqual(d % sc["tick_seconds"], 0)
+                    lagged += d > 0
+        self.assertGreater(lagged, 0)
+
+    def test_coupled_value_matches_go_formula(self):
+        sc = F.generate("linear", 1, F.family_params("linear", contention_p=1.0))
+        victim, ps = throttles(sc)[0]
+        for t in (1000, 2000, 3000):
+            self.assertTrue(F.active(victim, t))
+            x = F.coupled_input(sc, ps, t)
+            want = 1 / (1 + math.exp(-(x - ps["theta"]) / ps["k"]))
+            self.assertAlmostEqual(F.subject_value(victim, F.VICTIM_METRIC, t, sc), want, places=9)
+            # the share: base + gain * the inputs (scenario.go: sum)
+            share = victim["properties"][F.HOG_METRIC]
+            x = F.coupled_input(sc, share, t) - share["base"]
+            self.assertAlmostEqual(F.subject_value(victim, F.HOG_METRIC, t, sc),
+                                   share["base"] + share["gain"] * x, places=9)
+
+    def test_anonymise_aliases_inputs(self):
+        sc = F.generate("linear", 1, F.family_params("linear", contention_p=1.0))
+        an = F.anonymise(sc)
+        refs = {"%s@%s" % (m, s["id"]) for s in an["subjects"] for m in s["properties"]}
+        n = 0
+        for s in an["subjects"]:
+            for ps in s["properties"].values():
+                for ref in ps.get("inputs", ()):
+                    n += 1
+                    self.assertIn(ref, refs)
+        self.assertGreater(n, 0)
 
 
 class TestDeterminism(unittest.TestCase):

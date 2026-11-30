@@ -28,6 +28,15 @@
 //
 // The same scenario files give byte-identical output.
 //
+// Exporting a live agent's session run with decision backend capture (exportlive.go):
+//
+//	labelgen export-live -session <id> -journal <journal.ndjson[,journal.ndjson.1]>
+//	                     -capture <capture_dir> [-phases <phases.jsonl>] -out <dir>
+//
+// writes <out>/records.jsonl (first reviews, sorted by id, label "unassigned"),
+// <out>/reviews.jsonl, <out>/snapshots/<id>.json and <out>/summary.json. A journal
+// whose sequence numbers do not run unbroken from the session's start is an error.
+//
 // Replaying a review moment (toolserver.go, gate.go):
 //
 //	labelgen tools -snapshot <snapshot.json> [-registry review|explain] [-transcript <out.jsonl>]
@@ -61,6 +70,8 @@ import (
 
 const usage = `usage:
   labelgen export -scenarios <dir-or-files> -out <dir> [-split-by-family] [-domain <path|none>] [-max-pairs N]
+  labelgen export-live -session <id> -journal <journal.ndjson[,journal.ndjson.1]> -capture <capture_dir>
+                       [-phases <phases.jsonl>] [-node <id>] -out <dir>
   labelgen tools -snapshot <snapshot.json> [-registry review|explain] [-transcript <out.jsonl>]   (tool calls on stdin)
   labelgen tools -schemas [-registry review|explain]
   labelgen gate -snapshot <snapshot.json> [-task review|explain] [-candidate <id>] [-require <property>]...
@@ -77,6 +88,8 @@ func main() {
 	switch os.Args[1] {
 	case "export":
 		export(os.Args[2:])
+	case "export-live":
+		exportLive(os.Args[2:])
 	case "tools":
 		tools(os.Args[2:])
 	case "gate":

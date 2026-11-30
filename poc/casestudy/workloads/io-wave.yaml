@@ -6,8 +6,11 @@ spec:
   - name: w
     image: busybox:1.36
     # 48 s of direct (uncached) disk writes, then 49 s idle (a 97 s cycle): I/O pressure without
-    # page cache.
-    command: ["sh", "-c", "while true; do end=$(( $(date +%s) + 48 )); while [ $(date +%s) -lt $end ]; do dd if=/dev/zero of=/data/f bs=1M count=64 oflag=direct 2>/dev/null; done; sleep 49; done"]
+    # page cache. Optional (ladder-study/realset; unset = as described): BUSY / IDLE, BLOCK_MB
+    # (per dd, default 64), PAUSE (s after each dd), READ (write the file once, then direct
+    # reads instead of writes), CLOCK_PERIOD / CLOCK_ON (busy while the wall clock mod
+    # CLOCK_PERIOD < CLOCK_ON, as the twins).
+    command: ["sh", "-c", "w() { dd if=/dev/zero of=/data/f bs=1M count=${BLOCK_MB:-64} oflag=direct 2>/dev/null; ${PAUSE:+sleep $PAUSE}; }; r() { dd if=/data/f of=/dev/null bs=1M iflag=direct 2>/dev/null; ${PAUSE:+sleep $PAUSE}; }; op=w; if [ -n \"${READ}\" ]; then w; op=r; fi; if [ -n \"${CLOCK_PERIOD}\" ]; then while true; do if [ $(( $(date +%s) % ${CLOCK_PERIOD} )) -lt ${CLOCK_ON} ]; then $op; else sleep 1; fi; done; else while true; do end=$(( $(date +%s) + ${BUSY:-48} )); while [ $(date +%s) -lt $end ]; do $op; done; sleep ${IDLE:-49}; done; fi"]
     resources: { requests: { cpu: 50m, memory: 16Mi }, limits: { cpu: 300m, memory: 64Mi } }
     volumeMounts: [{ name: data, mountPath: /data }]
   volumes: [{ name: data, emptyDir: {} }]

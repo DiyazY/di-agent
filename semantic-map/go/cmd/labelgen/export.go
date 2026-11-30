@@ -37,6 +37,18 @@ type Options struct {
 	// snapshot is taken, while the map is in the state the snapshot records. Tests
 	// use it to compare the live tools with the snapshot-backed ones.
 	onSnapshot func(sm *semmap.SemanticMap, id string, snap []byte)
+
+	// live, when set, runs each scenario as a live agent would run it with the
+	// capture backend: the reviewer's decision backend is autonomy.CaptureBackend
+	// writing to live.captureDir, and the journal is written to live.journalDir.
+	// labelgen's own snapshots are then not taken. Tests use it to make a session for
+	// export-live from a scenario.
+	live *liveRun
+}
+
+// liveRun is where a live-mode run writes its capture directory and journal.
+type liveRun struct {
+	captureDir, journalDir string
 }
 
 // DomainRef pins the domain spec an export ran with: the resolved path ("none"
@@ -100,6 +112,11 @@ type Record struct {
 	// generator's mechanism tags of its ends and its label), for metrics reported per
 	// stratum. Ground truth like Label: never a model input.
 	Stratum string `json:"stratum"`
+	// H1Stratum is the pair's structural stratum (scripted.H1StratumOf: the kinds of
+	// its ends and whether their metrics measure one resource), from the ids alone and
+	// so the same for a simulated and a real record: the strata H1 is reported and
+	// reweighted by. Written for every record, labelled or not.
+	H1Stratum string `json:"h1_stratum"`
 
 	Tier0        Tier0  `json:"tier0"`
 	SnapshotID   string `json:"snapshot_id"`
@@ -163,6 +180,9 @@ type FamilyCounts struct {
 	Tier1Labels map[string]int `json:"tier1_labels"`
 	Tier0Strata map[string]int `json:"tier0_strata"`
 	Tier1Strata map[string]int `json:"tier1_strata"`
+	// Tier0H1Strata and Tier1H1Strata count records by structural stratum.
+	Tier0H1Strata map[string]int `json:"tier0_h1_strata"`
+	Tier1H1Strata map[string]int `json:"tier1_h1_strata"`
 	// Unlabelled counts first reviews left out because an end is not a scenario
 	// property; Reviews the later reviews written to reviews/, and
 	// UnlabelledReviews the later reviews left out for the same reason.
@@ -276,7 +296,8 @@ func Export(files []scenarioFile, opt Options) (*Summary, error) {
 		fc := sum.Families[sf.Family]
 		if fc == nil {
 			fc = &FamilyCounts{Tier0Labels: map[string]int{}, Tier1Labels: map[string]int{},
-				Tier0Strata: map[string]int{}, Tier1Strata: map[string]int{}}
+				Tier0Strata: map[string]int{}, Tier1Strata: map[string]int{},
+				Tier0H1Strata: map[string]int{}, Tier1H1Strata: map[string]int{}}
 			sum.Families[sf.Family] = fc
 		}
 		fc.Scenarios++
@@ -293,10 +314,12 @@ func Export(files []scenarioFile, opt Options) (*Summary, error) {
 				fc.Tier0++
 				fc.Tier0Labels[r.Label]++
 				fc.Tier0Strata[r.Stratum]++
+				fc.Tier0H1Strata[r.H1Stratum]++
 			} else {
 				fc.Tier1++
 				fc.Tier1Labels[r.Label]++
 				fc.Tier1Strata[r.Stratum]++
+				fc.Tier1H1Strata[r.H1Stratum]++
 			}
 			if err := write(k, r); err != nil {
 				return nil, err
@@ -382,6 +405,12 @@ func runScenario(sf scenarioFile, opt Options) (*scenarioResult, error) {
 			Window:            orDefault(d.Map.PairHistory, 60),
 		},
 	}, statemap.NewJournal(d.Map.JournalSize))
+	if opt.live != nil {
+		if err := state.OpenLog(opt.live.journalDir); err != nil {
+			return nil, err
+		}
+		defer state.CloseLog()
+	}
 	state.SetClock(func() time.Time { return now })
 	state.SetMonotonic(func() time.Duration { return now.Sub(start) + time.Second })
 	prop := d.Map.Proposer
@@ -404,11 +433,27 @@ func runScenario(sf scenarioFile, opt Options) (*scenarioResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := autonomy.Build(sm, autonomy.Parts{Renderer: rv.Renderer, Rules: rv.Rules, DecisionBackend: captureBackend})
+	parts := autonomy.Parts{Renderer: rv.Renderer, Rules: rv.Rules, DecisionBackend: captureBackend}
+	if opt.live != nil {
+		parts.DecisionBackend = autonomy.CaptureBackend
+		parts.Decision.Options = map[string]string{autonomy.CaptureDirOption: opt.live.captureDir}
+	}
+	cfg, err := autonomy.Build(sm, parts)
 	if err != nil {
 		return nil, err
 	}
-	dec := cfg.Decider.(*captureDecider)
+	dec, ok := cfg.Decider.(*captureDecider)
+	if !ok {
+		// Live mode: the records are built with the configured renderer, and the
+		// capture backend takes the snapshots.
+		capt := cfg.Decider.(*autonomy.Capture)
+		defer capt.Close()
+		render, err := autonomy.NewRenderer(rv.Renderer)
+		if err != nil {
+			return nil, err
+		}
+		dec = &captureDecider{render: render}
+	}
 	cfg.Level, cfg.Interval, cfg.MaxPer = level, rv.Interval, rv.PerCycle
 	cfg.Thresholds = autonomy.Thresholds{Confirm: rv.Thresholds.Confirm, Reject: rv.Thresholds.Reject, Defer: rv.Thresholds.Defer}
 	cfg.Logf = func(string, ...any) {}
@@ -480,7 +525,7 @@ func runScenario(sf scenarioFile, opt Options) (*scenarioResult, error) {
 		// The first model call of a cycle comes after the rules have settled what they
 		// settle, and before any model's answer is recorded: the map tier 1 reads.
 		take := func() {
-			if snap != nil || snapErr != nil {
+			if snap != nil || snapErr != nil || opt.live != nil {
 				return
 			}
 			snap, snapErr = snapshotOf(sm, reviewer, sf, id, start, sec, cycle)
@@ -498,7 +543,11 @@ func runScenario(sf scenarioFile, opt Options) (*scenarioResult, error) {
 		if snapErr != nil {
 			return snapErr
 		}
-		res.snapshots[id] = snap
+		if opt.live != nil {
+			id = "" // the capture backend took this cycle's snapshot
+		} else {
+			res.snapshots[id] = snap
+		}
 		for _, r := range captured {
 			r.SnapshotID = id
 		}
@@ -577,7 +626,7 @@ func record(ev autonomy.Evidence, rules []autonomy.Rule, render autonomy.Rendere
 		FromProperty:          propertyEvidence(ev.From), ToProperty: propertyEvidence(ev.To),
 		Neighbours: []Neighbour{},
 		Renderer:   render.Name(), Rendering: render.Render(ev, ""),
-		Label: labelOf(labels, c.FromID, c.ToID),
+		Label: labelOf(labels, c.FromID, c.ToID), H1Stratum: string(scripted.H1StratumOf(c.FromID, c.ToID)),
 	}
 	for _, n := range ev.Neighbours {
 		r.Neighbours = append(r.Neighbours, Neighbour{CandidateID: n.CandidateID, From: n.FromID, To: n.ToID,
@@ -624,9 +673,9 @@ func direction(d types.Direction) string {
 	return "positive"
 }
 
-// Snapshot is the map at one review moment: what the read-only reasoning tools
-// (get_property, get_state, get_candidates) read, so a replay answers as the live
-// tools would have.
+// Snapshot is the map at one review moment: the study's metadata, then what the
+// read-only reasoning tools read (autonomy.MapSnapshot, which the capture backend
+// writes too), so a replay answers as the live tools would have.
 type Snapshot struct {
 	SnapshotID string `json:"snapshot_id"`
 	Scenario   string `json:"scenario"`
@@ -634,91 +683,32 @@ type Snapshot struct {
 	Seed       int64  `json:"seed"`
 	AtSeconds  int    `json:"at_seconds"`
 	Cycle      int    `json:"cycle"`
-	// State is GET /state?status=active,stale,unobservable,retired: every property
-	// whatever its status, since get_property answers for any.
-	State StateResponse `json:"state"`
-	// Relationships is every relationship, as get_property's endpoint lookups see
-	// them, including any whose end the view does not select.
-	Relationships []statemap.Relationship `json:"relationships"`
-	// Explanations is statemap.Map.Explain for each property in State.
-	Explanations map[string]string `json:"explanations"`
-	// Candidates is the proposer's whole history, which get_candidates filters.
-	Candidates []*types.CandidateEdge `json:"candidates"`
-	// Ontology is the domain model's vocabulary as the map reports it, which
-	// get_graph lists and the Explain validator checks construct and proposition
-	// citations against. Empty lists without a domain model.
-	Ontology *SnapshotOntology `json:"ontology"`
+	autonomy.MapSnapshot
 }
 
-// SnapshotOntology is semmap's Constructs and Propositions at the review moment.
-// Propositions are as the map reports them, with the strength in force and the
-// retirement overlaid from the state model. The overlay is idempotent, so a replay
-// that overlays them again from the same relationships reports the same.
-type SnapshotOntology struct {
-	Constructs   []*types.Construct   `json:"constructs"`
-	Propositions []*types.Proposition `json:"propositions"`
-}
+// SnapshotOntology and StateResponse are autonomy's: the snapshot format is shared
+// with the agent's capture backend.
+type (
+	SnapshotOntology = autonomy.SnapshotOntology
+	StateResponse    = autonomy.SnapshotState
+)
 
-// StateResponse is GET /state's body (agentmain's stateResponse).
-type StateResponse struct {
-	statemap.StateView
-	Discovery *types.DiscoveryCounts `json:"discovery,omitempty"`
-	Autonomy  *autonomy.Status       `json:"autonomy,omitempty"`
-}
-
-// snapshotOf serialises the map now. Two things are made deterministic that a live
-// GET /state would not be: pace_since, which the state model stamps from the wall
-// clock when it is built, is the scenario's start (the pace never changes here); and
-// the candidate history is sorted by id, where the proposer keeps emission order, so
-// a snapshot reads the same whatever order one reading raised its candidates in
-// (get_candidates sorts by id too, live or replayed).
+// snapshotOf serialises the map now (autonomy.TakeSnapshot). One thing is made
+// deterministic that a live GET /state would not be: pace_since, which the state
+// model stamps from the wall clock when it is built, is the scenario's start (the
+// pace never changes here).
 //
-// The peer registry is not recorded: labelgen registers no peers, and a snapshot of
-// a map that had some is refused rather than replayed with an empty registry. Nor is
-// the journal, which get_history reads (see notServed in toolserver.go).
+// labelgen registers no peers; TakeSnapshot refuses a map that has some.
 func snapshotOf(sm *semmap.SemanticMap, r *autonomy.Reviewer, sf scenarioFile, id string, start time.Time,
 	sec, cycle int) ([]byte, error) {
-	st := sm.State()
-	s := Snapshot{SnapshotID: id, Scenario: sf.Scenario.Name, Family: sf.Family,
-		Seed: sf.Scenario.Seed, AtSeconds: sec, Cycle: cycle, Explanations: map[string]string{}}
-	s.State.StateView = st.State(statemap.Query{Statuses: []statemap.Status{
-		statemap.Active, statemap.Stale, statemap.Unobservable, statemap.Retired}})
-	disc, err := sm.Discovery()
-	if err != nil {
-		return nil, err
-	}
 	status := r.Status()
-	s.State.Discovery, s.State.Autonomy = disc, &status
-	s.State.PaceSince = start
-	s.Relationships = st.Relationships("", "")
-	if s.Relationships == nil {
-		s.Relationships = []statemap.Relationship{}
-	}
-	for _, p := range s.State.Properties {
-		if text, err := st.Explain(p.ID); err == nil {
-			s.Explanations[p.ID] = text
-		}
-	}
-	if s.Candidates, err = sm.CandidateHistory(); err != nil {
-		return nil, err
-	}
-	sort.SliceStable(s.Candidates, func(i, j int) bool { return s.Candidates[i].CandidateID < s.Candidates[j].CandidateID })
-	s.Ontology = &SnapshotOntology{Constructs: []*types.Construct{}, Propositions: []*types.Proposition{}}
-	cs, err := sm.Constructs()
+	ms, err := autonomy.TakeSnapshot(sm, &status)
 	if err != nil {
 		return nil, err
 	}
-	ps, err := sm.Propositions()
-	if err != nil {
-		return nil, err
-	}
-	s.Ontology.Constructs = append(s.Ontology.Constructs, cs...)
-	s.Ontology.Propositions = append(s.Ontology.Propositions, ps...)
-	if list, err := sm.Peers().List(); err != nil {
-		return nil, err
-	} else if len(list) > 0 {
-		return nil, fmt.Errorf("the map has %d peers, which a snapshot does not record", len(list))
-	}
+	ms.State.PaceSince = start
+	s := Snapshot{SnapshotID: id, Scenario: sf.Scenario.Name, Family: sf.Family,
+		Seed: sf.Scenario.Seed, AtSeconds: sec, Cycle: cycle, MapSnapshot: *ms}
 	b, err := json.Marshal(s)
 	if err != nil {
 		return nil, err

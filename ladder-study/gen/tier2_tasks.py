@@ -70,9 +70,9 @@ import split as S  # noqa: E402
 EPSILON = 1e-3
 
 # Fields an Explain question copies from its anchor record: what the harness needs
-# to join and score it (REQUIRED_FIELDS), and the bootstrap and stratum keys.
+# to join and score it (REQUIRED_FIELDS), and the bootstrap and stratum keys (both strata).
 ANCHOR_FIELDS = ("candidate_id", "source", "scenario", "family", "seed", "review_at_seconds", "cycle",
-                 "from", "to", "undirected", "label", "label_reverse", "stratum", "tier0", "snapshot_id")
+                 "from", "to", "undirected", "label", "label_reverse", "stratum", "h1_stratum", "tier0", "snapshot_id")
 
 
 class TaskError(ValueError):

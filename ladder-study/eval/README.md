@@ -12,11 +12,12 @@ ladder-study/.venv/bin/python ladder-study/eval/harness.py \
   --predictions runs/gbt-seed0.jsonl \
   --out results/gbt-seed0.json [--items-out results/gbt-seed0.items.jsonl] \
   [--snapshots ladder-study/data/snapshots] [--gate-bin path/to/labelgen] [--level full] [--allow-heldout] \
-  [--reweight '{"plain": 0.5, "shared_driver": 0.2, "hidden_exact": 0.1, ...}' | --reweight weights.json] \
+  [--reweight '{"pod_node_same": 0.4, "pod_pod_same": 0.3, ...}' | --reweight weights.json] [--reweight-by h1_stratum|stratum] \
+  [--name-cells results/name_cells.json] \
   [--no-require-transcript] [--no-redact]
 ```
 
-Metrics are reported per `(model_id, technique, seed)`, overall and per stratum. `--items-out` writes one scored row per item. Those rows are the input to the bootstraps in `stats.py`.
+Metrics are reported per `(model_id, technique, seed)`, overall, per structural `h1_stratum` and per descriptive `stratum`. `--items-out` writes one scored row per item. Those rows are the input to the bootstraps in `stats.py`.
 
 **Held-out rule.** Until pre-registration (plan Task 0.11) the harness refuses, with exit code 2, any dataset file with a path component starting with `real`, any record with `source: "real"`, and any evaluated item whose family is `saturation` or `twin`. `--allow-heldout` lifts the refusal. Pass it only after the freeze.
 
@@ -30,6 +31,7 @@ Metrics are reported per `(model_id, technique, seed)`, overall and per stratum.
 | `harness.py` | join, score, aggregate, CLI; `grounded_reward(pred, rec, gate)`, the RL reward of one tier-2 episode |
 | `SCHEMA.md` | dataset, prediction and items-out record schemas |
 | `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
+| `name_cells.py` | metric-name cells and the mixed-name-cell file, from the training split only (`--name-cells`) |
 | `testdata/labelgen/` | real labelgen records and snapshots for the integration tests |
 
 ## Definitions
@@ -107,9 +109,9 @@ orientation or Explain value is right — the harness scores those against the l
 
 The record schemas are in [`SCHEMA.md`](SCHEMA.md): dataset record, prediction record and items-out record. labelgen's record is canonical. Predictions join on the dataset `id` (`<scenario key>/<candidate_id>`; `candidate_id` alone is not unique). Orientation keys are the record's `from`/`to` property ids. The dataset `seed` is the scenario seed (`scenario_seed` in items-out), kept apart from the prediction's model `seed`. `scenario` is the scenario unit for the hierarchical bootstrap. A record is tier-0 settled iff `tier0.settled`. `gen/split.py` makes the train/val/test files from a labelgen output directory.
 
-`testdata/labelgen/` is 28 tier-1 and 3 tier-0 records copied from real labelgen output of the realistic-name generator (training families only: the first scenarios of churn, confounded, lagged and linear at seeds 1000+ in `semantic-map/go/cmd/labelgen/testdata/scenarios`, seven tier-1 records per family taken round-robin over strata; including undirected pairs causal one way, candidate ids repeated across scenarios and seven strata), with their snapshots (re-exported in the current format, with the `ontology` block the tool server and the gate read; the records are unchanged). `TestLabelgenFixture` runs `harness.evaluate` on them; `test_labelgen_integration.py` runs the real gate, the tool server and the tier-2 tasks on them.
+`testdata/labelgen/` is 28 tier-1 and 3 tier-0 records copied from real labelgen output of the realistic-name generator (training families only: the first scenarios of churn, confounded, lagged and linear at seeds 1000+ in `semantic-map/go/cmd/labelgen/testdata/scenarios`, seven tier-1 records per family taken round-robin over strata; including undirected pairs causal one way, candidate ids repeated across scenarios and seven strata), with their snapshots (re-exported in the current format, with the `ontology` block the tool server and the gate read). The records gained `h1_stratum` (2026-11-30), taken from a fresh export of the same scenarios, which reproduced every other field unchanged. `TestLabelgenFixture` runs `harness.evaluate` on them; `test_labelgen_integration.py` runs the real gate, the tool server and the tier-2 tasks on them.
 
-**Strata.** Every summary group reports its metrics per `stratum` (the dataset record's; see SCHEMA.md for how labelgen derives it), and `--reweight '<json>'` adds overall metrics reweighted to a target stratum mix next to the generated mix's, so a different case mix (say on the real testbed) does not masquerade as a ranking change.
+**Strata.** Every summary group reports its metrics per `h1_stratum` — the structural stratum labelgen writes from the candidate's ids alone (end kinds; same vs cross resource; `identity` for free/idle accounting pairs), identical for simulated and real records, flagged `single_class` where the evaluated items hold one class — and per descriptive `stratum` (mechanism- and label-defined; SCHEMA.md gives both definitions). `--reweight '<json>'` adds overall metrics reweighted to a target `h1_stratum` mix (`--reweight-by stratum` for the descriptive one) next to the generated mix's, so a different case mix (say on the real testbed) does not masquerade as a ranking change. `--name-cells` (`name_cells.py --split train --split-report <split.json> --train <training split> [--min-minority N] --out <file>`: training data only, every record's scenario checked against `gen/split.py`'s assignment) marks each item `name_cell_mixed` — its metric-name pair occurs with both classes in training (the less frequent with at least N records, default 1) — and reports the mixed-name-cell subset, where names alone cannot decide.
 
 ## Interval and test options (chosen at pre-registration)
 

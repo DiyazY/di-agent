@@ -6,6 +6,6 @@ spec:
   - name: w
     image: busybox:1.36
     # Random bursts of 1-8 s busy and 1-20 s idle: no period, so nothing should
-    # correlate with it.
-    command: ["sh", "-c", "while true; do b=$(awk 'BEGIN{srand(); print 1+int(rand()*8)}'); timeout $b sh -c 'while :; do :; done'; sleep $(awk 'BEGIN{srand(); print 1+int(rand()*20)}'); done"]
+    # correlate with it. MAXBUSY / MAXIDLE override the 8 s / 20 s bounds (ladder-study/realset).
+    command: ["sh", "-c", "while true; do b=$(awk -v m=${MAXBUSY:-8} 'BEGIN{srand(); print 1+int(rand()*m)}'); timeout $b sh -c 'while :; do :; done'; sleep $(awk -v m=${MAXIDLE:-20} 'BEGIN{srand(); print 1+int(rand()*m)}'); done"]
     resources: { requests: { cpu: 50m, memory: 8Mi }, limits: { cpu: 200m, memory: 32Mi } }

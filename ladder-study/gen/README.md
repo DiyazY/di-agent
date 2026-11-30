@@ -17,7 +17,9 @@ All values are shares of capacity on [0, 1].
 
 **Pods** (`pod:<word>-<hex>`, neutral ids) carry `cpu_utilization`,
 `memory_utilization`, `block_io_util`, `network_rx_bps`, `network_tx_bps`; a pod has
-one or two of them.
+one or two of them. A contention victim (*Pod → pod contention*) instead carries
+`cpu_contention_ratio` (pkg/types `CPUContentionRatio`, per pod) and a falling
+`cpu_utilization`, both coupled properties.
 
 **Channels.** Each scenario's node reports CPU plus one or two of memory, block I/O
 and network receive, each as exactly one of:
@@ -87,8 +89,68 @@ below).
 - **Plausible spurious**: an `ext` property's hidden period is usually (70%) the
   nearest free period to a pod's: they drift a full cycle apart over the run (globally
   uncorrelated) but hold nearly one phase over the proposer's window.
+- **Contention decoys** (*Pod → pod contention*): a victim's contention and CPU share
+  driven by hidden CPU load on a CPU pod's period and phase (confounded with that pod)
+  or near its period (spurious).
 - **Cross-metric multi-pod groups** only in `confounded`. The **same metric on two pods'
   one schedule** only in `twin` (held out).
+
+## Pod → pod contention
+
+Decision 2026-11-30: on the real testbed, contention between pods — a hog's CPU taking
+cycles a co-located victim needs — is labelled **causal**. Crowding does not raise CFS
+throttling (throttling is a pod running into its own quota); it makes the victim wait on
+the run queue and lose CPU share. The simulated victim therefore carries the two signals
+the real label table uses for it (`realset/labels.py`: the victim's `.cont` and `.cpu`),
+both as coupled subject properties (`scripted.PropertySpec`: `coupling`, `inputs`) of one
+driver:
+
+- `cpu_contention_ratio` (pkg/types `CPUContentionRatio`) =
+  `σ((base + driver − θ)/k)`, base 0–0.03, with the knee at the oversubscription point:
+  at or past the top of the driver's range (θ = top + −0.2…0.5·k, k = 0.6–1.2× the range,
+  widened until r(input, output) ≥ 0.97 over the victim's presence), so contention is low
+  while the node has room and rises convexly as the driver nears saturation — the same
+  near-linear placement as a node logistic. In `saturation` it is steep (k = 3–7% of the
+  range, θ inside it), as every logistic there; in `lagged` it may lag 0–2 ticks.
+- `cpu_utilization` = `b + gain·driver` (coupling `sum`, a negative gain): a steady demand
+  b (0.10–0.30 of the node) less what the driver displaces; gain = −f·b/(driver's peak),
+  f = 0.3–0.7, raised until the share falls by ≥ 0.04 over the victim's presence, and
+  capped at −0.8 (CFS is work-conserving: the victim never loses more than the driver
+  gains, so the node's CPU total still rises with it) and at 0.9·b. While the driver is
+  absent the share is b. Same delay as the contention property.
+
+The generator uses them in every family:
+
+- **Contention** (chance `contention_p` per scenario, default 0.5): a pod whose CPU moves
+  is the hog; one victim (a second with 25%), a new pod running from the start (a steady
+  workload, as the testbed's victim), carries both properties of the hog's CPU. Labels:
+  hog CPU → victim contention and → victim CPU share causal (stratum `pod_pod_causal`),
+  the reverses spurious; the victim's share and contention confounded with each other
+  (one subject, the hog drives both); the hog's other resource on its schedule ↔ either
+  confounded; the victim's contention against the node's CPU total or CPU pressure
+  confounded; the victim's share → the node CPU total composition and → node logistics
+  of the CPU sum causal; if the hog departs, contention drops to its base and the share
+  returns to b (interventional evidence).
+- **Decoys** (same chance, independently): a victim of hidden CPU load
+  (`ext_cpu_contention_ratio` on an `ext:` subject: host work, a tenant outside the pods'
+  view) through the same placement — on a CPU pod's period and phase, present from the
+  start and never departing (50%: that pod looks like a hog, the pairs are confounded),
+  or on a period near a CPU pod's (spurious: they drift apart over the run). Mechanism
+  tags `hidden_exact` / `hidden_other` on both properties; stratum `pod_pod`.
+- **Level parity.** Both victim properties go through one placement whatever drives
+  them, so neither level says whether it is contention (checked: `check_level_parity`
+  treats them as the names `cpu_contention_ratio@pod` and `cpu_utilization@pod`,
+  contention vs decoy). Victims run from the start: an arrival would be a step of the
+  victim's whole demand in the node's CPU sum, which only pod-driven node logistics read.
+- `cpu_throttle_ratio` is not modelled: it would arise from a pod's own limit (own demand
+  → own throttling, a same-subject pair that is always causal and so names-determined),
+  which no family has.
+- Contention is a single-node notion here (all pods share the node); "not co-located" is
+  modelled as load the collector does not attribute, on a schedule a pod shares or nearly
+  shares.
+
+At the default rate about half of training scenarios have contention and pod ↔ pod pairs
+stay mostly negative (see *Shortcut diagnostics*).
 
 ## Families
 
@@ -126,13 +188,14 @@ stream, so the result stays deterministic.
 
 How often the hard cases occur is a parameter, not a property of real systems; each
 scenario records the values it was drawn with in a top-level `generator` block
-(`hidden_exact_p`, `ext_weight`, `derived_weights`). CLI options (defaults: the
+(`hidden_exact_p`, `ext_weight`, `derived_weights`, `contention_p`). CLI options (defaults: the
 family's, `FAMILY_PARAMS`):
 
 | Option | Meaning | Default |
 |---|---|---|
 | `--hidden-exact-p P` | chance per draw (two draws per scenario) of a derived property on hidden load with a pod's period and phase | 0.4; 0.3 in `confounded`, `lagged` |
 | `--ext-weight W` | multiplier on `ext` (hidden load) in the derived-weights table | 1; 6 in `decoupled` |
+| `--contention-p P` | chance per scenario of pod → pod contention (a hog and one or two victims) and, independently, of a contention decoy | 0.5 |
 | `--derived-weights JSON` | `{property: {driver: weight}}` replacing entries of the table above (0 removes a driver); every pod channel but the first listed is an *alternative* driver | the table above |
 
 Realised mix at the defaults (training families, 40 scenarios each, seeds 2000–2039):
@@ -144,7 +207,8 @@ of 1 044 derived properties, 22% `pod_obvious`, 11% `pod_alternative`, 16%
 
 Every node property carries a `mechanism` tag (`scripted.Coupling.Mechanism`), ground
 truth that never reaches a sample, the map, a rendering or a tool (checked by
-`TestMechanismDoesNotLeak` in `cmd/labelgen`):
+`TestMechanismDoesNotLeak` in `cmd/labelgen`; for coupled subject properties,
+`TestSubjectMechanismDoesNotLeak` in `internal/scripted`):
 
 | Tag | Node property |
 |---|---|
@@ -156,11 +220,16 @@ truth that never reaches a sample, the map, a rendering or a tool (checked by
 | `hidden_other` | logistic of hidden load on a schedule of its own |
 | `undriven` | coupling `none` |
 
+Coupled subject properties (a victim's `cpu_contention_ratio` and `cpu_utilization`) carry one too
+(`scripted.PropertySpec.Mechanism`): `contention` (a pod hog), `hidden_exact`,
+`hidden_other` (decoys). No stratum reads them; the pod ↔ pod split follows the label.
+
 labelgen writes a `stratum` on every record (`scripted.StratumOf`), from the
 mechanisms of the candidate's two ends and its label (for an undirected candidate the
 higher-precedence of its two labels). The first rule that holds decides:
 
-1. `pod_pod`: both ends are subject properties;
+1. `pod_pod_causal`: both ends are subject properties and the pair is causal
+   (contention); `pod_pod`: both ends are subject properties, not causal;
 2. `composition`: the label is composition;
 3. `identity`: a pod's metric and the node's `free_idle` property of that metric;
 4. `hidden_exact`: an end is hidden-driven (`hidden_exact` or `hidden_other`) and the
@@ -171,9 +240,24 @@ higher-precedence of its two labels). The first rule that holds decides:
    on one cron);
 7. `plain`: everything else.
 
-The harness reports every metric per stratum and, with `--reweight`, reweighted to a
-target stratum mix (`eval/SCHEMA.md`). `hidden_exact` is a stress stratum: how common it
-is on real machines is unknown.
+This `stratum` is **descriptive**: it reads the label, so several strata are
+single-class by construction (`pod_pod_causal` all causal, `hidden_exact` all
+confounded) and per-stratum F1 is undefined there. `hidden_exact` is a stress stratum: how
+common it is on real machines is unknown.
+
+**Structural strata (`h1_stratum`).** labelgen also writes `h1_stratum`
+(`scripted.H1StratumOf`), a function of the two property ids alone — whether each end is a
+workload (`pod`/`container`/`unit` subject), node-side (a bare metric or a `disk`/`net`/`cpu`
+device subject) or another subject, and whether the two metric names measure the same
+resource (cpu, memory, io, network; iowait is io; `other` matches nothing) — giving
+`pod_pod_same`, `pod_pod_cross`, `pod_node_same`, `pod_node_cross`, `node_node`,
+`identity` (a workload's `cpu_utilization`/`memory_utilization` and the node's free/idle
+`cpu_idle_ratio`/`memory_available_ratio`, or on the testbed `system.ram.free`) and
+`other`. It is label- and mechanism-blind and the same function on the real set
+(`labelgen export-live`, `realset/labels.py`), so H1 is reported, and `--reweight`ed, per
+`h1_stratum` on both; the full definition and the metric-name → resource table are in
+`eval/SCHEMA.md`. The harness reports both strata and flags an `h1_stratum` that holds one
+class in the evaluated set.
 
 ## Known properties and limitations
 
@@ -181,18 +265,19 @@ is on real machines is unknown.
   `memory_available_ratio` are `base − Σ` of the pods' metric, so a pod's metric →
   that property is an identity, labelled `causal` (the proposer calls composition only
   on identical names, and tier 0 is not changed). These pairs are their own stratum,
-  `identity`.
-- **Pod → pod causation is not modelled.** No subject drives another (no client/server
-  coupling), so a subject↔subject pair is confounded or spurious, never causal. These
-  pairs are their own stratum, `pod_pod`; a model that learns "two pods are never
-  causal" learns a property of the generator.
+  `identity`, in both the descriptive and the structural strata.
+- **Pod → pod causation is contention only.** A hog's CPU driving a victim's
+  contention and CPU share is modelled (*Pod → pod contention*); other subject → subject links
+  (a client driving its server's load) are not. Causal subject↔subject pairs are
+  stratum `pod_pod_causal`; the rest stay `pod_pod`.
 
 ## Level parity
 
 `check_level_parity` (the corpus-level half of `check_physics`: one scenario has one
 driver per name) requires, for every derived name with at least 15 instances of each
-driver type in a batch, that the run-mean level of pod-driven and hidden-driven
-instances differ by less than 0.05 and that their two-sample KS statistic stays under
+driver type in a batch (and for the victim properties `cpu_contention_ratio@pod` and
+`cpu_utilization@pod`: contention vs decoy, each its mean over the victim's presence), that the run-mean level of pod-driven
+and hidden-driven instances differ by less than 0.05 and that their two-sample KS statistic stays under
 its critical value at α = 0.001. `main` runs it over the training scenarios of every
 batch it writes, and a test runs it over 60.
 
@@ -242,6 +327,11 @@ Names still carry real meaning (a pod's CPU → node CPU pressure is causal in m
 scenarios, subject↔subject pairs are never causal, and `same-metric`/`same-subject`
 pairs never are) — by design; the hard cases are concentrated in `hidden_exact`,
 `alternative_driver` and `plain`.
+
+**With pod → pod contention.** The same diagnostics (names-only, evidence-only and
+names + evidence classifiers, scenario-grouped cross-validation, overall and per
+`h1_stratum`) were re-run on fresh training-family seeds after contention was added;
+the scores are kept with the study's private results, not here.
 
 ## Splitting labelgen output
 

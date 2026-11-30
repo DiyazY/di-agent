@@ -3,6 +3,8 @@
 # kernel's cpu.weight still gives the victim its share, so the hog's wait is its own and
 # CPU relief leaves it alone. Burstable, one container, with a
 # CPU limit: the kind of pod the kubernetes runtime will resize in place.
+# THREADS (default 6) sets the number of loops; ON > 0 makes them run in phase for ON s,
+# then idle OFF s (default ON), on repeat; unset, they run steadily as here (ladder-study/realset).
 apiVersion: v1
 kind: Pod
 metadata: { name: hog, labels: { check: casestudy, di-agent/group: relief } }
@@ -10,5 +12,5 @@ spec:
   containers:
   - name: w
     image: busybox:1.36
-    command: ["sh", "-c", "for i in 1 2 3 4 5 6; do (while :; do :; done) & done; wait"]
+    command: ["sh", "-c", "if [ ${ON:-0} -eq 0 ]; then for i in $(seq ${THREADS:-6}); do (while :; do :; done) & done; wait; else while true; do for i in $(seq ${THREADS:-6}); do timeout ${ON} sh -c 'while :; do :; done' & done; wait; sleep ${OFF:-$ON}; done; fi"]
     resources: { requests: { cpu: 100m, memory: 8Mi }, limits: { cpu: "4500m", memory: 32Mi } }

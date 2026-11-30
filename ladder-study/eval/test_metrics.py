@@ -21,6 +21,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gate as G  # noqa: E402
 import harness as H  # noqa: E402
 import metrics as M  # noqa: E402
+import name_cells as NC  # noqa: E402
+import split as SP  # noqa: E402  (ladder-study/gen, put on the path by name_cells)
 import stats as S  # noqa: E402
 
 
@@ -926,26 +928,27 @@ class TestStrata(unittest.TestCase):
     def test_reweight(self):
         ds, preds = self._ds()
         # the generated mix (2:1) reproduces the unweighted metrics
-        s, _ = H.evaluate(ds, preds, reweight={"plain": 2, "hidden_exact": 1})
+        s, _ = H.evaluate(ds, preds, reweight={"plain": 2, "hidden_exact": 1}, reweight_by="stratum")
         g = s["groups"][0]
         self.assertAlmostEqual(g["reweighted"]["tier1"]["accuracy"], g["tier1"]["accuracy"])
         self.assertAlmostEqual(g["reweighted"]["tier1"]["macro_f1"], g["tier1"]["macro_f1"])
         self.assertAlmostEqual(g["reweighted"]["tier1"]["brier"], g["tier1"]["brier"])
         # a 9:1 mix weighs the hard stratum down
-        s, _ = H.evaluate(ds, preds, reweight={"plain": 0.9, "hidden_exact": 0.1, "pod_pod": 0.5})
+        s, _ = H.evaluate(ds, preds, reweight={"plain": 0.9, "hidden_exact": 0.1, "pod_pod": 0.5},
+                         reweight_by="stratum")
         rw = s["groups"][0]["reweighted"]["tier1"]
         self.assertAlmostEqual(rw["accuracy"], 0.9 / 1.0)
         self.assertEqual(rw["missing"], ["pod_pod"])
         self.assertAlmostEqual(rw["shares"]["plain"], 0.9)
         self.assertEqual(s["reweight_target"], {"hidden_exact": 0.1, "plain": 0.9, "pod_pod": 0.5})
         # a stratum without target weight is excluded
-        s, _ = H.evaluate(ds, preds, reweight={"plain": 1})
+        s, _ = H.evaluate(ds, preds, reweight={"plain": 1}, reweight_by="stratum")
         rw = s["groups"][0]["reweighted"]["tier1"]
         self.assertEqual((rw["accuracy"], rw["excluded"]), (1.0, ["hidden_exact"]))
         # records without a stratum cannot be reweighted
         bare = {k: {f: v for f, v in r.items() if f != "stratum"} for k, r in ds.items()}
         with self.assertRaises(H.DataError):
-            H.evaluate(bare, preds, reweight={"plain": 1})
+            H.evaluate(bare, preds, reweight={"plain": 1}, reweight_by="stratum")
         s, _ = H.evaluate(bare, preds)
         self.assertEqual(set(s["groups"][0]["strata"]), {H.NO_STRATUM})
 
@@ -972,11 +975,119 @@ class TestStrata(unittest.TestCase):
             with open(wp, "w") as f:
                 json.dump({"plain": 1, "hidden_exact": 1}, f)
             for arg in (wp, '{"plain": 1, "hidden_exact": 1}'):
-                self.assertEqual(H.main(["--dataset", dsp, "--predictions", pp, "--out", out, "--reweight", arg]), 0)
+                self.assertEqual(H.main(["--dataset", dsp, "--predictions", pp, "--out", out, "--reweight", arg,
+                                         "--reweight-by", "stratum"]), 0)
                 with open(out) as f:
                     self.assertAlmostEqual(json.load(f)["groups"][0]["reweighted"]["tier1"]["accuracy"], 0.5)
             for bad in ('{"plain": -1}', "[1]", "{}", "not json"):
                 self.assertEqual(H.main(["--dataset", dsp, "--predictions", pp, "--out", out, "--reweight", bad]), 2)
+
+
+class TestH1Strata(unittest.TestCase):
+    """Structural (h1_stratum) reporting, the single-class flag, --reweight by h1_stratum
+    and the mixed-name-cell subset."""
+
+    def _ds(self):
+        # pod_node_same: 4 items, both classes, the model right on all;
+        # pod_pod_cross: 2 items, all spurious (single class), wrong on both
+        recs = [rec("s/p%d" % i, "causal" if i % 2 else "spurious", frm="cpu_utilization@pod:a%d" % i,
+                    to="cpu_pressure_ratio", h1_stratum="pod_node_same", stratum="plain") for i in range(4)]
+        recs += [rec("s/x%d" % i, "spurious", frm="cpu_utilization@pod:b%d" % i, to="memory_utilization@pod:c",
+                     h1_stratum="pod_pod_cross", stratum="pod_pod") for i in range(2)]
+        ds = {r["id"]: r for r in recs}
+        preds = []
+        for r in recs:
+            right = r["h1_stratum"] == "pod_node_same"
+            pos = (r["label"] == "causal") == right
+            preds.append({"item_id": r["id"], "model_id": "m", "seed": 0, "p_causal": 0.9 if pos else 0.1})
+        return ds, preds
+
+    def test_per_h1_stratum_and_single_class(self):
+        ds, preds = self._ds()
+        s, items = H.evaluate(ds, preds)
+        g = s["groups"][0]
+        h1 = g["h1_strata"]
+        self.assertEqual(set(h1), {"pod_node_same", "pod_pod_cross"})
+        self.assertFalse(h1["pod_node_same"]["tier1"]["single_class"])
+        self.assertEqual(h1["pod_node_same"]["tier1"]["macro_f1"], 1.0)
+        self.assertTrue(h1["pod_pod_cross"]["tier1"]["single_class"])
+        self.assertIsNone(h1["pod_pod_cross"]["tier1"]["macro_f1"])
+        self.assertEqual(set(g["strata"]), {"plain", "pod_pod"})        # the descriptive strata stay
+        self.assertEqual({r["item_id"]: r["h1_stratum"] for r in items}, {k: r["h1_stratum"] for k, r in ds.items()})
+        self.assertNotIn("name_cells", g)
+
+    def test_reweight_by_h1_stratum(self):
+        ds, preds = self._ds()
+        s, _ = H.evaluate(ds, preds, reweight={"pod_node_same": 0.9, "pod_pod_cross": 0.1})
+        rw = s["groups"][0]["reweighted"]["tier1"]
+        self.assertEqual((rw["by"], s["reweight_by"]), ("h1_stratum", "h1_stratum"))
+        self.assertAlmostEqual(rw["accuracy"], 0.9)
+        bare = {k: {f: v for f, v in r.items() if f != "h1_stratum"} for k, r in ds.items()}
+        with self.assertRaises(H.DataError):
+            H.evaluate(bare, preds, reweight={"pod_node_same": 1})
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, preds, reweight={"pod_node_same": 1}, reweight_by="label")
+
+    def test_name_cells_from_training_only(self):
+        ds, preds = self._ds()
+        train = [rec("t/a", "causal", frm="cpu_utilization@pod:q", to="cpu_pressure_ratio"),
+                 rec("t/b", "spurious", frm="cpu_utilization@pod:r", to="cpu_pressure_ratio"),
+                 rec("t/c", "spurious", frm="cpu_utilization@pod:q", to="memory_utilization@pod:z"),
+                 rec("t/d", "causal", frm="x", to="y", tier0={"settled": True, "action": "confirm"})]
+        with tempfile.TemporaryDirectory() as d:
+            # a labelgen output with four linear scenarios, split by gen/split.py (one to val)
+            src, sdir = os.path.join(d, "lg"), os.path.join(d, "split")
+            os.makedirs(os.path.join(src, "tier1"))
+            with open(os.path.join(src, "tier1", "linear.jsonl"), "w") as f:
+                f.writelines(json.dumps(rec(f"{sc}/r", "causal", scenario=sc)) + "\n"
+                             for sc in ("sc1", "sc2", "sc3", "sc4"))
+            out, rep = SP.split(SP.read_dir(src), seed=0, val_fraction=0.25)
+            SP.write(out, rep, src, sdir, link_snapshots=False)
+            report = os.path.join(sdir, "split.json")
+            where = SP.assign({sc: "linear" for sc in ("sc1", "sc2", "sc3", "sc4")}, 0, 0.25)
+            tr_sc = sorted(sc for sc, w in where.items() if w == "train")[0]
+            val_sc = [sc for sc, w in where.items() if w == "val"][0]
+            train = [dict(r, scenario=tr_sc) for r in train]
+            tp, cp = os.path.join(d, "train.jsonl"), os.path.join(d, "cells.json")
+            with open(tp, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in train)
+            guard = ["--split", "train", "--split-report", report]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(NC.main(["--train", tp, "--out", cp] + guard), 0)
+            with open(cp) as f:
+                built = json.load(f)
+            self.assertEqual(built["mixed"], ["cpu_utilization@pod -> cpu_pressure_ratio"])
+            self.assertEqual(built["n_records"], 3)                       # tier 0 left out
+            self.assertEqual(built["min_minority"], 1)
+            cells = NC.load(cp)
+            # the guard: --split and --split-report are required; train is the only split
+            with contextlib.redirect_stderr(io.StringIO()):
+                for argv in (["--train", tp, "--out", cp], ["--train", tp, "--out", cp, "--split", "val",
+                                                             "--split-report", report]):
+                    with self.assertRaises(SystemExit):
+                        NC.main(argv)
+            # a validation scenario's record is refused, as is a held-out family's
+            for bad in (rec("t/v", "causal", scenario=val_sc), rec("t/e", "causal", family="twin")):
+                held = os.path.join(d, "held.jsonl")
+                with open(held, "w") as f:
+                    f.write(json.dumps(bad) + "\n")
+                with self.assertRaises(SystemExit):
+                    NC.main(["--train", held, "--out", cp] + guard)
+            # --min-minority 2: a cell with one record of its minority class is not mixed
+            with contextlib.redirect_stdout(io.StringIO()):
+                NC.main(["--train", tp, "--out", os.path.join(d, "c2.json"), "--min-minority", "2"] + guard)
+            with open(os.path.join(d, "c2.json")) as f:
+                self.assertEqual(json.load(f)["mixed"], [])
+        s, items = H.evaluate(ds, preds, name_cells=cells)
+        nc = s["groups"][0]["name_cells"]
+        self.assertEqual((nc["mixed"]["n"], nc["unmixed"]["n"], nc["n_unseen_in_training"]), (4, 2, 0))
+        self.assertEqual(nc["mixed"]["accuracy"], 1.0)
+        self.assertTrue(nc["unmixed"]["single_class"])
+        self.assertEqual(s["name_cells"], {"n_mixed_in_training": 1, "n_cells_in_training": 2})
+        by = {r["item_id"]: r for r in items}
+        self.assertTrue(by["s/p0"]["name_cell_mixed"])
+        self.assertEqual(by["s/x0"]["name_cell"], "cpu_utilization@pod -> memory_utilization@pod")
+        self.assertEqual(NC.name_cell("b@pod:1", "a", True), "a <-> b@pod")
 
 
 FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata", "labelgen")
@@ -1000,15 +1111,19 @@ class TestLabelgenFixture(unittest.TestCase):
         self.assertFalse({r["family"] for r in self.raw} & H.HELDOUT_FAMILIES)
         self.assertTrue(all(r.get("stratum") for r in self.raw))
         self.assertGreaterEqual(len({r["stratum"] for r in self.raw}), 5)
+        self.assertGreaterEqual(len({r["h1_stratum"] for r in self.raw}), 4)   # every record carries one
 
     def test_per_stratum_on_real_records(self):
         ds = H.load_dataset(self.t1)
         summary, items = H.evaluate(ds, self._preds(oracle=True),
-                                    reweight={"plain": 0.5, "hidden_exact": 0.25, "pod_pod": 0.25})
+                                    reweight={"plain": 0.5, "hidden_exact": 0.25, "pod_pod": 0.25},
+                                    reweight_by="stratum")
         g = summary["groups"][0]
         self.assertEqual(sum(b["n"] for b in g["strata"].values()), len(self.raw))
         self.assertEqual(g["reweighted"]["tier1"]["accuracy"], 1.0)
         self.assertEqual({r["stratum"] for r in items}, {r["stratum"] for r in self.raw})
+        self.assertEqual(sum(b["n"] for b in g["h1_strata"].values()), len(self.raw))
+        self.assertNotIn("none", g["h1_strata"])
 
     def _preds(self, oracle: bool):
         """oracle=True: P(causal) and orientation from the truth; False: the reverse."""

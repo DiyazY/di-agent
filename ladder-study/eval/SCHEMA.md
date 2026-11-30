@@ -22,7 +22,8 @@ in the `train/val/test.jsonl` files `gen/split.py` writes from them.
 | `undirected` | bool | |
 | `label` | string | truth for `from → to`: `composition`, `causal`, `confounded`, `spurious` (`unlabelled` is refused) |
 | `label_reverse` | string | truth for `to → from`; present iff `undirected` |
-| `stratum` | string | the kind of case (below): per-stratum metrics, `--reweight`. Ground truth like `label`: **never a model input**. Absent on older exports (reported under stratum `none`; `--reweight` then refuses) |
+| `stratum` | string | the kind of case (below): descriptive per-stratum metrics, `--reweight-by stratum`. Ground truth like `label`: **never a model input**. Absent on older exports (reported under stratum `none`; `--reweight-by stratum` then refuses) |
+| `h1_stratum` | string | the **structural** stratum (below): from the two property ids alone, label- and mechanism-blind, the same function for simulated and real records. Per-`h1_stratum` metrics, `--reweight` (default key). Not a model input (it is a function of `from`/`to`, which are). Absent on older exports (reported under `none`; `--reweight` then refuses) |
 | `tier0` | object | `{settled: bool, rule, action, why}`; `action` ∈ {`confirm`, `associate`}. Settled → not a tier-1/tier-2 item; a ladder record must repeat `action` at tier 0 |
 | `snapshot_id` | string | tier-2 gate: `<snapshots>/<snapshot_id>.json`, default `<dataset dir>/../snapshots` |
 | `abs_r`, `n_observations`, `p_value`, `p_bar`, `kind`, `direction`, `caveats`, `persistent_windows`, `persistence_pairs`, `persistence_window_size`, `from_property`, `to_property`, `neighbours` | | evidence; model inputs, not used by the harness |
@@ -33,7 +34,45 @@ in the `train/val/test.jsonl` files `gen/split.py` writes from them.
 Required: `id candidate_id scenario family seed from to undirected label tier0`, and
 `label_reverse` when `undirected`. A missing field is a `DataError`.
 
-### Strata
+### Structural strata (`h1_stratum`)
+
+labelgen writes `h1_stratum` on every record, simulated (`labelgen export`) and real
+(`labelgen export-live`), with `scripted.H1StratumOf`
+(`semantic-map/go/internal/scripted/strata.go`); `ladder-study/realset/labels.py`
+(`h1_stratum`, `metric_resource`) is its Python port, and both are held to the shared table
+`semantic-map/go/internal/scripted/testdata/h1_strata.json`. It reads the ids only:
+
+**End class.** A bare metric is the node's. `<metric>@<kind>:<id>` is a **workload** end
+(`pod`) for kinds `pod`, `container`, `unit`; a **node-side** end for device kinds `disk`,
+`net`, `cpu` (Netdata's per-disk, per-interface, per-core charts); another subject's
+(`subject`) otherwise.
+
+**Resource** of a metric name (`MetricResource`; the first match decides):
+
+| Resource | Names |
+|---|---|
+| `io` | `*.iowait` (`system.cpu.iowait`, `cpu.cpu.iowait`: CPU idle with I/O pending), `block_io*`, `io_*`, `system.io.*`, `disk.*` |
+| `cpu` | `cpu_*` (`cpu_utilization`, `cpu_idle_ratio`, `cpu_pressure_ratio`, `cpu_throttle_ratio`, `cpu_steal_ratio`, `cpu_contention_ratio`), `system.cpu.*`, `cpu.*` |
+| `memory` | `memory_*`, `system.ram.*`, `mem.*` |
+| `network` | `network_*`, `system.net.*`, `net.*` |
+| `other` | anything else (`pod_startup_ms`, `scheduling_latency_ms`, `energy_joules`, hidden `ext_*`); `other` is never the same resource as anything, itself included |
+
+**Stratum** (order of the ends does not matter; the first rule that holds decides):
+
+| # | `h1_stratum` | Rule |
+|---|---|---|
+| 1 | `identity` | a workload's usage metric (`cpu_utilization`, `memory_utilization`) and a node-side free/idle metric of the same resource (`cpu_idle_ratio`, `system.cpu.idle`; `memory_available_ratio`, `system.ram.free`, `mem.available`): an accounting identity |
+| 2 | `other` | an end of another subject kind |
+| 3 | `pod_pod_same` / `pod_pod_cross` | both ends workloads; same / different resource |
+| 4 | `pod_node_same` / `pod_node_cross` | one workload end, one node-side end; same / different resource |
+| 5 | `node_node` | both ends node-side |
+
+Composition pairs (a workload metric and the node metric of the same name) fall in
+`pod_node_same`; tier 0 settles them, so they are not tier-1 items. A stratum may hold one
+class in a given set (on the real set `pod_pod_cross` does by design); the harness flags
+that (`single_class`) rather than reporting an undefined macro-F1 as a result.
+
+### Descriptive strata (`stratum`)
 
 labelgen derives `stratum` (`scripted.StratumOf`) from the generator's `mechanism` tag
 of each end (a node property's driver: `total`, `free_idle`, `pod_obvious`,
@@ -43,7 +82,7 @@ orders). The first rule that holds decides:
 
 | # | Stratum | Rule |
 |---|---|---|
-| 1 | `pod_pod` | both ends are subject properties (pod → pod causation is not modelled: never causal) |
+| 1 | `pod_pod_causal` / `pod_pod` | both ends are subject properties; causal (contention) / not causal |
 | 2 | `composition` | the label is composition |
 | 3 | `identity` | a pod's metric and the node's `free_idle` property of that metric (an accounting identity, labelled causal) |
 | 4 | `hidden_exact` | an end is hidden-driven and the pair is confounded (the hidden load runs the other end's schedule) |
@@ -90,7 +129,7 @@ for tier 2 and only reported.
 **Explain question** (`task: "explain"`): at most one per template per review moment,
 anchored to the first tier-1 record (by id) reviewed at that moment, whose
 `candidate_id source scenario family seed review_at_seconds cycle from to undirected
-label label_reverse stratum tier0 snapshot_id` it copies (the harness's join and
+label label_reverse stratum h1_stratum tier0 snapshot_id` it copies (the harness's join and
 bootstrap keys; `label` is not what the question asks).
 
 | Field | Meaning |
@@ -254,7 +293,9 @@ One scored row per prediction. This is the input to the `stats.py` bootstraps.
 | `model_id`, `technique`, `seed` | from the prediction (`seed` = model seed) |
 | `session`, `config` | real-set cluster keys (null on simulated data) |
 | `label`, `undirected` | the candidate's label (undirected: higher precedence of the two orders) |
-| `stratum` | the dataset record's `stratum` (null if it has none) |
+| `stratum`, `h1_stratum` | the dataset record's (null if it has none) |
+| `name_cell` | the item's metric-name cell (`name_cells.name_cell`: end names `metric@kind` or the node metric, `a -> b` directed, sorted `a <-> b` undirected) |
+| `name_cell_mixed`, `name_cell_seen` | with `--name-cells`: whether the training split holds the cell with both classes, and at all; null without |
 | `kind` | `tier1`, `tier2`, `explain`, `ladder` |
 | `p_causal`, `option_mass`, `decision_share`, `low_mass`, `defined` | tier 1/2 |
 | `confirm`, `end`, `correct`, `y_true`, `y_pred`, `wrong_orientation`, `no_orientation` | forced choice (tier 1); tier 2 has `confirm`, `end`, `correct`, `y_true`, `y_pred` from the answer's decision |
@@ -283,9 +324,16 @@ Per `(model_id, technique, seed)` group, next to the overall blocks (`tier1`,
 - `tier2_pooled` (when both are present): the two grounded-correct rates weighted by the
   fixed `weights` (`TIER2_POOL_WEIGHTS`, ½ each), whatever the mix;
 
-- `strata`: `{stratum: {n, labels, tier1: {n, n_positive, macro_f1, accuracy, brier},
-  ladder: {n, utility_mean}}}`, over the generated mix. Rows without a stratum are under
-  `none`. A single-class stratum has `macro_f1` null.
+- `h1_strata`: `{h1_stratum: {n, labels, tier1: {n, n_positive, single_class, macro_f1,
+  accuracy, brier}, ladder: {n, utility_mean}}}`, over the generated mix: the structural
+  strata H1 is reported on. `single_class` is true when the stratum's evaluated tier-1
+  items are all of one class (its `macro_f1` is then null and it cannot test H1). Rows
+  without an `h1_stratum` are under `none`.
+- `strata`: the same per descriptive `stratum` (label- and mechanism-defined, so several
+  are single-class by construction). Rows without a stratum are under `none`.
+- `name_cells` (only with `--name-cells`): `{n_unseen_in_training, mixed: {tier-1 block},
+  unmixed: {tier-1 block}}` — tier-1 metrics on the items whose metric-name cell holds both
+  classes in the training split (where names alone cannot decide) and on the rest.
 - `reweighted` (only with `--reweight`): the overall tier-1 `macro_f1`, `accuracy`,
   `brier` and the ladder `utility_mean`, with each stratum's items weighted so the
   stratum gets its target share: an item of stratum s weighs share(s) / n_s, shares
@@ -294,4 +342,14 @@ Per `(model_id, technique, seed)` group, next to the overall blocks (`tier1`,
   item strata the target gives no weight.
 
 `--reweight` takes a JSON object `{stratum: weight}` (non-negative, at least one
-positive), inline or as a file path; the top level echoes it as `reweight_target`.
+positive), inline or as a file path, keyed by `h1_stratum` (default) or, with
+`--reweight-by stratum`, by the descriptive stratum; the top level echoes it as
+`reweight_target` with `reweight_by`, and each `reweighted` block names its key in `by`.
+
+`--name-cells` takes the file `name_cells.py --split train --split-report <split.json> --train <training split>... [--min-minority N] --out <file>`
+writes: every name cell of the training split's tier-1 records with its counts, and the
+`mixed` list (cells whose less frequent class holds at least `min_minority` records, default
+1). It is computed from training data only (`name_cells.py` refuses held-out families, real
+records and any record whose scenario `gen/split.py`'s assignment, recomputed from the split
+report, does not put in train); the top level echoes `name_cells: {n_mixed_in_training,
+n_cells_in_training}`.

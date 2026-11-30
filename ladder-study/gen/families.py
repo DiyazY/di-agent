@@ -47,6 +47,43 @@ POD_METRICS = {
 }
 CHANNELS = list(POD_METRICS)
 HIDDEN_ON_POD_P = 0.4   # per draw (two draws): hidden load on a pod's exact schedule
+
+# Pod -> pod contention (decision 2026-11-30: contention between pods is causal). A
+# CPU-heavy pod (the hog) takes cycles a co-located pod (the victim) needs. Crowding
+# does not raise CFS throttling (throttling is a pod running into its own quota); it
+# makes the victim wait on the run queue and lose CPU share. So a victim carries, as
+# coupled properties computed from one driver, the two signals the real testbed labels
+# (realset/labels.py: the victim's `.cont` and `.cpu`):
+#   cpu_contention_ratio  (pkg/types CPUContentionRatio, per pod, [0, 1]): a logistic
+#                         of the driver with its knee at the oversubscription point (at
+#                         or past the top of the driver's range: convex, rising faster
+#                         as the driver nears it)
+#   cpu_utilization       its CPU share: a steady demand b less what the driver
+#                         displaces, b + gain * driver with gain = -f * b / (driver's
+#                         peak), capped at -VICTIM_MAX_GAIN (place_shares), so the share
+#                         falls linearly as the driver rises (the contention logistic is
+#                         placed near-linear too) and is b while the driver is absent
+# A victim is always a pod of its own (a steady workload, as the testbed's victim), and
+# both properties carry one mechanism tag:
+#   contention     the driver is an emitted pod's cpu_utilization (causal pod -> pod)
+#   hidden_exact   the driver is hidden load (CPU no collector attributes: host work, a
+#                  tenant outside the pods' view) on a CPU pod's period and phase: it
+#                  looks like contention with that pod, but is confounded
+#   hidden_other   hidden load on a period near a CPU pod's (spurious)
+# All three go through the same placement, so neither property's level says which it
+# is (check_level_parity). cpu_throttle_ratio is not modelled: it would arise from a
+# pod's own limit (own demand -> own throttling, a same-subject pair that is always
+# causal), which no family has.
+VICTIM_METRIC = "cpu_contention_ratio"
+HOG_METRIC = "cpu_utilization"
+VICTIM_PROPS = (HOG_METRIC, VICTIM_METRIC)   # what a victim carries, both coupled
+CONTENTION_P = 0.5      # per scenario: one hog with a victim; independently, one decoy
+SECOND_VICTIM_P = 0.25  # the hog has a second victim
+DECOY_EXACT_P = 0.5     # a decoy's hidden load runs a CPU pod's period and phase
+VICTIM_DEMAND = (0.10, 0.30)   # a victim's steady CPU demand b (share of the node)
+VICTIM_DISPLACED = (0.3, 0.7)  # f: the share of b the driver displaces at its peak
+VICTIM_MIN_DROP = 0.04         # the victim's share must fall at least this much
+VICTIM_MAX_GAIN = 0.8          # it loses at most this share of what its driver gains
 HIDDEN_WORDS = ["backup", "scrub", "tenant", "uplink", "peer", "neighbour", "kthread"]
 
 # How the node reports each channel. A node reports a channel's load either as the
@@ -107,14 +144,17 @@ def drivers(name):
 #   ext_weight       multiplies the weight of "ext" (hidden load) in DERIVED
 #   derived_weights  the DERIVED table: what drives each derived property, how often;
 #                    every pod channel but the first is an alternative driver
+#   contention_p     chance per scenario of pod -> pod contention (a hog and one or two
+#                    victims); the same chance, independently, of a decoy victim of
+#                    hidden load (Builder.contention)
 FAMILY_PARAMS = {
-    "linear":     {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 1.0},
-    "saturation": {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 1.0},
-    "confounded": {"hidden_exact_p": 0.3, "ext_weight": 1.0},
-    "decoupled":  {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 6.0},
-    "churn":      {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 1.0},
-    "twin":       {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 1.0},
-    "lagged":     {"hidden_exact_p": 0.3, "ext_weight": 1.0},
+    "linear":     {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 1.0, "contention_p": CONTENTION_P},
+    "saturation": {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 1.0, "contention_p": CONTENTION_P},
+    "confounded": {"hidden_exact_p": 0.3, "ext_weight": 1.0, "contention_p": CONTENTION_P},
+    "decoupled":  {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 6.0, "contention_p": CONTENTION_P},
+    "churn":      {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 1.0, "contention_p": CONTENTION_P},
+    "twin":       {"hidden_exact_p": HIDDEN_ON_POD_P, "ext_weight": 1.0, "contention_p": CONTENTION_P},
+    "lagged":     {"hidden_exact_p": 0.3, "ext_weight": 1.0, "contention_p": CONTENTION_P},
 }
 
 
@@ -138,9 +178,13 @@ def derived_table(weights):
     return table
 
 
-def family_params(family, hidden_exact_p=None, ext_weight=None, derived_weights=None):
+def family_params(family, hidden_exact_p=None, ext_weight=None, derived_weights=None, contention_p=None):
     """The effective enrichment parameters: the family's defaults, overridden."""
     p = dict(FAMILY_PARAMS[family])
+    if contention_p is not None:
+        if not 0 <= contention_p <= 1:
+            raise ValueError("contention_p must be in [0, 1]")
+        p["contention_p"] = float(contention_p)
     if hidden_exact_p is not None:
         if not 0 <= hidden_exact_p <= 1:
             raise ValueError("hidden_exact_p must be in [0, 1]")
@@ -166,6 +210,9 @@ def family_params(family, hidden_exact_p=None, ext_weight=None, derived_weights=
 #   undriven         nothing drives it (coupling none)
 MECHANISMS = ("total", "free_idle", "pod_obvious", "pod_alternative", "hidden_exact",
               "hidden_other", "undriven")
+# Mechanism tags of coupled subject properties (a victim's two properties, see
+# VICTIM_METRIC), written as the property's `mechanism` (scripted.PropertySpec.Mechanism).
+SUBJECT_MECHANISMS = ("contention", "hidden_exact", "hidden_other")
 
 
 # Exogenous schedules: a hidden subject's property ext_<name>, read (base + its sum)
@@ -233,15 +280,52 @@ def active(sub, sec):
     return sub.get("return") is not None and sec >= sub["return"]
 
 
-def subject_value(sub, prop, sec):
-    """Noiseless value, or None when the subject is absent or lacks the property."""
+def coupled(ps):
+    """Whether a subject property is computed from other subjects' (a coupling)."""
+    return "coupling" in ps
+
+
+def logistic(z):
+    return 1 / (1 + math.exp(-max(-60.0, min(60.0, z))))
+
+
+def coupled_input(sc, ps, sec):
+    """base + the sum of a coupled property's inputs present at sec - its delay."""
+    at = sec - ps.get("delay_seconds", 0)
+    total = ps.get("base", 0.0)
+    for ref in ps["inputs"]:
+        m, sid = ref.split("@", 1)
+        v = subject_value(subject_by_id(sc, sid), m, at, sc)
+        if v is not None:
+            total += v
+    return total
+
+
+def subject_by_id(sc, sid):
+    for s in sc["subjects"]:
+        if s["id"] == sid:
+            return s
+    raise KeyError(sid)
+
+
+def subject_value(sub, prop, sec, sc=None):
+    """Noiseless value, or None when the subject is absent or lacks the property. A
+    coupled property needs the scenario `sc` to read its inputs."""
     if not active(sub, sec) or prop not in sub["properties"]:
         return None
     ps = sub["properties"][prop]
-    since = sec - sub["arrive"]
-    if sub.get("return") is not None and sec >= sub["return"]:
-        since = sec - sub["return"]
-    v = eval_pattern(ps, since)
+    if coupled(ps):
+        x = coupled_input(sc, ps, sec)
+        g = ps.get("gain", 1.0)
+        if ps["coupling"] == "sum":
+            v = ps.get("base", 0.0) + g * (x - ps.get("base", 0.0))
+        else:
+            v = logistic(g * (x - ps["theta"]) / ps["k"])
+    else:
+        since = sec - sub["arrive"]
+        if sub.get("return") is not None and sec >= sub["return"]:
+            since = sec - sub["return"]
+        v = eval_pattern(ps, since)
     lo, hi = ps.get("range", [0.0, 1.0])
     return min(hi, max(lo, v))
 
@@ -251,7 +335,7 @@ def ticks(sc):
 
 
 def metric_sum(sc, metric, sec):
-    return sum(v for v in (subject_value(s, metric, sec) for s in sc["subjects"]) if v is not None)
+    return sum(v for v in (subject_value(s, metric, sec, sc) for s in sc["subjects"]) if v is not None)
 
 
 def metric_sum_series(sc, metric):
@@ -278,8 +362,7 @@ def node_value(sc, name, sec):
         x = node_value(sc, c["of"], at)
     else:
         x = c["base"] + metric_sum(sc, c["of"], at)
-    z = gain_of(c) * (x - c["theta"]) / c["k"]
-    return clip01(1 / (1 + math.exp(-max(-60.0, min(60.0, z)))))
+    return clip01(logistic(gain_of(c) * (x - c["theta"]) / c["k"]))
 
 
 def logistic_input(sc, c, sec):
@@ -296,7 +379,7 @@ def node_series(sc, name):
 
 
 def property_series(sc, sub, metric):
-    return [subject_value(sub, metric, sec) for sec in ticks(sc)]
+    return [subject_value(sub, metric, sec, sc) for sec in ticks(sc)]
 
 
 def subject_series(sc, sub, metric=None):
@@ -347,8 +430,16 @@ def first_stretch(sc, sub, series):
 
 
 def property_ids(sc):
-    """(property id, subject, metric) for every subject property."""
-    return [("%s@%s" % (m, s["id"]), s, m) for s in sc["subjects"] for m in sorted(s["properties"])]
+    """(property id, subject, metric) for every scheduled subject property (a coupled
+    one has no schedule of its own: coupled_ids)."""
+    return [("%s@%s" % (m, s["id"]), s, m) for s in sc["subjects"] for m in sorted(s["properties"])
+            if not coupled(s["properties"][m])]
+
+
+def coupled_ids(sc):
+    """(property id, subject, metric) for every coupled subject property."""
+    return [("%s@%s" % (m, s["id"]), s, m) for s in sc["subjects"] for m in sorted(s["properties"])
+            if coupled(s["properties"][m])]
 
 
 # ---------------------------------------------------------------- builder
@@ -380,6 +471,8 @@ class Builder:
         self.signals = {}    # pod metric -> (what a logistic reads, sign, base if a pod sum)
         self.logistics = {}  # derived node property -> the signal tuple it reads
         self.hidden_exact = set()  # derived properties on hidden load with a pod's phase
+        self.victims = []        # (victim, its cpu_contention_ratio spec, its cpu share spec)
+        self.coupled_delay = None  # () -> delay of a coupled subject property (lagged)
 
     # -- helpers
     def align(self, sec):
@@ -598,6 +691,10 @@ class Builder:
             ps = sub["properties"].get(metric)
             if ps is None:
                 continue
+            if coupled(ps):
+                if ps["coupling"] == "sum":
+                    ps["base"] = r4(ps["base"] * f)   # a victim's demand (its gain is placed later)
+                continue
             for k in ("min", "max", "value"):
                 if k in ps:
                     ps[k] = r4(ps[k] * f)
@@ -645,6 +742,131 @@ class Builder:
                 k *= 1.25
             if delay:
                 c["delay_seconds"] = delay
+
+    # -- pod -> pod contention
+    def cpu_pods(self, exclude=()):
+        """Emitted pods whose CPU moves (a constant pod drives nothing)."""
+        return [s for s in self.subjects if not s.get("hidden") and s["id"] not in exclude
+                and HOG_METRIC in s["properties"]
+                and s["properties"][HOG_METRIC].get("pattern", "constant") != "constant"]
+
+    def victim(self, ref, mechanism):
+        """A new pod, the victim of `ref` (<metric>@<subject>, the driver): its
+        cpu_contention_ratio a logistic of the driver and its cpu_utilization a steady
+        demand less what the driver displaces (see VICTIM_METRIC). The logistic's theta
+        and k and the share's gain are placed later (place_shares, place_contention),
+        once the sums are fitted; until then the share is its demand."""
+        rng = self.rng
+        demand = r4(rng.uniform(*VICTIM_DEMAND))
+        share = {"coupling": "sum", "inputs": [ref], "base": demand, "gain": -1e-6, "mechanism": mechanism}
+        cont = {"coupling": "logistic", "inputs": [ref], "base": r4(rng.uniform(0.0, 0.03)),
+                "theta": 0.0, "k": 1.0, "mechanism": mechanism}
+        if self.coupled_delay is not None:
+            d = self.coupled_delay()
+            if d:
+                share["delay_seconds"] = cont["delay_seconds"] = d
+        # a steady workload, running from the start: an arrival would be a step of its
+        # whole demand in the node's CPU sum, which only pod-driven node logistics read
+        # (it would break their level parity with hidden-driven ones)
+        host = self.add({HOG_METRIC: share, VICTIM_METRIC: cont}, arrive=0)
+        self.victims.append((host, cont, share))
+
+    def contention(self):
+        """Pod -> pod contention and its decoys (see VICTIM_METRIC). With chance
+        contention_p: a moving CPU pod (the hog) and one or two victims whose contention
+        rises and CPU share falls with its CPU. With the same chance, independently: a
+        decoy, a victim of hidden CPU load, either on a CPU pod's period and phase (that
+        pod looks like a hog: confounded) or on a period near one (spurious)."""
+        rng = self.rng
+        p = self.params.get("contention_p", 0.0)
+        if rng.random() < p:
+            hogs = self.cpu_pods()
+            if hogs:
+                hog = rng.choice(hogs)
+                for _ in range(2 if rng.random() < SECOND_VICTIM_P else 1):
+                    self.victim("%s@%s" % (HOG_METRIC, hog["id"]), "contention")
+        if rng.random() < p:
+            cpu = self.cpu_pods()
+            hm = "ext_" + VICTIM_METRIC
+            if cpu and rng.random() < DECOY_EXACT_P:
+                src = rng.choice(cpu)
+                spec = dict(src["properties"][HOG_METRIC])
+                lo, span = rng.uniform(*EXT["lo"]), rng.uniform(*EXT["span"])
+                spec.update({"min": r4(lo), "max": r4(lo + span)})
+                period = spec["period"]
+                phase = src["arrive"] % period
+                hid = self.add({hm: spec}, group=self.groups["%s@%s" % (HOG_METRIC, src["id"])],
+                               sid=self.hidden_id(), arrive=phase - period if phase else 0, align=False)
+                mech = "hidden_exact"
+            else:
+                near = rng.choice(cpu)["properties"][HOG_METRIC]["period"] if cpu and rng.random() < 0.7 else None
+                spec = self.moving_spec(hm, self.period(near=near))
+                hid = self.add({hm: spec}, sid=self.hidden_id(),
+                               arrive=rng.uniform(0, min(spec["period"], self.duration / 6)))
+                mech = "hidden_other"
+            hid["hidden"] = True
+            self.victim("%s@%s" % (hm, hid["id"]), mech)
+
+    def driver_values(self, sc, host, ps):
+        """The driver of a victim's coupled property over the ticks the victim is
+        present (absent ticks of the driver omitted)."""
+        out = []
+        for sec in ticks(sc):
+            if not active(host, sec):
+                continue
+            ref = ps["inputs"][0]
+            m, sid = ref.split("@", 1)
+            v = subject_value(subject_by_id(sc, sid), m, sec - ps.get("delay_seconds", 0), sc)
+            if v is not None:
+                out.append(v)
+        return out
+
+    def place_shares(self):
+        """The gain of every victim's CPU share, -g: g = f * b / (the driver's peak), f
+        drawn from VICTIM_DISPLACED, raised until the share falls at least
+        VICTIM_MIN_DROP over the victim's presence, and capped so the victim never
+        loses more than VICTIM_MAX_GAIN of what the driver gains (CFS is work-conserving:
+        the node's CPU total still rises with the driver) nor more than 0.9 of b. Runs
+        after fit_sums (the share never exceeds its demand b, which fit_sums counted) and
+        before place_logistics (node logistics read the CPU sum the share is part of)."""
+        rng = self.rng
+        sc = self.peek()
+        for host, _, share in self.victims:
+            xs = self.driver_values(sc, host, share)
+            b = share["base"]
+            hi = max(xs) if xs else 0.0
+            lo = min(xs) if xs else 0.0
+            if hi <= 0:
+                continue   # check_physics refuses a share that does not move
+            g = rng.uniform(*VICTIM_DISPLACED) * b / hi
+            if hi > lo:
+                g = max(g, VICTIM_MIN_DROP / (hi - lo))
+            g = min(g, VICTIM_MAX_GAIN, 0.9 * b / hi)
+            share["gain"] = r4(-g)
+
+    def place_contention(self, saturating=False):
+        """theta and k of every contention logistic against its input over the time its
+        pod is present, as place_logistics places a rising node logistic: near-linear
+        with the knee at or past the top of the range in training families, steep with
+        the knee inside it in saturation."""
+        rng = self.rng
+        for host, ps, _ in self.victims:
+            sc = self.peek()
+            secs = [sec for sec in ticks(sc) if active(host, sec)]
+            xs = [coupled_input(sc, ps, sec) for sec in secs]
+            lo, hi = min(xs), max(xs)
+            width = max(hi - lo, 0.02)
+            if saturating:
+                ps["k"] = r4(max(0.002, width * rng.uniform(0.03, 0.07)))
+                ps["theta"] = r4(lo + width * rng.uniform(0.35, 0.65))
+                continue
+            k = width * rng.uniform(0.6, 1.2)
+            for _ in range(20):
+                ps["theta"], ps["k"] = r4(hi + rng.uniform(-0.2, 0.5) * k), r4(k)
+                r = pearson(xs, [subject_value(host, VICTIM_METRIC, sec, sc) for sec in secs])
+                if r is not None and r >= NEAR_LINEAR_MIN_R:
+                    break
+                k *= 1.25
 
     def signal_series(self, name):
         """The input a logistic reads, as it is now: its node property, or base + the
@@ -794,9 +1016,12 @@ def _finish(b, saturating=False, expect=None):
         if b.rng.random() < b.params["hidden_exact_p"]:
             _hidden_on_pod(b)
     b.place_exogenous()
+    b.contention()
     b.undriven()
     b.fit_sums()
+    b.place_shares()
     b.place_logistics(saturating=saturating)
+    b.place_contention(saturating=saturating)
     return b.build(expect)
 
 
@@ -941,6 +1166,7 @@ def gen_lagged(b):
         if c["coupling"] == "sum" and rng.random() < 0.4:
             c["delay_seconds"] = tick * rng.randint(1, 2)
     b.pick_derived(p_undriven=0.05, delay=lambda: tick * rng.randint(1, 2))
+    b.coupled_delay = lambda: tick * rng.randint(0, 2)
     _pods(b, read, unread, pool=LAG_PERIODS)
     return _finish(b)
 
@@ -987,12 +1213,38 @@ def check_physics(sc):
     derived property's level does not reveal its driver type is a property of a batch,
     checked by check_level_parity."""
     for sub in sc["subjects"]:
-        for m in sub["properties"]:
-            if sub.get("hidden") == (m in POD_METRICS):
+        for m, ps in sub["properties"].items():
+            if sub.get("hidden") == (m in POD_METRICS or m == VICTIM_METRIC):
                 raise ValueError("%s carries %s: pods carry pod metrics, hidden load only "
-                                 "ext_<the node property it drives>" % (sub["id"], m))
+                                 "ext_<the property it drives>" % (sub["id"], m))
+            if m == VICTIM_METRIC and not coupled(ps):
+                raise ValueError("%s: %s exists only as a victim's coupled property" % (sub["id"], m))
+        if any(coupled(ps) for ps in sub["properties"].values()):
+            # a victim: exactly its share and its contention, both coupled to one driver
+            props = sub["properties"]
+            if set(props) != set(VICTIM_PROPS) or not all(coupled(ps) for ps in props.values()):
+                raise ValueError("%s: a victim carries coupled %s and nothing else" % (sub["id"], VICTIM_PROPS))
+            if len({tuple(ps["inputs"]) for ps in props.values()}) != 1:
+                raise ValueError("%s: a victim's properties read different drivers" % sub["id"])
             if not sub.get("hidden") and sub["arrive"] < 0:
                 raise ValueError("pod %s arrives before the start" % sub["id"])
+    for pid, sub, m in coupled_ids(sc):
+        ps = sub["properties"][m]
+        secs = [sec for sec in ticks(sc) if active(sub, sec)]
+        ys = [subject_value(sub, m, sec, sc) for sec in secs]
+        if max(ys) - min(ys) < 0.03:
+            raise ValueError("%s barely moves (%.3f)" % (pid, max(ys) - min(ys)))
+        r = pearson([coupled_input(sc, ps, sec) for sec in secs], ys)
+        if ps["coupling"] == "sum":
+            # a victim's share: linear in its driver, falling
+            if r is None or -r < NEAR_LINEAR_MIN_R:
+                raise ValueError("victim share %s does not fall with its driver (r=%s)" % (pid, r))
+            continue
+        if sc["family"] == "saturation":
+            if r is not None and r > SATURATED_MAX_R:
+                raise ValueError("saturation contention %s too linear (r=%.3f)" % (pid, r))
+        elif r is None or r < NEAR_LINEAR_MIN_R:
+            raise ValueError("contention %s not near-linear (r=%s)" % (pid, r))
     seen = {}
     for name, c in sc["node"].items():
         if c["coupling"] == "sum":
@@ -1053,7 +1305,10 @@ def ks_critical(n, m, alpha=LEVEL_KS_ALPHA):
 
 
 def derived_levels(scenarios):
-    """{(derived name, "pod" | "hidden"): [run-mean noiseless level]} over scenarios."""
+    """{(derived name, "pod" | "hidden"): [run-mean noiseless level]} over scenarios. A
+    victim's coupled properties count as the names "cpu_contention_ratio@pod" and
+    "cpu_utilization@pod", pod-driven when contention, hidden-driven when a decoy, each
+    its mean over the ticks its pod is present."""
     out = {}
     for sc in scenarios:
         for name, c in sc["node"].items():
@@ -1063,6 +1318,13 @@ def derived_levels(scenarios):
                 continue
             ys = node_series(sc, name)
             out.setdefault((name, side), []).append(sum(ys) / len(ys))
+        for _, sub, m in coupled_ids(sc):
+            mech = sub["properties"][m].get("mechanism")
+            side = "pod" if mech == "contention" else "hidden" if mech in HIDDEN_DRIVEN else None
+            if side is None:
+                continue
+            ys = [v for v in property_series(sc, sub, m) if v is not None]
+            out.setdefault((m + "@pod", side), []).append(sum(ys) / len(ys))
     return out
 
 
@@ -1149,6 +1411,9 @@ def anonymise(sc):
         out["node"][alias[n]] = c
     for sub in out["subjects"]:
         sub["properties"] = {alias[m]: ps for m, ps in sub["properties"].items()}
+        for ps in sub["properties"].values():
+            if "inputs" in ps:
+                ps["inputs"] = ["%s@%s" % (alias[r.split("@", 1)[0]], r.split("@", 1)[1]) for r in ps["inputs"]]
     return out
 
 
@@ -1161,7 +1426,11 @@ def summary(sc):
             extra += ",+%ds" % c["delay_seconds"]
         return "%s=%s(%s%s)" % (n, c["coupling"], c.get("of", ""), extra)
     couplings = ", ".join(coupling(n, c) for n, c in sorted(sc["node"].items()))
-    subs = ", ".join("%s:%s/%s" % (s["id"], m, p["pattern"][0] + str(p.get("period", "")))
+    def sched(p):
+        if coupled(p):
+            return "%s(%s)" % (p["coupling"], ",".join(p["inputs"]))
+        return p["pattern"][0] + str(p.get("period", ""))
+    subs = ", ".join("%s:%s/%s" % (s["id"], m, sched(p))
                      for s in sc["subjects"] for m, p in sorted(s["properties"].items()))
     return "%-12s seed=%-6d tick=%-2d dur=%-4d noise=%.3f n_sub=%d | node: %s | subjects: %s" % (
         sc["family"], sc["seed"], sc["tick_seconds"], sc["duration_seconds"], sc["noise"],
@@ -1187,6 +1456,10 @@ def main(argv=None):
     ap.add_argument("--derived-weights", default=None,
                     help='JSON {property: {driver: weight}} replacing entries of the DERIVED table, '
                          'e.g. \'{"memory_pressure_ratio": {"block_io_util": 0.1}}\' (0 removes a driver)')
+    ap.add_argument("--contention-p", type=float, default=None,
+                    help="chance per scenario of pod -> pod contention (a CPU hog raising a co-located "
+                         "pod's cpu_contention_ratio and lowering its CPU share), and, independently, of a "
+                         "decoy victim of hidden load (default: the family's, %.1f)" % CONTENTION_P)
     args = ap.parse_args(argv)
     fams = FAMILIES if args.family == "all" else [args.family]
     for f in fams:
@@ -1194,7 +1467,8 @@ def main(argv=None):
             ap.error("unknown family %r" % f)
     try:
         weights = json.loads(args.derived_weights) if args.derived_weights else None
-        params = {f: family_params(f, args.hidden_exact_p, args.ext_weight, weights) for f in fams}
+        params = {f: family_params(f, args.hidden_exact_p, args.ext_weight, weights, args.contention_p)
+                  for f in fams}
     except ValueError as e:
         ap.error(str(e))
     out = []

@@ -1,6 +1,11 @@
 package scripted
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestStratumOf(t *testing.T) {
 	neg := -1.0
@@ -67,5 +72,62 @@ func TestStratumOf(t *testing.T) {
 	}
 	if got := StratumOf(sc, "memory_utilization@pod:db", "io_pressure_ratio", LabelCausal, "", false); got != StratumPlain {
 		t.Errorf("untagged alternative driver: %s; want plain", got)
+	}
+}
+
+// TestH1StratumTable holds H1StratumOf and MetricResource to the table the Python port
+// (ladder-study/realset/labels.py) is held to as well.
+func TestH1StratumTable(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("testdata", "h1_strata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Resources map[string]string `json:"resources"`
+		Pairs     [][3]string       `json:"pairs"`
+	}
+	if err := json.Unmarshal(b, &table); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.Resources) == 0 || len(table.Pairs) == 0 {
+		t.Fatal("empty table")
+	}
+	for m, want := range table.Resources {
+		if got := MetricResource(m); got != want {
+			t.Errorf("MetricResource(%s) = %s; want %s", m, got, want)
+		}
+	}
+	seen := map[H1Stratum]bool{}
+	for _, p := range table.Pairs {
+		got := H1StratumOf(p[0], p[1])
+		seen[got] = true
+		if got != H1Stratum(p[2]) {
+			t.Errorf("H1StratumOf(%s, %s) = %s; want %s", p[0], p[1], got, p[2])
+		}
+		if rev := H1StratumOf(p[1], p[0]); rev != got {
+			t.Errorf("H1StratumOf is not symmetric on %s, %s: %s vs %s", p[0], p[1], got, rev)
+		}
+	}
+	for _, s := range H1Strata {
+		if !seen[s] {
+			t.Errorf("the table has no pair in stratum %s", s)
+		}
+	}
+}
+
+// TestH1StratumIsLabelBlind: the structural stratum of every labelled pair of the
+// strata scenario depends on the ids alone — StratumOf's label-defined strata split
+// across it.
+func TestH1StratumIsLabelBlind(t *testing.T) {
+	if got := H1StratumOf("memory_utilization@pod:db", "memory_available_ratio"); got != H1Identity {
+		t.Errorf("free/idle pair: %s", got)
+	}
+	// One structural stratum holds pairs of different labels: causal contention and a
+	// spurious decoy are both pod_pod_same.
+	for _, p := range [][2]string{{"cpu_utilization@pod:hog", "cpu_contention_ratio@pod:victim"},
+		{"cpu_utilization@pod:decoy", "cpu_contention_ratio@pod:victim"}} {
+		if got := H1StratumOf(p[0], p[1]); got != H1PodPodSame {
+			t.Errorf("%v: %s", p, got)
+		}
 	}
 }

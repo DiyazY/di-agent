@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/DiyazY/di-agent/internal/scripted"
 )
 
 func TestMain(m *testing.M) {
@@ -242,6 +244,9 @@ func TestExportRecords(t *testing.T) {
 		if r.Stratum == "" {
 			t.Errorf("%s: %s has no stratum", where, r.ID)
 		}
+		if want := string(scripted.H1StratumOf(r.From, r.To)); r.H1Stratum != want {
+			t.Errorf("%s: %s h1_stratum %q; want %q", where, r.ID, r.H1Stratum, want)
+		}
 		if r.Source != RecordSource || r.DomainSHA256 != sum.Domain.SHA256 {
 			t.Errorf("%s: %s source %q, domain_sha256 %q", where, r.ID, r.Source, r.DomainSHA256)
 		}
@@ -340,8 +345,11 @@ func TestMechanismDoesNotLeak(t *testing.T) {
 		}
 		paths = append(paths, matches[0])
 	}
+	// Pod -> pod contention: subject properties coupled to another pod's, with their own
+	// mechanism tags (the generator draws it inside a family, not as one).
+	paths = append(paths, filepath.Join(generatedScenarios, "linear", "1005.json"))
 	stripped := t.TempDir()
-	tagged := 0
+	tagged, subjectTagged := 0, 0
 	for _, p := range paths {
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -357,6 +365,17 @@ func TestMechanismDoesNotLeak(t *testing.T) {
 			}
 			delete(c.(map[string]any), "mechanism")
 		}
+		// A coupled subject property (contention) carries a mechanism tag too.
+		subjects, _ := sc["subjects"].([]any)
+		for _, s := range subjects {
+			props, _ := s.(map[string]any)["properties"].(map[string]any)
+			for _, c := range props {
+				if _, ok := c.(map[string]any)["mechanism"]; ok {
+					subjectTagged++
+				}
+				delete(c.(map[string]any), "mechanism")
+			}
+		}
 		out, err := json.Marshal(sc)
 		if err != nil {
 			t.Fatal(err)
@@ -369,8 +388,9 @@ func TestMechanismDoesNotLeak(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if tagged == 0 {
-		t.Fatal("the generated scenarios carry no mechanism tags; regenerate testdata/scenarios")
+	if tagged == 0 || subjectTagged == 0 {
+		t.Fatalf("%d node and %d subject-property mechanism tags; want both (testdata/scenarios/linear/1005.json)",
+			tagged, subjectTagged)
 	}
 	export := func(args []string) map[string][]byte {
 		files, err := scenarioFiles(args)
