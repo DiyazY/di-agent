@@ -80,7 +80,7 @@ func TestBuildCriticPrompt_IncludesQuestionAnswerAndCitations(t *testing.T) {
 		Answer:     "P10 dominates.",
 		Confidence: "high",
 		Citations: []Citation{
-			{Kind: "edge", ID: "P10", Established: ptr(0.645), EMAWeight: 0.62, Confidence: 0.6, NObservations: 15},
+			{Kind: "edge", ID: "P10", Established: ptr(0.645), EMAWeight: 0.62, Confidence: ptr(0.6), NObservations: 15},
 		},
 	}
 	got := buildCriticPrompt("Why is cost high?", candidate, "EVIDENCE: get_cost → 0.035")

@@ -465,9 +465,7 @@ func (e *OpenAICompatibleExplainer) explain(ctx context.Context, req ExplainRequ
 				// was its JSON syntax.
 				if argErr != nil {
 					inv.Error = "malformed tool arguments: " + argErr.Error()
-					content = fmt.Sprintf(
-						`{"error":%q,"hint":"your arguments were not valid JSON; re-emit this tool call with a well-formed arguments object"}`,
-						inv.Error)
+					content = malformedArgsContent(inv.Error)
 					emit(Event{Kind: EventToolResult, Tool: tc.Function.Name, Digest: inv.ResultDigest, Iteration: iter, Error: inv.Error})
 					trace = append(trace, inv)
 					messages = append(messages, chatMessage{
@@ -487,7 +485,7 @@ func (e *OpenAICompatibleExplainer) explain(ctx context.Context, req ExplainRequ
 					// Per-tool error feedback: the model sees what went wrong
 					// and can correct its arguments on the next call rather
 					// than abandoning the turn.
-					content = fmt.Sprintf(`{"error":%q,"hint":"check the tool's required arguments and retry"}`, err.Error())
+					content = toolErrorContent(err)
 				} else {
 					inv.ResultDigest = result.Digest
 					content = string(result.Payload)
@@ -795,6 +793,11 @@ func (e *OpenAICompatibleExplainer) chat(ctx context.Context, messages []chatMes
 	}
 	return &out, nil
 }
+
+// ParseResponse reads a model's final message as the explain loop does before it
+// validates it: a code fence or envelope around the JSON is tolerated, and a missing
+// confidence reads as "medium".
+func ParseResponse(content string) (*ExplainResponse, error) { return parseExplainResponse(content) }
 
 // parseExplainResponse extracts the JSON object described by explain-v2.md
 // from the model's assistant message. Tolerant of ```json fences and leading

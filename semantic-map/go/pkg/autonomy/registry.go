@@ -102,6 +102,16 @@ func RuleNames() []string                             { return rulesReg.names() 
 func ToolNames() []string                             { return toolsReg.names() }
 func RendererNames() []string                         { return renderers.names() }
 
+// NewTool builds the named reasoning tool over m, as Build does for a reasoning
+// backend. A replay serves a model the same tools over a recorded map this way.
+func NewTool(name string, m Map) (Tool, error) {
+	f, err := toolsReg.get("tool", name)
+	if err != nil {
+		return nil, err
+	}
+	return f(m), nil
+}
+
 // Parts names what to build. "none" (or empty) for a backend leaves that tier out.
 type Parts struct {
 	Renderer string
