@@ -58,6 +58,12 @@ func buildCriticPrompt(question string, candidate *ExplainResponse, evidence str
 	} else {
 		for _, c := range candidate.Citations {
 			fmt.Fprintf(&b, "- kind=%s id=%s", c.Kind, c.ID)
+			if c.From != "" || c.To != "" {
+				fmt.Fprintf(&b, " from=%s to=%s", c.From, c.To)
+			}
+			if c.Value != nil {
+				fmt.Fprintf(&b, " value=%.4f", *c.Value)
+			}
 			if c.Established != nil {
 				fmt.Fprintf(&b, " established=%.4f", *c.Established)
 			}
@@ -67,8 +73,8 @@ func buildCriticPrompt(question string, candidate *ExplainResponse, evidence str
 			if c.EMAWeight != 0 {
 				fmt.Fprintf(&b, " ema=%.4f", c.EMAWeight)
 			}
-			if c.Confidence != 0 {
-				fmt.Fprintf(&b, " confidence=%.4f", c.Confidence)
+			if c.Confidence != nil {
+				fmt.Fprintf(&b, " confidence=%.4f", *c.Confidence)
 			}
 			if c.NObservations != 0 {
 				fmt.Fprintf(&b, " n_obs=%d", c.NObservations)

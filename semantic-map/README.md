@@ -1694,7 +1694,8 @@ Any backend that speaks the OpenAI `/v1/chat/completions` surface works — `lla
   "answer": "P10 (PS→RC, direction +) dominates with effective 0.62 from its recent estimate, followed by P3 (RC→PS, direction +) at effective 0.30. Both have 15 observations at confidence 0.03.",
   "citations": [
     {"kind": "edge", "id": "P10", "ema_weight": 0.62, "effective": 0.62, "basis": "recent", "confidence": 0.03, "n_observations": 15},
-    {"kind": "edge", "id": "P3",  "ema_weight": 0.30, "effective": 0.30, "basis": "recent", "confidence": 0.03, "n_observations": 15}
+    {"kind": "edge", "id": "P3",  "ema_weight": 0.30, "effective": 0.30, "basis": "recent", "confidence": 0.03, "n_observations": 15},
+    {"kind": "edge", "id": "discovered", "from": "cpu_utilization@pod:web", "to": "cpu_pressure_ratio", "effective": 0.71, "confidence": 0.96}
   ],
   "confidence": "high",
   "proposal": null,
@@ -1713,6 +1714,7 @@ If the LLM asks *"should I…?"* it can also return a `proposal` — a suggested
 ### What the layer guarantees
 
 - **Groundedness.** Every value the LLM cites is checked against live graph state before the answer leaves the daemon. Fabricated proposition IDs, wrong EMA values, and references to deprecated edges are rejected — the LLM gets a critique and up to two more attempts. See [ARCHITECTURE.md §13](ARCHITECTURE.md#13-natural-language-explain-layer-pkgexplain) for the reflection-loop shape.
+- **Which relationship a citation means.** An edge citation's `id` is the relationship's label. A label several relationships carry — every discovered relationship is labelled `discovered`, every association `association` — must be cited with the relationship's ends, `"from"` and `"to"` (as `get_edges` prints them; an association's in either order), or the validator refuses it; a label only one relationship carries may still be cited alone. A cited `value` or `confidence` of `0` is a claim and is checked; leave the field out to make no claim.
 - **Read-only.** The LLM's tool set is `get_cost`, `get_edges`, `get_history`, `get_peers`, `get_recommend`, `get_graph`. No mutation tool exists in the registry; the LLM literally cannot call `POST /agent/tune` or `POST /ontology/deprecate`. That preserves the human-judgment anchor from [ARCHITECTURE.md §8](ARCHITECTURE.md#8-connection-to-research).
 - **Determinism where it counts.** The reasoner and the state model stay pure Go, and the initialization pipeline is a build-time Python step that touches no node. Explain is on the operator-facing surface, not on the ingestion or reasoning path. All P6 results reported in `research-docs/` use `explain.provider: none`.
 

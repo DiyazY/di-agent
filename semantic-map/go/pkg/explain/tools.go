@@ -188,6 +188,43 @@ func Dispatch(reader SemanticMapReader, name string, args map[string]any) (*Tool
 	}
 }
 
+// CallTool answers one tool call as the explain loop does when nothing is cached:
+// rawArgs is the model's arguments text, content is what the loop puts in the tool
+// message — the payload, or the error object it sends for malformed arguments or a
+// failed call — and inv is the trace entry.
+func CallTool(reader SemanticMapReader, name, rawArgs string) (content string, inv ToolInvocation) {
+	args := map[string]any{}
+	var argErr error
+	if rawArgs != "" {
+		argErr = json.Unmarshal([]byte(rawArgs), &args)
+	}
+	inv = ToolInvocation{Name: name, Arguments: args}
+	if argErr != nil {
+		inv.Error = "malformed tool arguments: " + argErr.Error()
+		return malformedArgsContent(inv.Error), inv
+	}
+	result, err := Dispatch(reader, name, args)
+	if err != nil {
+		inv.Error = err.Error()
+		return toolErrorContent(err), inv
+	}
+	inv.ResultDigest = result.Digest
+	return string(result.Payload), inv
+}
+
+// toolErrorContent is the tool message for a call that failed: the model sees what
+// went wrong and can correct its arguments on the next call.
+func toolErrorContent(err error) string {
+	return fmt.Sprintf(`{"error":%q,"hint":"check the tool's required arguments and retry"}`, err.Error())
+}
+
+// malformedArgsContent is the tool message for arguments that were not JSON.
+func malformedArgsContent(msg string) string {
+	return fmt.Sprintf(
+		`{"error":%q,"hint":"your arguments were not valid JSON; re-emit this tool call with a well-formed arguments object"}`,
+		msg)
+}
+
 // ErrUnknownTool is returned when the LLM asks for a tool that isn't
 // registered. The reflection loop surfaces this back to the LLM as an
 // invocation error so it can retry with a valid name.

@@ -2251,7 +2251,8 @@ Operator → POST /explain (question)
              │
              ▼
         Deterministic citation validator
-             │  (every cited edge/proposition/peer exists?
+             │  (every cited property/edge/proposition/peer exists?
+             │   a shared edge label cited with its ends?
              │   values match live graph within Epsilon=1e-3?
              │   answer mentions Pn ⇒ Pn is in citations?)
              │
@@ -2265,6 +2266,26 @@ Operator → POST /explain (question)
 1. **Groundedness.** Every value in the answer's `citations` array is checked against live graph state before the response leaves the daemon. A hallucinated proposition ID, wrong EMA value, or reference to a deprecated edge is rejected with a critique that goes back to the LLM. If the reflection loop can't produce a valid response within `MaxIterations`, the daemon returns HTTP 422 with both the error message and the partial response — no "confident lies" reach the operator.
 
 2. **No mutation.** The tool set is **read-only** by construction. The LLM cannot call `POST /agent/tune`, `POST /ontology/deprecate`, or any other mutation endpoint. When the operator asks *"what should I change?"* the LLM produces a structured `Proposal` in its response — a suggested endpoint + payload + rationale — that the operator invokes explicitly if they choose to act. The human-judgment anchor from §8 stays intact.
+
+### What a citation names, and what it claims
+
+An edge citation names a relationship by its label (`id`). Labels are not unique: every
+discovered relationship carries `discovered` and every association `association`, so a
+label alone can mean any of them. The validator indexes edges by label to *every*
+relationship carrying it and resolves a citation by its ends, `from` and `to`, whenever
+they are given (an association's in either order). A citation of a label more than one
+relationship carries, without its ends, is refused with an issue telling the model to
+name them; a label carried once still resolves alone. Before this, the index kept the last
+relationship per label, so an honest citation of one discovered relationship could be
+checked against another and refused, and a wrong one accepted.
+
+A citation's numbers are claims only when present. `value`, `confidence`, `established`
+and `effective` are pointers: a cited 0 is checked like any other number (a property at
+0.5 cited at 0 is refused), and an omitted field claims nothing. `ema_weight`,
+`n_observations` and `trust` are still plain numbers, not cited when zero.
+`Citation.HasNumericClaim` says whether a citation states any number at all — a citation
+that only names an element can be wrong only about the element's existence, which is what
+the study's gate (`cmd/labelgen/gate.go`) refuses as grounding.
 
 ### Provider
 
@@ -2318,6 +2339,7 @@ The system prompt lives at [`pkg/agentmain/prompts/explain-v2.md`](go/pkg/agentm
 ### Tests
 
 - `pkg/explain/tools_test.go` — tool registry + citation validator against live SemanticMap.
+- `pkg/explain/validator_test.go` — edge citations resolved by ends when a label is shared, refused without them; cited zeros checked, omitted fields not; the reflection loop carrying the shared-label issue back to the model.
 - `pkg/explain/openai_test.go` — reflection loop end-to-end against a scripted mock LLM. Covers happy path, tool-then-answer, and fabrication-then-fix.
 - `pkg/agentmain/explain_route_test.go` — route wiring: 501 when disabled, 400 on malformed input, 200 with grounded answer through a mock LLM.
 
@@ -2383,7 +2405,7 @@ They cover genuinely different properties:
 | | Gate 1 — deterministic validator | Gate 2 — critic LLM |
 |---|---|---|
 | Always on? | Yes | Opt-in (`use_critic`) |
-| Catches | Fabricated IDs, wrong numeric values, deprecated edges cited as live, malformed proposals | Wrong causal reading, direction-sign errors, unsupported conclusions, question drift, miscalibrated confidence |
+| Catches | Fabricated IDs, wrong numeric values (a cited zero included), a shared edge label cited without the relationship's ends, deprecated edges cited as live, malformed proposals | Wrong causal reading, direction-sign errors, unsupported conclusions, question drift, miscalibrated confidence |
 | Cost | Free (pure Go) | One LLM turn per round |
 | Can be wrong? | No — it compares against live state | Yes — it is a model |
 
@@ -2609,6 +2631,12 @@ names a reasoning model therefore cannot stall review on a node that has none. T
 are answered with an error, and a model told to answer that calls tools again fails the
 review rather than looping.
 
+**Tool answers do not depend on emission order.** `get_candidates` lists a property's
+candidates by candidate id, not in the order the proposer emitted them: one reading can
+raise several candidates in either order, and a tool answer that followed it would differ
+between two runs of one scenario. The order is the same live and replayed from a snapshot
+(`cmd/labelgen`), which is what lets a replayed answer equal the live one byte for byte.
+
 **Orientation.** An undirected candidate cannot be confirmed with an arbitrary end. The
 decision model is asked which end drives the other, with "unclear" as an option; the
 confirmation needs the confirm threshold on both questions, or it is undecided.
@@ -2653,6 +2681,7 @@ tier 2 review pays a model load. On an 8 GB node, `tev1:4b` (4.4 GB) as tier 1 w
 | Test | Covers |
 | ---- | ------ |
 | `pkg/autonomy/parts_test.go` | A part registered from outside is built by name; unknown names are refused; `openai-logprobs` normalises over the letters and records the mass; little mass is undecided; a refused `reasoning_effort` is dropped; a reasoner that keeps calling tools is stopped |
+| `pkg/autonomy/tools_test.go` | `get_property` separates associations from influences; `get_candidates` lists by candidate id whatever order the history arrives in, and leaves the history unchanged |
 | `pkg/autonomy/evidence_test.go` | The evidence names the machine from its facts, and says nothing of one when none were read |
 | `pkg/autonomy/autonomy_test.go` | The models are given the machine's facts and the decision keeps them; which tier acts at each level; an unsure model goes to tier 2 and then the operator; tier 2's analysis is scored by the decision model; the decision record's inputs; a reviewed candidate is not reviewed again; an undirected confirmation needs a driver; an unreachable model records nothing, stops the cycle and is retried |
 | `internal/minimal/proposer_mi_test.go` | An agent's rejection reopens when the evidence moves, an operator's does not; annotate keeps a candidate pending; a reopened candidate is held to the pending cap |
