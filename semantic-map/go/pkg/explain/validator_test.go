@@ -14,6 +14,7 @@ import (
 )
 
 func fp(f float64) *float64 { return &f }
+func ip(n int) *int         { return &n }
 
 // sharedLabelMap is a map in which two discovered relationships share the label
 // "discovered" and two associations share "association", one of them with evidence
@@ -86,17 +87,17 @@ func TestValidateEdgeCitationsByEnds(t *testing.T) {
 		issue string // "" means valid
 	}{
 		{"shared label, ends and true values", explain.Citation{Kind: "edge", ID: "discovered", From: "a", To: "b",
-			NObservations: ab.NObservations, Confidence: fp(ab.Confidence)}, ""},
+			NObservations: ip(ab.NObservations), Confidence: fp(ab.Confidence)}, ""},
 		{"shared label, the other relationship's ends and its values", explain.Citation{Kind: "edge",
 			ID: "discovered", From: "c", To: "b", Confidence: fp(0)}, ""},
 		{"shared label, ends of one and values of the other", explain.Citation{Kind: "edge", ID: "discovered",
-			From: "c", To: "b", NObservations: ab.NObservations}, "n_observations"},
+			From: "c", To: "b", NObservations: ip(ab.NObservations)}, "n_observations"},
 		{"shared label, no ends", explain.Citation{Kind: "edge", ID: "discovered",
-			NObservations: ab.NObservations}, `2 relationships carry the label "discovered"`},
+			NObservations: ip(ab.NObservations)}, `2 relationships carry the label "discovered"`},
 		{"shared label, one end matching both", explain.Citation{Kind: "edge", ID: "discovered", To: "b"},
 			"cite both from and to"},
 		{"shared label, one end matching one", explain.Citation{Kind: "edge", ID: "discovered", From: "a",
-			NObservations: ab.NObservations}, ""},
+			NObservations: ip(ab.NObservations)}, ""},
 		{"shared label, ends no relationship has", explain.Citation{Kind: "edge", ID: "discovered",
 			From: "b", To: "a"}, `no relationship from "b" to "a"`},
 		{"association, ends in either order", explain.Citation{Kind: "edge", ID: "association",
@@ -160,6 +161,80 @@ func TestValidateCitedZeroIsChecked(t *testing.T) {
 	}
 }
 
+// TestValidateCitedZeroCountsAndWeights: ema_weight, n_observations and trust are
+// claims when cited, zero included. A cited 0 against a live non-zero value is refused
+// with an issue naming the field, a cited 0 against a live 0 passes, and an omitted
+// field is not checked.
+func TestValidateCitedZeroCountsAndWeights(t *testing.T) {
+	r, state := sharedLabelMap(t)
+	ab := relOf(t, state, "a", "b", "discovered")
+	cb := relOf(t, state, "c", "b", "discovered")
+	edges, err := r.AllEdges()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var abEMA, cbEMA float64 = -1, -1
+	for _, e := range edges {
+		switch {
+		case e.PropositionID == "discovered" && e.FromID == "a" && e.ToID == "b":
+			abEMA = e.EMAWeight
+		case e.PropositionID == "discovered" && e.FromID == "c" && e.ToID == "b":
+			cbEMA = e.EMAWeight
+		}
+	}
+	if ab.NObservations == 0 || abEMA <= 0 || cb.NObservations != 0 || cbEMA != 0 {
+		t.Fatalf("fixture: want a->b observed (n=%d, ema=%v) and c->b not (n=%d, ema=%v)",
+			ab.NObservations, abEMA, cb.NObservations, cbEMA)
+	}
+	edge := func(from, to string) explain.Citation {
+		return explain.Citation{Kind: "edge", ID: "discovered", From: from, To: to}
+	}
+
+	c := edge("a", "b")
+	c.EMAWeight = fp(0)
+	if v := validate(r, c); v.IsValid || !hasIssue(v, "ema_weight 0.0000") {
+		t.Errorf("ema_weight 0 for an edge at %v: %+v; want refused", abEMA, v)
+	}
+	c = edge("a", "b")
+	c.NObservations = ip(0)
+	if v := validate(r, c); v.IsValid || !hasIssue(v, "n_observations 0") {
+		t.Errorf("n_observations 0 for an edge observed %d times: %+v; want refused", ab.NObservations, v)
+	}
+	c = edge("c", "b")
+	c.EMAWeight, c.NObservations = fp(0), ip(0)
+	if v := validate(r, c); !v.IsValid {
+		t.Errorf("a true zero ema_weight and n_observations refused: %v", v.Issues)
+	}
+	if v := validate(r, edge("a", "b")); !v.IsValid {
+		t.Errorf("omitted ema_weight and n_observations checked: %v", v.Issues)
+	}
+
+	reg := r.Peers()
+	if reg == nil {
+		t.Fatal("fixture: the reader has no peer registry")
+	}
+	pd, err := reg.Add("http://peer.example:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pd.Trust == 0 {
+		t.Fatal("fixture: a new peer starts at trust 0")
+	}
+	if v := validate(r, explain.Citation{Kind: "peer", ID: pd.ID, Trust: fp(0)}); v.IsValid ||
+		!hasIssue(v, "trust 0.0000") {
+		t.Errorf("trust 0 for a peer at %v: %+v; want refused", pd.Trust, v)
+	}
+	if v := validate(r, explain.Citation{Kind: "peer", ID: pd.ID}); !v.IsValid {
+		t.Errorf("an omitted trust checked: %v", v.Issues)
+	}
+	if err := reg.SetTrust(pd.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if v := validate(r, explain.Citation{Kind: "peer", ID: pd.ID, Trust: fp(0)}); !v.IsValid {
+		t.Errorf("a true zero trust refused: %v", v.Issues)
+	}
+}
+
 // TestCitationJSON: the wire form distinguishes a cited zero from an omitted field,
 // and carries from and to.
 func TestCitationJSON(t *testing.T) {
@@ -181,6 +256,27 @@ func TestCitationJSON(t *testing.T) {
 	b, _ := json.Marshal(bare)
 	if strings.Contains(string(b), "value") || strings.Contains(string(b), "confidence") {
 		t.Errorf("an omitted value is written: %s", b)
+	}
+
+	// The same holds for the counts and weights: a cited 0 survives a round trip as a
+	// claim, and an absent field stays absent.
+	var zero explain.Citation
+	if err := json.Unmarshal([]byte(`{"kind":"edge","id":"x","ema_weight":0,"n_observations":0,"trust":0}`), &zero); err != nil {
+		t.Fatal(err)
+	}
+	if zero.EMAWeight == nil || zero.NObservations == nil || zero.Trust == nil || !zero.HasNumericClaim() {
+		t.Fatalf("cited zeros decoded as absent: %+v", zero)
+	}
+	out, _ := json.Marshal(zero)
+	for _, f := range []string{`"ema_weight":0`, `"n_observations":0`, `"trust":0`} {
+		if !strings.Contains(string(out), f) {
+			t.Errorf("cited zero %s lost on encode: %s", f, out)
+		}
+	}
+	for _, f := range []string{"ema_weight", "n_observations", "trust"} {
+		if strings.Contains(string(b), f) {
+			t.Errorf("absent %s written: %s", f, b)
+		}
 	}
 }
 

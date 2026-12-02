@@ -70,17 +70,17 @@ func buildCriticPrompt(question string, candidate *ExplainResponse, evidence str
 			if c.Effective != nil {
 				fmt.Fprintf(&b, " effective=%.4f", *c.Effective)
 			}
-			if c.EMAWeight != 0 {
-				fmt.Fprintf(&b, " ema=%.4f", c.EMAWeight)
+			if c.EMAWeight != nil {
+				fmt.Fprintf(&b, " ema=%.4f", *c.EMAWeight)
 			}
 			if c.Confidence != nil {
 				fmt.Fprintf(&b, " confidence=%.4f", *c.Confidence)
 			}
-			if c.NObservations != 0 {
-				fmt.Fprintf(&b, " n_obs=%d", c.NObservations)
+			if c.NObservations != nil {
+				fmt.Fprintf(&b, " n_obs=%d", *c.NObservations)
 			}
-			if c.Trust != 0 {
-				fmt.Fprintf(&b, " trust=%.4f", c.Trust)
+			if c.Trust != nil {
+				fmt.Fprintf(&b, " trust=%.4f", *c.Trust)
 			}
 			b.WriteByte('\n')
 		}

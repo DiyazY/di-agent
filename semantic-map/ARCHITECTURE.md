@@ -2279,10 +2279,12 @@ name them; a label carried once still resolves alone. Before this, the index kep
 relationship per label, so an honest citation of one discovered relationship could be
 checked against another and refused, and a wrong one accepted.
 
-A citation's numbers are claims only when present. `value`, `confidence`, `established`
-and `effective` are pointers: a cited 0 is checked like any other number (a property at
-0.5 cited at 0 is refused), and an omitted field claims nothing. `ema_weight`,
-`n_observations` and `trust` are still plain numbers, not cited when zero.
+A citation's numbers are claims only when present. Every numeric field — `value`,
+`confidence`, `established`, `effective`, `ema_weight`, `n_observations`, `trust` — is a
+pointer: a cited 0 is checked like any other number (a property at 0.5 cited at 0, or a
+relationship observed forty times cited at `n_observations` 0, is refused), and an omitted
+field claims nothing. A plain number could not tell the two apart, so a fabricated zero
+passed as silence.
 `Citation.HasNumericClaim` says whether a citation states any number at all — a citation
 that only names an element can be wrong only about the element's existence, which is what
 the study's gate (`cmd/labelgen/gate.go`) refuses as grounding.
@@ -2339,7 +2341,7 @@ The system prompt lives at [`pkg/agentmain/prompts/explain-v2.md`](go/pkg/agentm
 ### Tests
 
 - `pkg/explain/tools_test.go` — tool registry + citation validator against live SemanticMap.
-- `pkg/explain/validator_test.go` — edge citations resolved by ends when a label is shared, refused without them; cited zeros checked, omitted fields not; the reflection loop carrying the shared-label issue back to the model.
+- `pkg/explain/validator_test.go` — edge citations resolved by ends when a label is shared, refused without them; cited zeros checked for every numeric field (value, confidence, ema_weight, n_observations, trust), omitted fields not, and the wire form keeping 0 apart from absent; the reflection loop carrying the shared-label issue back to the model.
 - `pkg/explain/openai_test.go` — reflection loop end-to-end against a scripted mock LLM. Covers happy path, tool-then-answer, and fabrication-then-fix.
 - `pkg/agentmain/explain_route_test.go` — route wiring: 501 when disabled, 400 on malformed input, 200 with grounded answer through a mock LLM.
 
