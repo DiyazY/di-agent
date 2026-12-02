@@ -362,23 +362,22 @@ type claim struct {
 
 func claimsOf(c explain.Citation) []claim {
 	var out []claim
+	// Every numeric field is a pointer: nil is not cited, anything else — a cited 0
+	// included — is a claim a tool response must show.
 	ptr := func(v *float64, keys ...string) {
 		if v != nil {
 			out = append(out, claim{value: *v, keys: keys})
-		}
-	}
-	nz := func(v float64, exact bool, keys ...string) {
-		if v != 0 {
-			out = append(out, claim{value: v, exact: exact, keys: keys})
 		}
 	}
 	ptr(c.Value, "value")
 	ptr(c.Confidence, "confidence")
 	ptr(c.Established, "established")
 	ptr(c.Effective, "effective", "PriorStrength")
-	nz(c.EMAWeight, false, "ema_weight", "recent")
-	nz(float64(c.NObservations), true, "n_observations")
-	nz(c.Trust, false, "trust")
+	ptr(c.EMAWeight, "ema_weight", "recent")
+	if c.NObservations != nil {
+		out = append(out, claim{value: float64(*c.NObservations), exact: true, keys: []string{"n_observations"}})
+	}
+	ptr(c.Trust, "trust")
 	return out
 }
 

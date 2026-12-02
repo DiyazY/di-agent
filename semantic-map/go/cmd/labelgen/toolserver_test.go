@@ -420,7 +420,10 @@ func TestParseSnapshotRefusesOldFormat(t *testing.T) {
 	st := m["state"].(map[string]any)
 	st["properties"] = st["properties"].([]any)[1:]
 	partial, _ := json.Marshal(m)
-	if _, err := ParseSnapshot(partial); err == nil || !strings.Contains(err.Error(), "not the whole map") {
+	// Dropping a property fails the census, or, when a relationship runs from it, the
+	// replica's end check first; either is a refusal.
+	if _, err := ParseSnapshot(partial); err == nil ||
+		!(strings.Contains(err.Error(), "not the whole map") || strings.Contains(err.Error(), "holds no property")) {
 		t.Errorf("partial snapshot: %v; want a refusal", err)
 	}
 }
