@@ -35,9 +35,9 @@ const Epsilon = 1e-3
 //     a citation of a shared label without them does not say which relationship
 //     it means and is refused.
 //  2. Every numeric field (value, ema_weight, established, effective, confidence,
-//     n_observations, trust) that the citation carries matches the live value. A
-//     pointer field (value, established, effective, confidence) is checked when
-//     present, zero included; the others are not cited when zero.
+//     n_observations, trust) that the citation carries matches the live value.
+//     Every one is a pointer: present means cited and checked, zero included;
+//     nil means not cited.
 //  3. Deprecated edges are not cited as active evidence (kind == "edge" &&
 //     deprecated=false is required); operators may reference them via
 //     kind == "event".
@@ -72,8 +72,8 @@ func Validate(reader SemanticMapReader, resp *ExplainResponse) ValidationResult 
 			if edge.Deprecated && !c.Deprecated {
 				issues = append(issues, prefix+": edge is deprecated but citation does not mark it so")
 			}
-			if c.EMAWeight != 0 && !floatMatch(c.EMAWeight, edge.EMAWeight) {
-				issues = append(issues, fmt.Sprintf("%s: ema_weight %.4f ≠ live %.4f", prefix, c.EMAWeight, edge.EMAWeight))
+			if c.EMAWeight != nil && !floatMatch(*c.EMAWeight, edge.EMAWeight) {
+				issues = append(issues, fmt.Sprintf("%s: ema_weight %.4f ≠ live %.4f", prefix, *c.EMAWeight, edge.EMAWeight))
 			}
 			if c.Established != nil {
 				if edge.Established == nil {
@@ -94,8 +94,8 @@ func Validate(reader SemanticMapReader, resp *ExplainResponse) ValidationResult 
 			if c.Confidence != nil && !floatMatch(*c.Confidence, edge.Confidence) {
 				issues = append(issues, fmt.Sprintf("%s: confidence %.4f ≠ live %.4f", prefix, *c.Confidence, edge.Confidence))
 			}
-			if c.NObservations != 0 && c.NObservations != edge.NObservations {
-				issues = append(issues, fmt.Sprintf("%s: n_observations %d ≠ live %d", prefix, c.NObservations, edge.NObservations))
+			if c.NObservations != nil && *c.NObservations != edge.NObservations {
+				issues = append(issues, fmt.Sprintf("%s: n_observations %d ≠ live %d", prefix, *c.NObservations, edge.NObservations))
 			}
 			citedProps[c.ID] = struct{}{}
 
@@ -119,8 +119,8 @@ func Validate(reader SemanticMapReader, resp *ExplainResponse) ValidationResult 
 				issues = append(issues, prefix+": no peer registered with this ID")
 				continue
 			}
-			if c.Trust != 0 && !floatMatch(c.Trust, pd.Trust) {
-				issues = append(issues, fmt.Sprintf("%s: trust %.4f ≠ live %.4f", prefix, c.Trust, pd.Trust))
+			if c.Trust != nil && !floatMatch(*c.Trust, pd.Trust) {
+				issues = append(issues, fmt.Sprintf("%s: trust %.4f ≠ live %.4f", prefix, *c.Trust, pd.Trust))
 			}
 
 		case "construct":
@@ -275,10 +275,10 @@ func edgeValuesMatch(e *types.EdgeDescriptor, c Citation) bool {
 	opt := func(cited, live *float64) bool {
 		return cited == nil || (live != nil && floatMatch(*cited, *live))
 	}
-	return (c.EMAWeight == 0 || floatMatch(c.EMAWeight, e.EMAWeight)) &&
+	return (c.EMAWeight == nil || floatMatch(*c.EMAWeight, e.EMAWeight)) &&
 		opt(c.Established, e.Established) && opt(c.Effective, e.Effective) &&
 		(c.Confidence == nil || floatMatch(*c.Confidence, e.Confidence)) &&
-		(c.NObservations == 0 || c.NObservations == e.NObservations)
+		(c.NObservations == nil || *c.NObservations == e.NObservations)
 }
 
 // indexGraph indexes the graph for the validator. Edges are indexed by label, each

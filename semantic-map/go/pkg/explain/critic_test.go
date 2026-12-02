@@ -80,7 +80,7 @@ func TestBuildCriticPrompt_IncludesQuestionAnswerAndCitations(t *testing.T) {
 		Answer:     "P10 dominates.",
 		Confidence: "high",
 		Citations: []Citation{
-			{Kind: "edge", ID: "P10", Established: ptr(0.645), EMAWeight: 0.62, Confidence: ptr(0.6), NObservations: 15},
+			{Kind: "edge", ID: "P10", Established: ptr(0.645), EMAWeight: ptr(0.62), Confidence: ptr(0.6), NObservations: intp(15)},
 		},
 	}
 	got := buildCriticPrompt("Why is cost high?", candidate, "EVIDENCE: get_cost → 0.035")
@@ -154,3 +154,4 @@ func TestFormatCriticVerdictForLLM_RejectionCarriesIssuesAndRevision(t *testing.
 // ptr is a local helper for the pointer-valued strength layers, which are pointers so
 // that "no measurement" is distinguishable from "measured as zero".
 func ptr(f float64) *float64 { return &f }
+func intp(n int) *int        { return &n }
