@@ -153,6 +153,12 @@ func Build(m Map, p Parts) (Config, error) {
 		}
 	}
 	if on(p.ReasoningBackend) {
+		// Capture abstains on every review, which would send each one on to the
+		// reasoning model: a capture run would then evaluate a model after all.
+		if p.DecisionBackend == CaptureBackend {
+			return cfg, fmt.Errorf("decision backend %s evaluates no model, so it cannot be paired with reasoning backend %s: "+
+				"every abstention would escalate to it; set the reasoning backend to none", CaptureBackend, p.ReasoningBackend)
+		}
 		f, err := reasoners.get("reasoning backend", p.ReasoningBackend)
 		if err != nil {
 			return cfg, err

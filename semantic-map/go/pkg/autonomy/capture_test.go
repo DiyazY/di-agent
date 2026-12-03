@@ -305,14 +305,43 @@ func TestCaptureIsCappedAndCounts(t *testing.T) {
 	if s.Capture.Bytes > 600+256 {
 		t.Errorf("%d bytes used against a cap of 600; want at most the cap and one cap line", s.Capture.Bytes)
 	}
-	// A restart counts what is already there against the cap.
+	// A restart counts what is already there against the cap, and opens full: the
+	// index already ends the capture, so it gets no second cap line.
 	c, err := autonomy.OpenCapture(dir, 600, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	if got := c.Counts().Bytes; got != s.Capture.Bytes {
-		t.Errorf("reopened capture counts %d bytes; want the %d already written", got, s.Capture.Bytes)
+	if got := c.Counts(); got.Bytes != s.Capture.Bytes || !got.Full {
+		t.Errorf("reopened capture %+v; want the %d bytes already written, and full", got, s.Capture.Bytes)
+	}
+	c.Close()
+	for restart := 0; restart < 2; restart++ {
+		cfg, err := autonomy.Build(rig.sm, captureParts(dir, 600))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Level = autonomy.Full
+		rv, err := autonomy.New(rig.sm, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rig.feed(t, 12)
+		rv.Cycle(context.Background())
+	}
+	if lines := readIndex(t, dir); len(lines) != 1 || lines[0].Kind != "cap" {
+		t.Errorf("index after two restarts at the cap %+v; want still the one cap line", lines)
+	}
+}
+
+// TestCaptureRefusesAReasoningBackend: capture abstains on every review, and an
+// abstention goes on to the reasoning model when one is configured, so a capture run
+// paired with one would evaluate a model after all. The pairing is refused.
+func TestCaptureRefusesAReasoningBackend(t *testing.T) {
+	rig := newCaptureRig(t)
+	p := captureParts(t.TempDir(), 1<<20)
+	p.ReasoningBackend = "openai-tools"
+	if _, err := autonomy.Build(rig.sm, p); err == nil || !strings.Contains(err.Error(), "evaluates no model") {
+		t.Fatalf("capture with a reasoning backend: %v; want a refusal", err)
 	}
 }
 

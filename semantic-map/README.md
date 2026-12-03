@@ -1336,7 +1336,7 @@ See `scenarios/` for five seed scenario files to drive a `script` collector with
 | `loops.review.renderer`        | `text`                | How a candidate's evidence is written for the models. |
 | `loops.review.decision.backend` | `none`               | Tier 1 (off by default): `systemone` (Ollama decision models, `/v1/systemone`), `openai-logprobs` (any OpenAI-compatible server returning token log-probabilities: llama.cpp, vLLM, Ollama `/v1`), `capture` (no model: abstains on every candidate, as `none` leaves it, but reviews each one and writes its rendering and each cycle's map snapshot to `capture_dir`, for replaying tier 1 and tier 2 offline; see §9), or `none` — then what rules cannot settle is undecided. |
 | `loops.review.decision.capture_dir` | `""`               | `capture` only, required: the directory it writes `index.jsonl` (one line per review: cycle, candidate, snapshot id, time, renderer and rendering; one per cycle with the journal's seq where the previous cycle ended and at its own end) and `snapshots/<id>.json` (`MapSnapshot`, a snapshot format a replayer can serve) to. Set with another backend, the agent warns at startup. |
-| `loops.review.decision.capture_max_bytes` | `0` (1 GiB)  | `capture` only: the directory's cap, what an earlier run left counted. At the cap it logs once, writes one `cap` line, stops writing, and counts each review or snapshot not written in `GET /autonomy` `capture.dropped`; reviews go on abstaining. |
+| `loops.review.decision.capture_max_bytes` | `0` (1 GiB)  | `capture` only: the directory's cap, what an earlier run left counted. At the cap it logs once, writes one `cap` line, stops writing, and counts each review or snapshot not written in `GET /autonomy` `capture.dropped`; reviews go on abstaining. A restart over a directory that already holds the `cap` line starts full, with no second line. |
 | `loops.review.decision.url`    | `http://localhost:11434` | Ollama's root for `systemone`; the `/v1` base for `openai-logprobs`. |
 | `loops.review.decision.model`  | `tev1:4b`             | Tier 1 model. `nimble-v3:9b-nvfp4` on an Apple-silicon machine with memory to spare. |
 | `loops.review.decision.keep_alive` | `""`              | Ollama `keep_alive` for an `openai-logprobs` tier 1 model. |
@@ -1862,6 +1862,10 @@ loops:
 rendering to `capture_dir/index.jsonl`, and once per cycle writes the map's exact snapshot
 to `capture_dir/snapshots/`: a snapshot format a replayer can serve, so tier 1 and tier 2
 can be replayed against a real system later, offline, without a model running on the node.
+
+It cannot be paired with a reasoning backend: `loops.review.reasoning.backend` must be `none`,
+since every review capture abstains on would otherwise escalate to that model. The agent
+refuses the configuration at startup.
 
 ```yaml
 loops:
