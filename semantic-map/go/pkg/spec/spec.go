@@ -878,6 +878,10 @@ func (s Spec) Validate() error {
 	if d := s.Loops.Review.Decision; d.Backend == "capture" && d.CaptureDir == "" {
 		errs = append(errs, errors.New("loops.review.decision.backend = capture needs loops.review.decision.capture_dir"))
 	}
+	if r := s.Loops.Review.Reasoning.Backend; s.Loops.Review.Decision.Backend == "capture" && r != "" && r != "none" {
+		errs = append(errs, fmt.Errorf("loops.review.decision.backend = capture evaluates no model, but loops.review.reasoning.backend = %q "+
+			"would run one on every review capture abstains on; set it to none", r))
+	}
 	if s.Loops.Review.Decision.CaptureMaxBytes < 0 {
 		errs = append(errs, fmt.Errorf("loops.review.decision.capture_max_bytes = %d, want 0 (1 GiB) or more", s.Loops.Review.Decision.CaptureMaxBytes))
 	}

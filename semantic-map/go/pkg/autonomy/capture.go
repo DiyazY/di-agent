@@ -1,6 +1,7 @@
 package autonomy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -183,7 +184,10 @@ type Capture struct {
 }
 
 // OpenCapture opens (creating) a capture directory capped at max bytes, counting
-// what an earlier run left there against the cap.
+// what an earlier run left there against the cap. An index that already holds the cap
+// line opens full, so a restart neither writes past the cap nor adds a second cap
+// line; a directory over the cap without one (the cap lowered between runs) writes
+// its single cap line on the first write it refuses.
 func OpenCapture(dir string, max int64, r Renderer) (*Capture, error) {
 	if err := os.MkdirAll(filepath.Join(dir, CaptureSnapshotDir), 0o755); err != nil {
 		return nil, err
@@ -202,13 +206,39 @@ func OpenCapture(dir string, max int64, r Renderer) (*Capture, error) {
 	if err != nil {
 		return nil, err
 	}
+	capped, err := indexHasCap(filepath.Join(dir, CaptureIndexFile))
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(filepath.Join(dir, CaptureIndexFile), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	c := &Capture{dir: dir, max: max, render: r, index: f, logf: func(string, ...any) {}, now: time.Now}
 	c.bytes.Store(size)
+	c.full.Store(capped)
 	return c, nil
+}
+
+// indexHasCap reports whether an index an earlier run wrote ends that run's capture:
+// whether it holds the cap line. A missing index has none; a torn line is skipped.
+func indexHasCap(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, line := range bytes.Split(data, []byte{'\n'}) {
+		var l struct {
+			Kind string `json:"kind"`
+		}
+		if json.Unmarshal(line, &l) == nil && l.Kind == "cap" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (*Capture) Name() string { return CaptureBackend }
