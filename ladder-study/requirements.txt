@@ -2,3 +2,6 @@
 numpy==2.5.5
 # scipy is used only by eval/test_metrics.py to cross-check Kendall tau-b
 scipy==1.18.1
+# pilot (ladder-study/pilot/classical.py): logistic regression and histogram GBT. LightGBM
+# itself needs Homebrew libomp on macOS; HistGradientBoostingClassifier is the same algorithm.
+scikit-learn==1.9.1
