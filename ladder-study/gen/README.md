@@ -394,9 +394,11 @@ python3 ladder-study/gen/tier2_tasks.py --in <labelgen out> --out ladder-study/d
   validation fraction, so each scenario's tier-2 tasks land in the set its tier-1
   records do; the held-out families go to test only.
 - **Mix**: `--cap TRAIN,VAL,TEST` (the plan's 5 000 / 250 / 500) caps each split at
-  review : Explain = `--ratio` (default 1:1), cutting the other kind when one is short
-  so the ratio holds; `tier2.json` records per split what was wanted, available and
-  taken (`mix`). Without `--cap` every task is kept.
+  review : Explain = `--ratio` (default 1:1). The ratio may instead be three
+  comma-separated values, `R:E,R:E,R:E`, applied to TRAIN,VAL,TEST in that order.
+  The builder cuts the other kind when one is short so the ratio holds; `tier2.json`
+  records the actual ratio and per-split wanted, available and taken (`mix`). Without
+  `--cap` every task is kept.
 
 Record fields are in `eval/SCHEMA.md` (*Tier-2 task record*).
 

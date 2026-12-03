@@ -88,6 +88,18 @@ class TestTier2Tasks(unittest.TestCase):
             else:
                 self.assertEqual(req, [])
 
+    def test_numeric_answer_is_standalone_in_question(self):
+        def q(truth, text):
+            return {"truth": truth, "question": text, "answer_type": "number"}
+        self.assertFalse(T._answer_in_question(q(0, "pod:web-05 uses the value")))
+        self.assertTrue(T._answer_in_question(q(0.5, "the answer is 0.5 in this question")))
+        self.assertTrue(T._answer_in_question(q(0.5, "The value is 0.5.")))
+        self.assertTrue(T._answer_in_question(q(0.5, "value 0.5, then continue")))
+        self.assertFalse(T._answer_in_question(q(5, "pod:web-05 uses the value")))
+        self.assertTrue(T._answer_in_question(q(12.25, "the fixed-decimal answer is 12.250")))
+        self.assertFalse(T._answer_in_question(q(12.5, "identifier-112.5")))
+        self.assertFalse(T._answer_in_question(q(12.5, "identifier-3.12.5")))
+
     def test_balance_table_and_check(self):
         table = self.rep["answer_balance"]
         self.assertEqual(set(table), {t["template"] for t in self.tasks if t["task"] == "explain"})
@@ -147,6 +159,24 @@ class TestTier2Tasks(unittest.TestCase):
         self.assertLessEqual(max(ex.values()) - min(ex.values()), 1, ex)
         with self.assertRaises(T.TaskError):
             T.parse_ratio("1:x")
+        self.assertEqual(T.parse_ratio("3:1,1:1,2:1"),
+                         {"train": (3, 1), "val": (1, 1), "test": (2, 1)})
+        for bad in ("3:1,1:1", "3:1,1:1,2:1,1:1",
+                    "3:1,1:1,0:0", "3:1,-1:1,2:1"):
+            with self.assertRaises(T.TaskError):
+                T.parse_ratio(bad)
+        synthetic = ([{"id": f"r{i}", "task": "review"} for i in range(4000)]
+                     + [{"id": f"e{i}", "task": "explain", "template": "subject_count"}
+                        for i in range(2000)])
+        _, mix = T.cap_split(synthetic, 5000, (3, 1), 0)
+        self.assertEqual(mix["taken"], {"review": 3750, "explain": 1250})
+        out, rep = T.build(FIXTURE, seed=0,
+                           cap={"train": 5000, "val": 250, "test": 500},
+                           ratio={"train": (3, 1), "val": (1, 1), "test": (2, 1)})
+        mix = rep["mix"]
+        self.assertEqual(rep["ratio"], {"train": "3:1", "val": "1:1", "test": "2:1"})
+        if mix["train"]["short"] is False:
+            self.assertEqual(mix["train"]["taken"], {"review": 3750, "explain": 1250})
         with self.assertRaises(T.TaskError):
             T.parse_cap("1,2")
         self.assertEqual(T.parse_cap("5000,250,500"), {"train": 5000, "val": 250, "test": 500})

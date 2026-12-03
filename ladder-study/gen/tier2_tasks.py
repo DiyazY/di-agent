@@ -1,7 +1,8 @@
 """Build the tier-2 task set from labelgen output: review tasks and Explain questions.
 
     python3 ladder-study/gen/tier2_tasks.py --in <labelgen out dir> --out ladder-study/data \
-        [--seed 0] [--val-fraction 0.05] [--cap 5000,250,500] [--ratio 1:1]
+        [--seed 0] [--val-fraction 0.05] [--cap 5000,250,500]
+        [--ratio 1:1 | 3:1,1:1,2:1]
 
 writes ``<out>/tier2/{train,val,test}.jsonl`` and ``<out>/tier2/tier2.json`` (the
 counts, also printed). The split is ``split.py``'s: the same input, seed and
@@ -59,6 +60,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 from collections import Counter, defaultdict
 
@@ -225,7 +227,14 @@ def _answer_in_question(q: dict) -> bool:
     """True if the question text gives its own answer away."""
     t, text = q["truth"], q["question"]
     if q["answer_type"] == "number":
-        return repr(t) in text or any(f"{t:.{d}f}" in text for d in range(2, 7))
+        candidates = {repr(t)}
+        candidates.update(f"{t:.{d}f}" for d in range(2, 7))
+        for candidate in candidates:
+            pattern = (r"(?<![\w])(?<!\d\.)" + re.escape(candidate) +
+                       r"(?![\w])(?!\.\d)")
+            if re.search(pattern, text):
+                return True
+        return False
     if q["answer_type"] == "integer" or q["template"] in MULTIPLE_CHOICE:
         return False  # a count is never written into a question; the options are listed by design
     return str(t) in text
@@ -318,14 +327,24 @@ def check_balance(table: dict) -> None:
                                     for tpl, row in sorted(bad.items())))
 
 
-def parse_ratio(text: str) -> tuple[int, int]:
-    try:
-        r, e = (int(x) for x in text.split(":"))
-    except ValueError as err:
-        raise TaskError(f"--ratio {text!r}: want REVIEW:EXPLAIN, two non-negative integers") from err
-    if r < 0 or e < 0 or r + e == 0:
-        raise TaskError(f"--ratio {text!r}: want two non-negative integers, not both zero")
-    return r, e
+def parse_ratio(text: str) -> tuple[int, int] | dict:
+    parts = text.split(",")
+    if len(parts) not in (1, len(S.SPLITS)):
+        raise TaskError(f"--ratio {text!r}: want REVIEW:EXPLAIN or "
+                        f"three comma-separated ratios for TRAIN,VAL,TEST")
+
+    def one(value: str) -> tuple[int, int]:
+        try:
+            r, e = (int(x) for x in value.split(":"))
+        except ValueError as err:
+            raise TaskError(f"--ratio {text!r}: want REVIEW:EXPLAIN, two non-negative integers") from err
+        if r < 0 or e < 0 or r + e == 0:
+            raise TaskError(f"--ratio {text!r}: want two non-negative integers, not both zero")
+        return r, e
+
+    if len(parts) == 1:
+        return one(parts[0])
+    return dict(zip(S.SPLITS, (one(part) for part in parts)))
 
 
 def parse_cap(text: str) -> dict:
@@ -411,9 +430,14 @@ def explain_tasks(snap: dict, anchor: dict, seed: int) -> list:
 
 
 def build(src: str, seed: int = 0, val_fraction: float = 0.05, snapshots: str | None = None,
-          cap: dict | None = None, ratio: tuple[int, int] = (1, 1)) -> tuple[dict, dict]:
+          cap: dict | None = None,
+          ratio: tuple[int, int] | dict = (1, 1)) -> tuple[dict, dict]:
     """Returns ({split: [task, ...]}, report). ``cap`` ({split: n}) and ``ratio``
-    (review, explain) set the task mix; without ``cap`` every task is kept."""
+    (one review/explain tuple or one tuple per split) set the task mix; without
+    ``cap`` every task is kept."""
+    ratio_by_split = {sp: ratio for sp in S.SPLITS} if isinstance(ratio, tuple) else ratio
+    if set(ratio_by_split) != set(S.SPLITS):
+        raise TaskError("--ratio mapping must contain train, val, test")
     data = S.read_dir(src)
     snapshots = snapshots or os.path.join(src, "snapshots")
     scen_family: dict = {}
@@ -449,13 +473,17 @@ def build(src: str, seed: int = 0, val_fraction: float = 0.05, snapshots: str | 
     for sp in S.SPLITS:
         out[sp] = [t for t in out[sp] if t["id"] in keep]
         if cap is not None:
-            out[sp], mix[sp] = cap_split(out[sp], cap[sp], ratio, seed)
+            out[sp], mix[sp] = cap_split(out[sp], cap[sp], ratio_by_split[sp], seed)
         out[sp].sort(key=lambda t: (t["family"], t["scenario"], t["task"], t["id"]))
     table = answer_balance([t for sp in S.SPLITS for t in out[sp]])
     check_balance(table)
     rep = report(out, excluded, len(by_snap), seed, val_fraction)
+    ratio_report = None
+    if cap is not None:
+        ratio_report = (f"{ratio[0]}:{ratio[1]}" if isinstance(ratio, tuple)
+                        else {sp: f"{ratio_by_split[sp][0]}:{ratio_by_split[sp][1]}" for sp in S.SPLITS})
     rep.update(answer_balance=table, balance_dropped=dropped, max_majority=MAX_MAJORITY,
-               mix=mix if cap is not None else None, ratio=f"{ratio[0]}:{ratio[1]}" if cap is not None else None)
+               mix=mix if cap is not None else None, ratio=ratio_report)
     return out, rep
 
 
@@ -499,7 +527,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=0, help="split.py's seed (default 0); also seeds the templates' picks")
     ap.add_argument("--val-fraction", type=float, default=0.05, help="split.py's validation fraction")
     ap.add_argument("--cap", help="TRAIN,VAL,TEST: cap each split at that many tasks (the plan: 5000,250,500)")
-    ap.add_argument("--ratio", default="1:1", help="REVIEW:EXPLAIN task ratio under --cap (default 1:1)")
+    ap.add_argument("--ratio", default="1:1",
+                    help="REVIEW:EXPLAIN, or three comma-separated ratios for TRAIN,VAL,TEST (default 1:1)")
     a = ap.parse_args(argv)
     if not 0 <= a.val_fraction < 1:
         print("tier2_tasks: --val-fraction must be in [0, 1)", file=sys.stderr)
