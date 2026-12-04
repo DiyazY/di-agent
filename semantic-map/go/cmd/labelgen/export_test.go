@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,7 +21,11 @@ import (
 func TestMain(m *testing.M) {
 	time.Local = time.UTC // as main sets it
 	log.SetOutput(io.Discard)
-	os.Exit(m.Run())
+	code := m.Run()
+	if generated.dir != "" {
+		os.RemoveAll(generated.dir)
+	}
+	os.Exit(code)
 }
 
 func exportConfounded(t *testing.T) (string, *Summary) {
@@ -129,20 +134,47 @@ var families = []string{"linear", "saturation", "confounded", "decoupled", "chur
 
 func exportGenerated(t *testing.T) (string, *Summary) {
 	t.Helper()
-	files, err := scenarioFiles([]string{generatedScenarios})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dom, ref, err := loadDomain("")
-	if err != nil {
-		t.Fatal(err)
-	}
 	out := t.TempDir()
-	sum, err := Export(files, Options{Out: out, Domain: dom, DomainRef: ref, MaxPairs: 4096})
+	sum, err := exportGeneratedTo(out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return out, sum
+}
+
+func exportGeneratedTo(out string) (*Summary, error) {
+	files, err := scenarioFiles([]string{generatedScenarios})
+	if err != nil {
+		return nil, err
+	}
+	dom, ref, err := loadDomain("")
+	if err != nil {
+		return nil, err
+	}
+	return Export(files, Options{Out: out, Domain: dom, DomainRef: ref, MaxPairs: 4096})
+}
+
+// generated is one export of the generated scenarios, shared by the tests that only
+// read it. Under the race detector one export takes ~25 s on a laptop and more on a CI
+// runner, and the package has to finish inside CI's 5-minute test timeout.
+var generated struct {
+	once sync.Once
+	dir  string
+	sum  *Summary
+	err  error
+}
+
+func sharedExport(t *testing.T) (string, *Summary) {
+	t.Helper()
+	generated.once.Do(func() {
+		if generated.dir, generated.err = os.MkdirTemp("", "labelgen-export-"); generated.err == nil {
+			generated.sum, generated.err = exportGeneratedTo(generated.dir)
+		}
+	})
+	if generated.err != nil {
+		t.Fatal(generated.err)
+	}
+	return generated.dir, generated.sum
 }
 
 func outputFiles(t *testing.T, root string) map[string][]byte {
@@ -167,10 +199,11 @@ func outputFiles(t *testing.T, root string) map[string][]byte {
 
 // TestExportIsDeterministic: the proposer's folds, admissions and emissions once
 // followed map iteration, so the bar, and from it which candidates passed and when
-// they were reviewed, differed between runs over the same scenarios.
+// they were reviewed, differed between runs over the same scenarios. The shared export
+// is run 1; a fresh export is run 2.
 func TestExportIsDeterministic(t *testing.T) {
-	const runs = 3
-	first, _ := exportGenerated(t)
+	const runs = 2
+	first, _ := sharedExport(t)
 	want := outputFiles(t, first)
 	if len(want) < 10 {
 		t.Fatalf("%d output files; want tiers, reviews, snapshots and a summary", len(want))
@@ -199,7 +232,7 @@ var explicitFields = regexp.MustCompile(`"(family|label|label_reverse)":"[^"]*"`
 // family. Checked over every output byte but the explicit fields and the summary,
 // which counts by family and label.
 func TestExportDoesNotNameTheFamily(t *testing.T) {
-	out, _ := exportGenerated(t)
+	out, _ := sharedExport(t)
 	for name, b := range outputFiles(t, out) {
 		if name == "summary.json" {
 			continue
@@ -225,7 +258,7 @@ func TestExportDoesNotNameTheFamily(t *testing.T) {
 // domain's sha256 and an id unique across scenarios; later reviews go to reviews/
 // with their index.
 func TestExportRecords(t *testing.T) {
-	out, sum := exportGenerated(t)
+	out, sum := sharedExport(t)
 	if sum.Domain.SHA256 == "" || !filepath.IsAbs(sum.Domain.Path) {
 		t.Fatalf("summary domain %+v; want the resolved path and its sha256", sum.Domain)
 	}
