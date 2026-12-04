@@ -2,12 +2,18 @@ package agentmain
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/DiyazY/di-agent/pkg/autonomy"
 	"github.com/DiyazY/di-agent/pkg/profiles"
 	"github.com/DiyazY/di-agent/pkg/spec"
+)
+
+var (
+	timeoutOnce                       sync.Once
+	timeoutDecision, timeoutReasoning time.Duration
 )
 
 type timeoutDecider struct{}
@@ -29,15 +35,18 @@ func (timeoutReasoner) Reason(context.Context, autonomy.Evidence) (*autonomy.Ana
 // every such review failed. How long a model may take is the operator's setting, per
 // tier, and reaches the backend.
 func TestAReviewModelsTimeoutIsConfigured(t *testing.T) {
-	var decision, reasoning time.Duration
-	autonomy.RegisterDecider("timeout-capture", func(s autonomy.Spec, _ autonomy.Renderer) (autonomy.Decider, error) {
-		decision = s.Timeout
-		return timeoutDecider{}, nil
+	// Registered once per process: -count=N runs the test again in the same one.
+	timeoutOnce.Do(func() {
+		autonomy.RegisterDecider("timeout-capture", func(s autonomy.Spec, _ autonomy.Renderer) (autonomy.Decider, error) {
+			timeoutDecision = s.Timeout
+			return timeoutDecider{}, nil
+		})
+		autonomy.RegisterReasoner("timeout-capture", func(s autonomy.Spec, _ autonomy.Renderer, _ []autonomy.Tool) (autonomy.Reasoner, error) {
+			timeoutReasoning = s.Timeout
+			return timeoutReasoner{}, nil
+		})
 	})
-	autonomy.RegisterReasoner("timeout-capture", func(s autonomy.Spec, _ autonomy.Renderer, _ []autonomy.Tool) (autonomy.Reasoner, error) {
-		reasoning = s.Timeout
-		return timeoutReasoner{}, nil
-	})
+	timeoutDecision, timeoutReasoning = 0, 0
 	sm, err := profiles.Build("edge-minimal", profiles.Config{StateMap: newTestState(t)})
 	if err != nil {
 		t.Fatal(err)
@@ -48,8 +57,8 @@ func TestAReviewModelsTimeoutIsConfigured(t *testing.T) {
 	if _, err := buildReviewer(sm, opt); err != nil {
 		t.Fatal(err)
 	}
-	if decision != 7*time.Minute || reasoning != 13*time.Minute {
-		t.Fatalf("decision timeout %v, reasoning %v; want the configured 7m and 13m", decision, reasoning)
+	if timeoutDecision != 7*time.Minute || timeoutReasoning != 13*time.Minute {
+		t.Fatalf("decision timeout %v, reasoning %v; want the configured 7m and 13m", timeoutDecision, timeoutReasoning)
 	}
 	d := spec.Default().Loops.Review
 	if d.Decision.Timeout < 5*time.Minute || d.Reasoning.Timeout < d.Decision.Timeout {

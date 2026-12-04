@@ -146,8 +146,19 @@ func Build(m Map, p Parts) (Config, error) {
 		if cfg.Decider, err = f(p.Decision, render); err != nil {
 			return cfg, fmt.Errorf("decision backend %s: %w", p.DecisionBackend, err)
 		}
+		if b, ok := cfg.Decider.(mapBinder); ok {
+			if err := b.bindMap(m); err != nil {
+				return cfg, fmt.Errorf("decision backend %s: %w", p.DecisionBackend, err)
+			}
+		}
 	}
 	if on(p.ReasoningBackend) {
+		// Capture abstains on every review, which would send each one on to the
+		// reasoning model: a capture run would then evaluate a model after all.
+		if p.DecisionBackend == CaptureBackend {
+			return cfg, fmt.Errorf("decision backend %s evaluates no model, so it cannot be paired with reasoning backend %s: "+
+				"every abstention would escalate to it; set the reasoning backend to none", CaptureBackend, p.ReasoningBackend)
+		}
 		f, err := reasoners.get("reasoning backend", p.ReasoningBackend)
 		if err != nil {
 			return cfg, err
@@ -169,5 +180,9 @@ func Build(m Map, p Parts) (Config, error) {
 	}
 	return cfg, nil
 }
+
+// mapBinder is a Decider that reads the map it reviews (the capture backend
+// snapshots it). Build binds it.
+type mapBinder interface{ bindMap(Map) error }
 
 func on(backend string) bool { return backend != "" && backend != "none" }

@@ -256,6 +256,11 @@ type Decision struct {
 	// Timeout is how long one call may take. A decision model on the node's own CPUs
 	// scoring a candidate with a reasoning model's analysis needs minutes, not seconds.
 	Timeout time.Duration `yaml:"timeout"`
+	// CaptureDir is where backend capture writes each review's rendering and each
+	// cycle's map snapshot; CaptureMaxBytes caps the directory (0: 1 GiB). Read by
+	// that backend only.
+	CaptureDir      string `yaml:"capture_dir"`
+	CaptureMaxBytes int64  `yaml:"capture_max_bytes"`
 }
 
 // Reasoning is review tier 2, the model that may call read-only tools.
@@ -870,6 +875,16 @@ func (s Spec) Validate() error {
 	share("loops.review.thresholds.confirm", s.Loops.Review.Thresholds.Confirm)
 	share("loops.review.thresholds.reject", s.Loops.Review.Thresholds.Reject)
 	share("loops.review.thresholds.defer", s.Loops.Review.Thresholds.Defer)
+	if d := s.Loops.Review.Decision; d.Backend == "capture" && d.CaptureDir == "" {
+		errs = append(errs, errors.New("loops.review.decision.backend = capture needs loops.review.decision.capture_dir"))
+	}
+	if r := s.Loops.Review.Reasoning.Backend; s.Loops.Review.Decision.Backend == "capture" && r != "" && r != "none" {
+		errs = append(errs, fmt.Errorf("loops.review.decision.backend = capture evaluates no model, but loops.review.reasoning.backend = %q "+
+			"would run one on every review capture abstains on; set it to none", r))
+	}
+	if s.Loops.Review.Decision.CaptureMaxBytes < 0 {
+		errs = append(errs, fmt.Errorf("loops.review.decision.capture_max_bytes = %d, want 0 (1 GiB) or more", s.Loops.Review.Decision.CaptureMaxBytes))
+	}
 
 	r := s.Loops.Relief
 	positive("loops.relief.interval", r.Interval)

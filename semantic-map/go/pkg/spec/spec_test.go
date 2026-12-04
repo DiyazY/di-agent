@@ -330,3 +330,17 @@ func TestTheAgentReviewsByRulesAloneByDefault(t *testing.T) {
 		t.Errorf("rules %v by default; want %v", r.Rules, want)
 	}
 }
+
+// TestCaptureWithAReasoningBackendIsRefused: capture evaluates no model, but every
+// review it abstains on would escalate to a configured reasoning model.
+func TestCaptureWithAReasoningBackendIsRefused(t *testing.T) {
+	s := Default()
+	s.Loops.Review.Decision.Backend, s.Loops.Review.Decision.CaptureDir = "capture", "/var/lib/di-agent/capture"
+	if err := s.Validate(); err != nil {
+		t.Fatalf("capture alone: %v", err)
+	}
+	s.Loops.Review.Reasoning.Backend = "openai-tools"
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "evaluates no model") {
+		t.Fatalf("capture with a reasoning backend: %v; want a refusal", err)
+	}
+}
