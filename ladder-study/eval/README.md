@@ -2,6 +2,8 @@
 
 Scores model predictions against `labelgen` dataset records. Every metric is the one pre-registered in the study plan (`small-models-review-ladder-plan.md`, sections *Labels*, *Primary metrics*, *Falsification thresholds*). The decision semantics follow `semantic-map/go/pkg/autonomy` (`autonomy.go`, `logprobs.go`).
 
+Run manifests and local MLflow tracking are documented in [`../track/README.md`](../track/README.md).
+
 ```sh
 python3 -m venv ladder-study/.venv
 ladder-study/.venv/bin/pip install -r ladder-study/requirements.txt

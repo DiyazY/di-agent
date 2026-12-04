@@ -2,6 +2,11 @@
 semantic-map/go/agent
 semantic-map/go/cmd/agent/tmp/
 
+# Local ladder-study tracking artifacts and environment.
+ladder-study/.venv/
+ladder-study/mlruns/
+ladder-study/runs/
+
 # Python bytecode. Five .pyc files were committed under prior_init/, which meant a
 # `git status` after running the calibration pipeline reported modifications to
 # compiled output rather than to anything anyone wrote.
