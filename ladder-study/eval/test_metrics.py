@@ -1,0 +1,1214 @@
+"""Hand-computed toy cases for every metric, the utility table, the gate
+interface and the harness. Run:
+
+    ladder-study/.venv/bin/python -m unittest discover ladder-study/eval
+"""
+
+import contextlib
+import io
+import json
+import math
+import os
+import stat
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import gate as G  # noqa: E402
+import harness as H  # noqa: E402
+import metrics as M  # noqa: E402
+import name_cells as NC  # noqa: E402
+import split as SP  # noqa: E402  (ladder-study/gen, put on the path by name_cells)
+import stats as S  # noqa: E402
+
+
+class TestCausalProb(unittest.TestCase):
+    def test_raw_letters_renormalise(self):
+        r = M.p_causal(0.3, 0.1, 0.1)
+        self.assertAlmostEqual(r.p_causal, 0.75)
+        self.assertAlmostEqual(r.option_mass, 0.5)
+        self.assertAlmostEqual(r.decision_share, 0.8)
+        self.assertFalse(r.low_mass)  # 0.5 is not below MinOptionMass
+        self.assertTrue(r.valid)
+
+    def test_raw_letters_low_mass(self):
+        r = M.p_causal(0.2, 0.1, 0.1)
+        self.assertAlmostEqual(r.option_mass, 0.4)
+        self.assertTrue(r.low_mass)
+
+    def test_raw_zero_mass_is_dis_agent_error(self):
+        r = M.p_causal(0.0, 0.0, 0.0)
+        self.assertTrue(r.low_mass)
+        self.assertFalse(r.defined)
+
+    def test_orientation_mass_takes_min(self):
+        r = M.p_causal(0.5, 0.3, 0.1, orientation_mass=0.4)
+        self.assertAlmostEqual(r.option_mass, 0.4)
+        self.assertTrue(r.low_mass)
+
+    def test_verdict_mode(self):
+        r = M.p_causal(0.6, 0.2, 0.2, option_mass=0.45)
+        self.assertAlmostEqual(r.p_causal, 0.75)
+        self.assertTrue(r.low_mass)
+        r = M.p_causal(0.6, 0.2, 0.2, option_mass=0.0)  # by construction: no check
+        self.assertFalse(r.low_mass)
+        self.assertEqual(r.option_mass, 1.0)
+        with self.assertRaises(ValueError):
+            M.p_causal(0.6, 0.2, 0.2, option_mass=0.9, orientation_mass=0.9)
+
+    def test_all_defer_is_undefined(self):
+        r = M.p_causal(0.0, 0.0, 0.9)
+        self.assertFalse(r.defined)
+        self.assertEqual(r.p_causal, 0.5)
+        self.assertEqual(r.decision_share, 0.0)
+        self.assertFalse(M.forced_choice(r, M.SPURIOUS).correct)
+
+    def test_rejects_bad_input(self):
+        with self.assertRaises(ValueError):
+            M.p_causal(-0.1, 0.5, 0.5)
+
+
+class TestForcedChoice(unittest.TestCase):
+    def test_directed(self):
+        fc = M.forced_choice(0.7, M.CAUSAL)
+        self.assertEqual((fc.correct, fc.y_true, fc.y_pred), (True, 1, 1))
+        fc = M.forced_choice(0.7, M.SPURIOUS)
+        self.assertEqual((fc.correct, fc.y_true, fc.y_pred), (False, 0, 1))
+        fc = M.forced_choice(0.3, M.CAUSAL)
+        self.assertEqual((fc.correct, fc.y_pred), (False, 0))
+        fc = M.forced_choice(0.5, M.CONFOUNDED)  # 0.5 is a confirm
+        self.assertTrue(fc.confirm)
+        self.assertFalse(fc.correct)
+
+    def test_low_mass_counts_wrong(self):
+        p = M.p_causal(0.1, 0.3, 0.0)  # P(causal)=0.25 -> reject, would be right on spurious
+        self.assertTrue(p.low_mass)
+        fc = M.forced_choice(p, M.SPURIOUS)
+        self.assertFalse(fc.correct)
+        self.assertEqual(fc.y_pred, 1)  # lands opposite the truth
+
+    def test_orientation(self):
+        kw = dict(undirected=True, from_id="a", to_id="b")
+        right = M.forced_choice(0.9, M.CAUSAL, M.SPURIOUS, orientation={"a": 0.7, "b": 0.2, "unclear": 0.1}, **kw)
+        self.assertTrue(right.correct)
+        self.assertEqual(right.end, "a")
+        wrong = M.forced_choice(0.9, M.CAUSAL, M.SPURIOUS, orientation={"a": 0.2, "b": 0.7, "unclear": 0.1}, **kw)
+        self.assertFalse(wrong.correct)
+        self.assertEqual((wrong.y_true, wrong.y_pred), (1, 0))  # a false negative
+        unclear = M.forced_choice(0.9, M.CAUSAL, M.SPURIOUS, orientation={"a": 0.2, "b": 0.2, "unclear": 0.6}, **kw)
+        self.assertFalse(unclear.correct)
+        missing = M.forced_choice(0.9, M.CAUSAL, M.SPURIOUS, orientation=None, **kw)
+        self.assertFalse(missing.correct)
+        reverse = M.forced_choice(0.9, M.SPURIOUS, M.CAUSAL, orientation={"a": 0.1, "b": 0.8, "unclear": 0.1}, **kw)
+        self.assertTrue(reverse.correct)
+        # a reject on an undirected pair causal in either direction is wrong
+        self.assertFalse(M.forced_choice(0.2, M.SPURIOUS, M.CAUSAL, **kw).correct)
+        self.assertTrue(M.forced_choice(0.2, M.CONFOUNDED, M.CONFOUNDED, **kw).correct)
+
+    def test_orientation_tie_follows_di_agent_argmax(self):
+        # keys sorted, first strict maximum: "a" < "b" < "unclear"
+        self.assertEqual(M.argmax({"b": 0.4, "a": 0.4, "unclear": 0.2}), ("a", 0.4))
+        fc = M.forced_choice(0.9, M.CAUSAL, M.SPURIOUS, True, {"a": 0.4, "b": 0.4, "unclear": 0.2}, "a", "b")
+        self.assertTrue(fc.correct)
+        self.assertEqual(M.argmax({}), ("", 0.0))
+
+    def test_composition_not_binary(self):
+        with self.assertRaises(ValueError):
+            M.forced_choice(0.9, M.COMPOSITION)
+
+    def test_candidate_label_precedence(self):
+        self.assertEqual(M.candidate_label(M.CONFOUNDED, M.CAUSAL, True), M.CAUSAL)
+        self.assertEqual(M.candidate_label(M.COMPOSITION, M.SPURIOUS, True), M.COMPOSITION)
+        self.assertEqual(M.candidate_label(M.CONFOUNDED, M.CAUSAL, False), M.CONFOUNDED)
+        with self.assertRaises(ValueError):
+            M.candidate_label(M.CAUSAL, None, True)
+        with self.assertRaises(ValueError):
+            M.candidate_label("bogus", None, False)
+
+
+class TestTier1(unittest.TestCase):
+    def test_macro_f1(self):
+        # class 1: tp=2 fp=1 fn=1 -> 4/6; class 0: tp=1 fp=1 fn=1 -> 2/4
+        self.assertAlmostEqual(M.macro_f1([1, 1, 0, 0, 1], [1, 0, 0, 1, 1]), (4 / 6 + 0.5) / 2)
+        self.assertEqual(M.macro_f1([1, 0], [1, 0]), 1.0)
+        self.assertTrue(np.isnan(M.macro_f1([1, 1], [1, 1])))  # one class in y_true -> undefined
+        self.assertTrue(np.isnan(M.macro_f1([0, 0, 0], [1, 0, 0])))
+        self.assertAlmostEqual(M.macro_f1([1, 0, 1], [1, 1, 1]), (2 * 2 / 5 + 0) / 2)  # class 0 never predicted
+
+    def test_equal_mass_bins(self):
+        sizes = [b.size for b in M.equal_mass_bins(np.linspace(0, 1, 31), 15)]
+        self.assertEqual(sizes, [3] + [2] * 14)
+        self.assertEqual(len(M.equal_mass_bins(np.arange(4) / 4, 15)), 4)  # empty bins dropped
+        # ties are never split: all equal values form one bin
+        self.assertEqual([b.tolist() for b in M.equal_mass_bins([0.5, 0.5, 0.5, 0.5], 2)], [[0, 1, 2, 3]])
+        # a tie straddling a quantile edge goes wholly into the lower bin
+        bins = M.equal_mass_bins([0.1, 0.5, 0.5, 0.5, 0.9, 0.9], 2)
+        self.assertEqual([b.tolist() for b in bins], [[0, 1, 2, 3], [4, 5]])
+        # edges are value quantiles, so bins depend on values, not on input order
+        bins = M.equal_mass_bins([0.9, 0.5, 0.1, 0.5, 0.9, 0.5], 2)
+        self.assertEqual([b.tolist() for b in bins], [[1, 2, 3, 5], [0, 4]])
+
+    def test_ece_ties_order_invariant(self):
+        # the reviewer's case: all p = 0.5, half positive -> ECE 0 in any order
+        y = np.array([1] * 15 + [0] * 15)
+        self.assertAlmostEqual(M.ece([0.5] * 30, y), 0.0)
+        self.assertAlmostEqual(M.ece([0.5] * 30, np.sort(y)), 0.0)
+        rng = np.random.default_rng(11)
+        cases = [
+            (rng.choice([0.2, 0.5, 0.8], 200), rng.integers(0, 2, 200)),          # heavy ties
+            (np.round(rng.random(150), 1), rng.integers(0, 2, 150)),                # 11 distinct values
+            (rng.random(97), rng.integers(0, 2, 97)),                               # no ties
+            (np.r_[np.full(40, 0.7), rng.random(20)], rng.integers(0, 2, 60)),      # one big tie block
+        ]
+        for p, yy in cases:
+            ref = M.ece(p, yy)
+            for _ in range(20):
+                perm = rng.permutation(p.size)
+                self.assertAlmostEqual(M.ece(p[perm], yy[perm]), ref, places=12)
+            for nb in (2, 7, 15, 40):
+                bins = M.equal_mass_bins(p, nb)
+                self.assertEqual(sorted(np.concatenate(bins).tolist()), list(range(p.size)))
+                vals = [set(p[b].tolist()) for b in bins]
+                for i in range(len(vals)):
+                    for j in range(i + 1, len(vals)):
+                        self.assertFalse(vals[i] & vals[j])  # no value in two bins
+
+    def test_ece(self):
+        p = [0.1, 0.2, 0.3, 0.4, 0.9, 0.8]
+        y = [0, 0, 1, 0, 1, 1]
+        # bins {0.1,0.2}:|0-.15|, {0.3,0.4}:|.5-.35|, {0.8,0.9}:|1-.85| -> each 0.15
+        self.assertAlmostEqual(M.ece(p, y, n_bins=3), 0.15)
+        self.assertAlmostEqual(M.ece([1.0, 0.0], [1, 0]), 0.0)
+        # equal-mass, not equal-width: all mass in [0.6, 0.7]
+        p2 = [0.6, 0.6, 0.7, 0.7]
+        self.assertAlmostEqual(M.ece(p2, [0, 1, 1, 1], n_bins=2), 0.5 * abs(0.5 - 0.6) + 0.5 * abs(1 - 0.7))
+
+    def test_brier(self):
+        self.assertAlmostEqual(M.brier([0.8, 0.3], [1, 0]), (0.04 + 0.09) / 2)
+
+
+class TestTier2(unittest.TestCase):
+    def test_grounded_correct(self):
+        self.assertTrue(M.grounded_correct(True, True))
+        self.assertFalse(M.grounded_correct(False, True))
+        self.assertFalse(M.grounded_correct(True, False))
+        self.assertAlmostEqual(M.grounded_correct_rate([True, True, False, True], [True, False, True, True]), 0.5)
+
+    def test_explain(self):
+        self.assertTrue(M.explain_correct(3.05, 3.0, 0.1))
+        self.assertTrue(M.explain_correct(3.1, 3.0, 0.1))  # boundary inclusive
+        self.assertFalse(M.explain_correct(3.05, 3.0, 0.01))
+        self.assertFalse(M.explain_correct(None, 3.0, 1))
+        self.assertFalse(M.explain_correct("3.0", 3.0, 1))
+        self.assertFalse(M.explain_correct(True, 1, 1))
+        self.assertTrue(M.explain_correct("cpu@pod:a", "cpu@pod:a"))
+        self.assertFalse(M.explain_correct("cpu@pod:b", "cpu@pod:a"))
+
+
+class TestUtilityTable(unittest.TestCase):
+    EXPECTED = {  # plan: +1 correct, -1 wrong, -0.3 undecided/defer
+        M.COMPOSITION: {"confirm": 1, "associate": -1, "reject": -1, "defer": -0.3, "undecided": -0.3},
+        M.CAUSAL: {"confirm": 1, "associate": -1, "reject": -1, "defer": -0.3, "undecided": -0.3},
+        M.CONFOUNDED: {"confirm": -1, "associate": 1, "reject": 1, "defer": -0.3, "undecided": -0.3},
+        M.SPURIOUS: {"confirm": -1, "associate": -1, "reject": 1, "defer": -0.3, "undecided": -0.3},
+    }
+
+    def test_every_cell(self):
+        self.assertEqual(set(M.OUTCOME_TABLE), set(M.LABELS))
+        for label, row in self.EXPECTED.items():
+            self.assertEqual(set(M.OUTCOME_TABLE[label]), set(M.ACTIONS))
+            for action, v in row.items():
+                with self.subTest(label=label, action=action):
+                    self.assertAlmostEqual(M.utility(label, None, False, action), v)
+
+    def test_orientation_in_ladder(self):
+        kw = dict(from_id="a", to_id="b")
+        self.assertEqual(M.utility(M.CAUSAL, M.SPURIOUS, True, "confirm", "a", **kw), 1)
+        self.assertEqual(M.utility(M.CAUSAL, M.SPURIOUS, True, "confirm", "b", **kw), -1)
+        self.assertEqual(M.utility(M.CAUSAL, M.CONFOUNDED, True, "confirm", "b", **kw), -1)
+        self.assertEqual(M.utility(M.CAUSAL, M.SPURIOUS, True, "confirm", None, **kw), -1)
+        self.assertEqual(M.utility(M.SPURIOUS, M.CAUSAL, True, "reject", None, **kw), -1)
+        self.assertEqual(M.utility(M.CONFOUNDED, M.CONFOUNDED, True, "associate", None, **kw), 1)
+        self.assertAlmostEqual(M.utility(M.CAUSAL, M.SPURIOUS, True, "defer", None, **kw), -0.3)
+        with self.assertRaises(ValueError):
+            M.utility(M.CAUSAL, None, False, "approve")
+
+    def test_escalation(self):
+        self.assertEqual(M.escalation_rate([0, 1, 2, 2]), 0.5)
+        with self.assertRaises(ValueError):
+            M.escalation_rate([])
+
+
+class TestChooseMirror(unittest.TestCase):
+    def test_thresholds(self):
+        self.assertEqual(M.choose({"confirm": 0.9, "reject": 0.05, "defer": 0.05}), ("confirm", None))
+        self.assertEqual(M.choose({"confirm": 0.8, "reject": 0.1, "defer": 0.1}), ("undecided", None))
+        self.assertEqual(M.choose({"confirm": 0.02, "reject": 0.96, "defer": 0.02}), ("reject", None))
+        self.assertEqual(M.choose({"confirm": 0.04, "reject": 0.94, "defer": 0.02}), ("undecided", None))
+        self.assertEqual(M.choose({"confirm": 0.1, "reject": 0.2, "defer": 0.7}), ("defer", None))
+        self.assertEqual(M.choose({"confirm": 0.9, "reject": 0.05, "defer": 0.05}, option_mass=0.3),
+                         ("undecided", None))
+        self.assertEqual(M.choose({}), ("undecided", None))
+
+    def test_undirected(self):
+        a = {"confirm": 0.9, "reject": 0.05, "defer": 0.05}
+        kw = dict(undirected=True, from_id="a", to_id="b")
+        self.assertEqual(M.choose(a, orientation={"a": 0.9, "b": 0.05, "unclear": 0.05}, **kw), ("confirm", "a"))
+        self.assertEqual(M.choose(a, orientation={"a": 0.8, "b": 0.1, "unclear": 0.1}, **kw), ("undecided", None))
+        self.assertEqual(M.choose(a, orientation={"a": 0.05, "b": 0.05, "unclear": 0.9}, **kw), ("undecided", None))
+
+    def test_levels(self):
+        self.assertEqual(M.effective_action("full", 1, "reject"), "reject")
+        self.assertEqual(M.effective_action("bounded", 1, "reject"), "undecided")
+        self.assertEqual(M.effective_action("bounded", 0, "reject"), "reject")
+        self.assertEqual(M.effective_action("bounded", 2, "confirm"), "confirm")
+        self.assertEqual(M.effective_action("rules", 1, "confirm"), "undecided")
+        self.assertEqual(M.effective_action("rules", 0, "associate"), "associate")
+        self.assertEqual(M.effective_action("suggest", 0, "confirm"), "undecided")
+
+
+class TestBootstrap(unittest.TestCase):
+    def test_reproducible(self):
+        x = np.arange(20, dtype=float)
+        a = S.bootstrap(lambda i: x[i].mean(), S.IIDDesign(20), n_resamples=500, seed=7)
+        b = S.bootstrap(lambda i: x[i].mean(), S.IIDDesign(20), n_resamples=500, seed=7)
+        c = S.bootstrap(lambda i: x[i].mean(), S.IIDDesign(20), n_resamples=500, seed=8)
+        np.testing.assert_array_equal(a.samples, b.samples)
+        self.assertFalse(np.array_equal(a.samples, c.samples))
+        self.assertEqual(a.observed, 9.5)
+        self.assertLess(a.ci_low, 9.5)
+        self.assertGreater(a.ci_high, 9.5)
+        self.assertEqual(S.N_RESAMPLES, 10_000)
+
+    def test_paired_identical_arms_is_zero(self):
+        a = np.array([1, 0, 1, 1, 0])
+        r = S.paired_bootstrap(np.mean, a, a.copy(), n_resamples=200)
+        self.assertTrue(np.all(r.samples == 0))
+        r2 = S.paired_bootstrap(np.mean, np.ones(5), np.zeros(5), n_resamples=200)
+        self.assertTrue(np.all(r2.samples == 1))
+        with self.assertRaises(ValueError):
+            S.paired_bootstrap(np.mean, np.ones(5), np.zeros(4))
+
+    def test_clustered_keeps_whole_clusters(self):
+        sessions = ["s1", "s1", "s1", "s1", "s2", "s2"]
+        configs = ["c1", "c1", "c2", "c2", "c3", "c3"]
+        d = S.ClusteredDesign(sessions, configs)
+        rng = np.random.default_rng(0)
+        for _ in range(200):
+            counts = np.bincount(d.sample(rng), minlength=6)
+            self.assertEqual(counts[0], counts[1])
+            self.assertEqual(counts[2], counts[3])
+            self.assertEqual(counts[4], counts[5])
+            # within session s1 two configuration draws are made per session draw
+            self.assertEqual((counts[0] + counts[2]) % 2, 0)
+
+    def test_hierarchical_is_crossed(self):
+        seeds = [s for s in range(3) for _ in range(4)]
+        scen = [c for _ in range(3) for c in range(4)]
+        d = S.HierarchicalDesign(seeds, scen)
+        rng = np.random.default_rng(1)
+        for _ in range(100):
+            counts = np.bincount(d.sample(rng), minlength=12).reshape(3, 4)
+            self.assertLessEqual(np.linalg.matrix_rank(counts), 1)  # outer(seed draws, scenario draws)
+            self.assertEqual(counts.sum(), 12)
+
+    def test_p_values(self):
+        s = [0.1, 0.2, 0.3, 0.4]
+        self.assertAlmostEqual(S.p_value_greater(s, 0.25), 3 / 5)
+        self.assertAlmostEqual(S.p_value_less(s, 0.25), 3 / 5)
+        self.assertAlmostEqual(S.p_value_greater(s, 0.0), 1 / 5)
+        self.assertAlmostEqual(S.noninferiority_p([-0.03, -0.01, 0.0, 0.05], 0.02), 2 / 5)
+
+    def test_nan_guard(self):
+        x = np.array([np.nan] * 5)
+        with self.assertRaises(ValueError):
+            S.bootstrap(lambda i: x[i].mean(), S.IIDDesign(5), n_resamples=50)
+
+
+class TestStatsOptions(unittest.TestCase):
+    def test_designs_accept_numpy(self):
+        d = S.ClusteredDesign(np.array(["s1", "s1", "s2"]), np.array([1, 2, 1]))
+        self.assertEqual(d.sample(np.random.default_rng(0)).dtype.kind, "i")
+        h = S.HierarchicalDesign(np.array([0, 0, 1, 1]), np.array(["a", "b", "a", "b"]))
+        self.assertEqual(len(h.seeds), 2)
+        with self.assertRaises(ValueError):
+            S.HierarchicalDesign(np.array([]), np.array([]))
+        with self.assertRaises(ValueError):
+            S.ClusteredDesign(np.array([]), np.array([]))
+
+    def test_nan_resamples_dropped_and_counted(self):
+        y = np.array([1, 0] + [1] * 6)
+        yp = y.copy()
+        both = np.c_[y, yp]
+        r = S.bootstrap(lambda i: M.macro_f1(both[i, 0], both[i, 1]), S.IIDDesign(8), n_resamples=400,
+                        max_nan_fraction=0.5)
+        self.assertGreater(r.n_nan_dropped, 0)  # draws without the single 0 are single-class
+        self.assertEqual(r.samples.size + r.n_nan_dropped, 400)
+        self.assertFalse(np.isnan(r.samples).any())
+        with self.assertRaises(ValueError):
+            S.bootstrap(lambda i: M.macro_f1(both[i, 0], both[i, 1]), S.IIDDesign(8), n_resamples=400)
+
+    def test_one_sided_bounds_match_tests(self):
+        rng = np.random.default_rng(5)
+        x = rng.normal(0.05, 0.1, 300)
+        r = S.bootstrap(lambda i: x[i].mean(), S.IIDDesign(300), n_resamples=2000)
+        for m in np.linspace(0.0, 0.1, 21):
+            self.assertEqual(r.lower_bound(0.95) > m, r.p_greater(m) <= 0.05 + 1 / 2001, msg=m)
+            self.assertEqual(r.upper_bound(0.95) < m, r.p_less(m) <= 0.05 + 1 / 2001, msg=m)
+        self.assertLess(r.lower_bound(0.95), r.observed)
+        self.assertGreater(r.lower_bound(0.95), r.ci_low)  # one-sided 95% is tighter than two-sided 95%
+        # basic bounds <-> re-centred p-values, the same way
+        for m in np.linspace(0.0, 0.1, 21):
+            self.assertEqual(r.basic_lower_bound(0.95) > m, r.p_greater(m, "recentred") <= 0.05 + 1 / 2001, msg=m)
+            self.assertEqual(r.basic_upper_bound(0.95) < m, r.p_less(m, "recentred") <= 0.05 + 1 / 2001, msg=m)
+        self.assertAlmostEqual(r.bias, np.mean(r.samples) - r.observed)
+
+    def test_recentred_p_value(self):
+        s = np.array([0.1, 0.2, 0.3, 0.4])  # observed 0.25
+        # shifted onto margin 0: [-0.15, -0.05, 0.05, 0.15]; #>=0.25 is 0
+        self.assertAlmostEqual(S.p_value_greater(s, 0.0, "recentred", 0.25), 1 / 5)
+        # margin 0.2: shifted [0.05, .15, .25, .35]; #>=0.25 -> 2
+        self.assertAlmostEqual(S.p_value_greater(s, 0.2, "recentred", 0.25), 3 / 5)
+        self.assertAlmostEqual(S.p_value_less(s, 0.3, "recentred", 0.25), 3 / 5)  # [.15,.25,.35,.45] <= .25
+        self.assertAlmostEqual(S.noninferiority_p(s, 0.02, "recentred", 0.25),
+                               S.p_value_greater(s, -0.02, "recentred", 0.25))
+        with self.assertRaises(ValueError):
+            S.p_value_greater(s, 0.0, "recentred")
+        with self.assertRaises(ValueError):
+            S.p_value_greater(s, 0.0, "bogus")
+        r = S.bootstrap(lambda i: s[i].mean(), S.IIDDesign(4), n_resamples=200)
+        self.assertEqual(r.p_greater(0.0, method="recentred"),
+                         S.p_value_greater(r.samples, 0.0, "recentred", r.observed))
+
+    def test_seed_t_interval_hand(self):
+        # per-seed differences 0.1, 0.2, 0.3 -> mean 0.2, sd 0.1, se 0.1/sqrt(3), t_{.975,2} = 4.302653
+        seeds = np.repeat([0, 1, 2], 4)
+        a = np.repeat([0.1, 0.2, 0.3], 4)
+        b = np.zeros(12)
+        r = S.seed_t_interval(np.mean, a, b, seeds, within_resamples=50)
+        self.assertAlmostEqual(r.observed, 0.2)
+        self.assertEqual((r.n_seeds, r.df), (3, 2))
+        h = 4.302652729911275 * 0.1 / np.sqrt(3)
+        self.assertAlmostEqual(r.ci_low, 0.2 - h)
+        self.assertAlmostEqual(r.ci_high, 0.2 + h)
+        self.assertAlmostEqual(r.between_seed_var, 0.01)
+        self.assertAlmostEqual(r.within_seed_var, 0.0)  # items within a seed are identical
+        self.assertAlmostEqual(r.seed_component_var, 0.01)
+        self.assertAlmostEqual(r.lower_bound(0.95), 0.2 - 2.919985580355516 * 0.1 / np.sqrt(3))
+        self.assertLess(r.p_greater(0.0), 0.05)
+        self.assertAlmostEqual(r.p_greater(0.2), 0.5)
+        self.assertAlmostEqual(r.p_greater(0.0) + r.p_less(0.0), 1.0)
+        with self.assertRaises(ValueError):
+            S.seed_t_interval(np.mean, a, b, np.zeros(12))
+
+    def test_seed_t_interval_coverage_seed_dominated(self):
+        """Seed variance dominates: the t-interval over seeds keeps ~95% coverage
+        (the crossed bootstrap under-covers here: 0.85 at 5 seeds, 0.73 at 3)."""
+        rng = np.random.default_rng(2026)
+        delta, sd_seed, sd_item = 0.05, 0.04, 0.05
+        n_items = 120
+        for n_seeds in (3, 5):
+            hits, n_sims = 0, 200
+            for _ in range(n_sims):
+                u = rng.normal(0, sd_seed, n_seeds)
+                seeds = np.repeat(np.arange(n_seeds), n_items)
+                a = delta + u[seeds] + rng.normal(0, sd_item, seeds.size)
+                b = np.zeros(seeds.size)
+                r = S.seed_t_interval(np.mean, a, b, seeds, within_resamples=0)
+                hits += r.ci_low <= delta <= r.ci_high
+            cov = hits / n_sims
+            with self.subTest(n_seeds=n_seeds):
+                self.assertGreaterEqual(cov, 0.90)
+                self.assertLessEqual(cov, 0.99)
+        # the components see that seeds dominate
+        seeds = np.repeat(np.arange(5), n_items)
+        u = np.array([-0.06, -0.02, 0.0, 0.03, 0.05])
+        a = delta + u[seeds] + rng.normal(0, sd_item, seeds.size)
+        r = S.seed_t_interval(np.mean, a, np.zeros(seeds.size), seeds, within_resamples=100)
+        self.assertGreater(r.between_seed_var, 5 * r.within_seed_var)
+
+
+class TestBestModelSelection(unittest.TestCase):
+    def test_select_best_deterministic(self):
+        self.assertEqual(S.select_best(["b", "a"], {"a": 1.0, "b": 1.0}.__getitem__), "a")
+        self.assertEqual(S.select_best(["a", "b"], {"a": 0.2, "b": 0.1}.__getitem__, maximize=False), "b")
+        self.assertEqual(S.select_best(["a", "b"], {"a": float("nan"), "b": 0.1}.__getitem__), "b")
+        with self.assertRaises(ValueError):
+            S.select_best(["a"], lambda c: float("nan"))
+
+    def test_argmax_inside_resample_carries_selection(self):
+        # Five candidates, all truly equal to the reference (accuracy 0.7), so the
+        # best model's true advantage is 0. Picking the observed winner and then
+        # bootstrapping it ignores the selection; redoing the argmax per resample
+        # exposes it as an upward bias, which the basic bound subtracts and the
+        # percentile bound would add.
+        rng = np.random.default_rng(9)
+        n, n_sims, B = 200, 100, 300
+        fp_naive = fp_pct = fp_basic = 0
+        naive_lb, basic_lb, biases = [], [], []
+        for sim in range(n_sims):
+            ref = (rng.random(n) < 0.7).astype(float)
+            cands = {f"m{k}": (rng.random(n) < 0.7).astype(float) for k in range(5)}
+            r = S.best_vs_reference(np.mean, cands, ref, n_resamples=B, seed=sim)
+            winner = S.select_best(list(cands), lambda c: cands[c].mean())
+            naive = S.paired_bootstrap(np.mean, cands[winner], ref, n_resamples=B, seed=sim)
+            self.assertAlmostEqual(r.observed, naive.observed)
+            self.assertEqual(sum(r.selection_counts.values()) + r.n_nan_dropped, B)
+            fp_naive += naive.lower_bound(0.95) > 0
+            fp_pct += r.lower_bound(0.95) > 0
+            fp_basic += r.basic_lower_bound(0.95) > 0
+            naive_lb.append(naive.lower_bound(0.95))
+            basic_lb.append(r.basic_lower_bound(0.95))
+            biases.append(r.bias)
+        self.assertGreater(np.mean(biases), 0)                 # the argmax inflates resamples
+        self.assertLess(np.mean(basic_lb), np.mean(naive_lb))  # basic bound removes it
+        self.assertLess(fp_basic, fp_pct)                      # percentile-on-reselected is worst
+        self.assertLessEqual(fp_basic, fp_naive + 3)
+
+    def test_select_metric_and_minimise(self):
+        # ECE of the model chosen on accuracy
+        ref = np.array([1, 0, 1, 0], dtype=float)
+        cands = {"good": np.array([1, 0, 1, 0], dtype=float), "bad": np.array([0, 1, 0, 1], dtype=float)}
+        r = S.best_vs_reference(lambda x: -x.mean(), cands, ref, select_metric=lambda x: (x == ref[:len(x)]).mean()
+                                if len(x) == 4 else x.mean(), n_resamples=20)
+        self.assertEqual(r.observed, 0.0)
+        r2 = S.best_vs_reference(np.mean, cands, ref, maximize=False, n_resamples=20)
+        self.assertEqual(set(r2.selection_counts), {"bad", "good"})
+
+    def test_validated_selection(self):
+        rng = np.random.default_rng(1)
+        val = {"a": rng.random(50) < 0.6, "b": rng.random(50) < 0.9}
+        test = {"a": (rng.random(80) < 0.6).astype(float), "b": (rng.random(80) < 0.6).astype(float)}
+        ref = (rng.random(80) < 0.6).astype(float)
+        v = S.best_vs_reference_validated(np.mean, val, test, ref, n_resamples=200)
+        self.assertEqual(v.selected, "b")  # chosen on validation, whatever test says
+        fixed = S.paired_bootstrap(np.mean, test["b"], ref, n_resamples=200)
+        np.testing.assert_array_equal(v.result.samples, fixed.samples)
+        with self.assertRaises(ValueError):
+            S.best_vs_reference_validated(np.mean, {"c": np.ones(3)}, test, ref, n_resamples=10)
+
+    def test_h3_style_two_argmaxes(self):
+        # H3: (drop of best tier-2) - (drop of best tier-1), both argmaxes redone per resample
+        rng = np.random.default_rng(4)
+        n = 100
+        t2 = {m: (rng.random((n, 2)) < [0.8, 0.6]).astype(float) for m in ("x", "y")}  # cols: base, compressed
+        t1 = {m: (rng.random((n, 2)) < [0.8, 0.75]).astype(float) for m in ("u", "v")}
+
+        def rel_drop(arr, idx):
+            base = arr[idx, 0].mean()
+            return (base - arr[idx, 1].mean()) / base
+
+        def stat(idx):
+            b2 = S.select_best(list(t2), lambda m: t2[m][idx, 0].mean())
+            b1 = S.select_best(list(t1), lambda m: t1[m][idx, 0].mean())
+            return rel_drop(t2[b2], idx) - rel_drop(t1[b1], idx)
+
+        r = S.bootstrap(stat, S.IIDDesign(n), n_resamples=300)
+        self.assertGreater(r.observed, 0)
+        self.assertGreater(r.lower_bound(0.95), -1)
+
+
+class TestKendallHolm(unittest.TestCase):
+    def test_tau_b_hand(self):
+        self.assertAlmostEqual(S.kendall_tau_b([1, 2, 3, 4], [1, 3, 2, 4]), 4 / 6)
+        self.assertAlmostEqual(S.kendall_tau_b([1, 1, 2, 3], [1, 2, 2, 3]), 0.8)
+        self.assertTrue(np.isnan(S.kendall_tau_b([1, 1, 1], [1, 2, 3])))
+
+    def test_tau_b_scipy(self):
+        try:
+            from scipy.stats import kendalltau
+        except ImportError:
+            self.skipTest("scipy not installed")
+        rng = np.random.default_rng(3)
+        for _ in range(20):
+            x, y = rng.integers(0, 5, 12), rng.integers(0, 5, 12)
+            self.assertAlmostEqual(S.kendall_tau_b(x, y), kendalltau(x, y, variant="b").statistic)
+
+    def test_permutation(self):
+        r = S.kendall_permutation_test(range(6), range(6), n_permutations=2000, seed=0)
+        self.assertEqual(r.tau, 1.0)
+        self.assertLess(r.p_value, 0.01)  # exact one-sided p = 1/720
+        r2 = S.kendall_permutation_test(range(6), range(6), n_permutations=2000, seed=0)
+        self.assertEqual(r.p_value, r2.p_value)
+        r3 = S.kendall_permutation_test(range(6), list(reversed(range(6))), n_permutations=500)
+        self.assertAlmostEqual(r3.p_value, 1.0)
+
+    def test_holm(self):
+        np.testing.assert_allclose(S.holm([0.01, 0.04, 0.03, 0.005]), [0.03, 0.06, 0.06, 0.02])
+        np.testing.assert_allclose(S.holm([0.5, 0.9]), [1.0, 1.0])
+
+
+class TestGate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.snap = os.path.join(self.tmp.name, "s.json")
+        with open(self.snap, "w") as f:
+            f.write("{}")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _script(self, body):
+        p = os.path.join(self.tmp.name, "labelgen")
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+        return p
+
+    def test_missing_binary(self):
+        with self.assertRaises(G.GateUnavailable):
+            G.gate_check({"a": 1}, self.snap, binary=os.path.join(self.tmp.name, "nope"))
+        self.assertTrue(issubclass(G.GateUnavailable, NotImplementedError))
+
+    def test_missing_subcommand(self):
+        b = self._script('echo "flag provided but not defined: -snapshot" >&2; exit 2\n')
+        with self.assertRaises(G.GateUnavailable):
+            G.gate_check({}, self.snap, binary=b)
+
+    def test_protocol(self):
+        b = self._script('[ "$1" = gate ] && [ "$2" = -snapshot ] || exit 3\n'
+                         'cat >/dev/null; echo \'{"passed": false, "violations": ["cites x"]}\'\n')
+        r = G.gate_check({"answer": 1}, self.snap, binary=b)
+        self.assertEqual(r, G.GateResult(False, ["cites x"]))
+        bad = self._script("echo not-json\n")
+        with self.assertRaises(G.GateError):
+            G.gate_check({}, self.snap, binary=bad)
+
+    def test_flags(self):
+        b = self._script('printf "%s\\n" "$@" > "$(dirname "$0")/args"; '
+                         'for a in "$@"; do case "$prev" in -transcript) cp "$a" "$(dirname "$0")/tr";; esac; prev="$a"; done; '
+                         'cat >/dev/null; echo \'{"passed": true, "violations": []}\'\n')
+        G.gate_check({}, self.snap, binary=b, task="review", candidate="a->b",
+                     require=[{"kind": "property", "id": "a"}, {"kind": "edge", "id": "discovered", "from": "a",
+                                                               "to": "b"}],
+                     transcript=[{"tool": "get_state"}], redact=True)
+        with open(os.path.join(os.path.dirname(b), "args")) as f:
+            args = f.read().split("\n")
+        for flag, val in (("-task", "review"), ("-candidate", "a->b"), ("-require", "a"),
+                          ("-require-edge", "a|b|discovered")):
+            self.assertEqual(args[args.index(flag) + 1], val)
+        self.assertIn("-redact", args)
+        with open(os.path.join(os.path.dirname(b), "tr")) as f:
+            self.assertEqual([json.loads(line) for line in f], [{"tool": "get_state"}])
+        self.assertFalse(os.path.exists(args[args.index("-transcript") + 1]))  # the temp file is removed
+
+    def test_fake(self):
+        f = G.FakeGate()
+        self.assertTrue(f({"grounded": True}, "x").passed)
+        self.assertFalse(f('{"grounded": false}', "x").passed)
+        self.assertEqual(len(f.calls), 2)
+
+
+def rec(id_, label, family="linear", scenario="sc1", seed=1000, undirected=False, label_reverse=None,
+        frm="x", to="y", tier0=None, **kw):
+    """A dataset record in labelgen's schema (SCHEMA.md)."""
+    r = {"id": id_, "candidate_id": id_.split("/", 1)[-1], "scenario": scenario, "family": family, "seed": seed,
+         "from": frm, "to": to, "undirected": undirected, "label": label,
+         "tier0": tier0 or {"settled": False}, "snapshot_id": "snap1"}
+    if undirected:
+        r["label_reverse"] = label_reverse
+    r.update(kw)
+    return r
+
+
+class TestHarness(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.root, "data", "tier1"))
+        os.makedirs(os.path.join(self.root, "data", "tier2"))
+        os.makedirs(os.path.join(self.root, "data", "snapshots"))
+        for s in ("snap1",):
+            with open(os.path.join(self.root, "data", "snapshots", s + ".json"), "w") as f:
+                f.write("{}")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, rel, rows):
+        p = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        return p
+
+    def tier1_dataset(self, family="linear"):
+        return [
+            rec("s1/c1", "causal", family, scenario="s1"),
+            rec("s1/c2", "spurious", family, scenario="s1"),
+            rec("s2/c3", "causal", family, scenario="s2", seed=1001, undirected=True, label_reverse="spurious",
+                frm="a", to="b"),
+            rec("s2/c4", "confounded", family, scenario="s2", seed=1001),
+        ]
+
+    def preds(self):
+        base = {"model_id": "m", "seed": 1, "technique": "zero-shot"}
+        return [
+            dict(base, item_id="s1/c1", p_confirm=0.6, p_reject=0.2, p_defer=0.1, latency_ms=10),  # confirm, right
+            dict(base, item_id="s1/c2", p_confirm=0.1, p_reject=0.7, p_defer=0.1, latency_ms=30),  # reject, right
+            dict(base, item_id="s2/c3", p_confirm=0.7, p_reject=0.2, p_defer=0.0, latency_ms=20,  # wrong end -> FN
+                 orientation={"a": 0.1, "b": 0.8, "unclear": 0.1}),
+            dict(base, item_id="s2/c4", p_confirm=0.2, p_reject=0.1, p_defer=0.1),  # mass 0.4 -> wrong -> FP
+            {"model_id": "gbt", "seed": 0, "technique": "gbt", "item_id": "s1/c1", "p_causal": 0.9},
+        ]
+
+    def test_tier1_end_to_end(self):
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        pr = self.write("p.jsonl", self.preds())
+        out = os.path.join(self.root, "out.json")
+        items = os.path.join(self.root, "items.jsonl")
+        self.assertEqual(H.main(["--dataset", ds, "--predictions", pr, "--out", out, "--items-out", items]), 0)
+        with open(out) as f:
+            s = json.load(f)
+        g = {x["model_id"]: x for x in s["groups"]}
+        t1 = g["m"]["tier1"]
+        # y_true [1,0,1,0], y_pred [1,0,0,1]: class1 tp1 fp1 fn1 -> .5; class0 tp1 fp1 fn1 -> .5
+        self.assertAlmostEqual(t1["macro_f1"], 0.5)
+        self.assertEqual(t1["n_low_option_mass"], 1)
+        self.assertEqual(t1["n_wrong_orientation"], 1)
+        self.assertEqual(t1["accuracy"], 0.5)
+        p = [0.75, 0.125, 0.7 / 0.9, 2 / 3]
+        self.assertAlmostEqual(t1["brier"], M.brier(p, [1, 0, 1, 0]))
+        self.assertAlmostEqual(t1["ece_15_equal_mass"], M.ece(p, [1, 0, 1, 0]))
+        self.assertEqual(g["m"]["cost"]["median_latency_ms"], 20)
+        self.assertEqual(g["m"]["n_scenarios"], 2)
+        self.assertIsNone(g["gbt"]["tier1"]["macro_f1"])  # one item, one class: undefined -> null
+        with open(items) as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual(len(rows), 5)
+        r3 = next(r for r in rows if r["item_id"] == "s2/c3")
+        self.assertEqual((r3["scenario"], r3["scenario_seed"], r3["seed"]), ("s2", 1001, 1))
+
+    def test_join_on_id_not_candidate_id(self):
+        # the same candidate in two scenarios with different labels
+        ds = H.load_dataset([self.write("data/tier1/val.jsonl", [
+            rec("s1/p", "causal", scenario="s1"), rec("s2/p", "spurious", scenario="s2", seed=1001)])])
+        base = {"model_id": "m", "seed": 0, "p_causal": 0.9}
+        _, items = H.evaluate(ds, [dict(base, item_id="s1/p"), dict(base, item_id="s2/p")])
+        self.assertEqual([r["correct"] for r in items], [True, False])
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, [dict(base, item_id="p")])  # a bare candidate_id is not a key
+
+    def test_schema_errors(self):
+        with self.assertRaises(H.DataError):  # no id
+            H.load_dataset([self.write("data/tier1/a.jsonl", [{"candidate_id": "c", "label": "causal"}])])
+        r = rec("s/c", "causal")
+        del r["tier0"]
+        with self.assertRaises(H.DataError):
+            H.load_dataset([self.write("data/tier1/b.jsonl", [r])])
+        r = rec("s/c", "causal", undirected=True)
+        del r["label_reverse"]
+        with self.assertRaises(H.DataError):
+            H.load_dataset([self.write("data/tier1/c.jsonl", [r])])
+        ds = H.load_dataset([self.write("data/tier1/d.jsonl", [rec("s/u", "unlabelled")])])
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, [{"item_id": "s/u", "model_id": "m", "seed": 0, "p_causal": 0.5}])
+        # extra fields the Go side may add are tolerated
+        H.load_dataset([self.write("data/tier1/e.jsonl",
+                                   [rec("s/c", "causal", source="sim", domain_sha256="ab" * 32)])])
+
+    def test_classical_orientation(self):
+        ds = H.load_dataset([self.write("data/tier1/val.jsonl", self.tier1_dataset())])
+        base = {"model_id": "lr", "seed": 0, "item_id": "s2/c3", "p_causal": 0.8}
+        _, it = H.evaluate(ds, [base])
+        self.assertFalse(it[0]["correct"])  # no orientation: an undirected confirm is wrong
+        self.assertTrue(it[0]["no_orientation"])
+        _, it = H.evaluate(ds, [dict(base, orientation="a")])  # deterministic end id
+        self.assertTrue(it[0]["correct"])
+        _, it = H.evaluate(ds, [dict(base, orientation="b")])
+        self.assertFalse(it[0]["correct"])
+        self.assertTrue(it[0]["wrong_orientation"])
+
+    def test_refuses_heldout_family(self):
+        for fam in ("saturation", "twin"):
+            ds = H.load_dataset([self.write(f"data/tier1/{fam}.jsonl", self.tier1_dataset(fam))])
+            with self.assertRaises(H.HeldOutError):
+                H.evaluate(ds, self.preds())
+            summary, _ = H.evaluate(ds, self.preds(), allow_heldout=True)
+            self.assertTrue(summary["allow_heldout"])
+
+    def test_refuses_heldout_cli(self):
+        ds = self.write("data/tier1/test.jsonl", self.tier1_dataset("twin"))
+        pr = self.write("p.jsonl", self.preds())
+        out = os.path.join(self.root, "o.json")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(H.main(["--dataset", ds, "--predictions", pr, "--out", out]), 2)
+        self.assertIn("held-out", err.getvalue())
+        self.assertFalse(os.path.exists(out))
+
+    def test_refuses_real_set(self):
+        real = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        with self.assertRaises(H.HeldOutError):
+            H.load_dataset([real])
+        H.load_dataset([real], allow_heldout=True)
+        real2 = self.write("data/realset-2027/tier1/x.jsonl", self.tier1_dataset())
+        with self.assertRaises(H.HeldOutError):
+            H.load_dataset([real2])
+        tagged = self.write("data/tier1/x.jsonl", [dict(self.tier1_dataset()[0], source="real")])
+        with self.assertRaises(H.HeldOutError):
+            H.load_dataset([tagged])
+        H.load_dataset([self.write("data/tier1/y.jsonl", [dict(self.tier1_dataset()[0], source="sim")])])
+
+    def test_join_errors(self):
+        ds = H.load_dataset([self.write("data/tier1/val.jsonl", self.tier1_dataset())])
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, [{"item_id": "zz", "model_id": "m", "seed": 1, "p_causal": 0.5}])
+        p = self.preds()[0]
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, [p, dict(p)])
+
+    def test_tier0_settled_not_tier1(self):
+        ds = H.load_dataset([self.write("data/tier0/val.jsonl", [
+            rec("s/k", "composition", tier0={"settled": True, "rule": "composition", "action": "confirm",
+                                             "why": "..."})])])
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, [{"item_id": "s/k", "model_id": "m", "seed": 0, "p_causal": 0.9}])
+
+    def test_tier2_and_explain_with_fake_gate(self):
+        ds = H.load_dataset([self.write("data/tier2/val.jsonl", [
+            rec("s/t1", "causal", tier=2, gate_require=[{"kind": "property", "id": "x"}]),
+            rec("s/t2", "spurious", tier=2),
+            rec("s/e1", "causal", task="explain", template="property_value", explain_truth=0.42,
+                explain_tolerance=0.05, gate_require=[{"kind": "property", "id": "x"}]),
+        ])])
+        base = {"model_id": "m", "seed": 0, "technique": "rl"}
+        preds = [
+            dict(base, item_id="s/t1", p_confirm=0.9, p_reject=0.1, p_defer=0.0,
+                 answer={"grounded": True, "suggested_action": "confirm"}, transcript=[{"tool": "get_state"}]),
+            dict(base, item_id="s/t2", answer={"grounded": False, "suggested_action": "reject"}),
+            dict(base, item_id="s/e1", answer={"grounded": True, "value": 0.45}),
+        ]
+        fake = G.FakeGate()
+        s, items = H.evaluate(ds, preds, gate=fake)
+        g = s["groups"][0]
+        self.assertEqual(g["tier2_review"]["grounded_correct_rate"], 0.5)  # t2 correct but ungrounded
+        self.assertEqual(g["tier2_review"]["decision_accuracy"], 1.0)
+        self.assertEqual(g["tier2_review"]["actions"], {"confirm": 1, "reject": 1})
+        self.assertEqual(g["tier2_review"]["n_with_probabilities"], 1)
+        self.assertEqual(g["tier2_explain"]["grounded_correct_rate"], 1.0)
+        self.assertEqual(g["tier2_pooled"]["weights"], H.TIER2_POOL_WEIGHTS)
+        self.assertAlmostEqual(g["tier2_pooled"]["grounded_correct_rate"], 0.75)  # fixed 1:1, not 2/3
+        self.assertTrue(all(c[1].endswith(os.path.join("snapshots", "snap1.json")) for c in fake.calls))
+        # the gate is called with the task's form, candidate, requirements, the
+        # transcript (an empty one when the prediction has none) and redaction
+        opts = {c[0].get("suggested_action", "explain"): o for c, o in zip(fake.calls, fake.options)}
+        self.assertEqual(opts["confirm"], {"task": "review", "candidate": "t1", "require": [{"kind": "property",
+                         "id": "x"}], "transcript": [{"tool": "get_state"}], "redact": True})
+        self.assertEqual(opts["reject"]["transcript"], [])
+        self.assertEqual((opts["explain"]["task"], opts["explain"]["candidate"]), ("explain", None))
+        fake2 = G.FakeGate()
+        H.evaluate(ds, preds, gate=fake2, require_transcript=False, redact=False)
+        self.assertIsNone(fake2.options[1]["transcript"])
+        self.assertFalse(fake2.options[1]["redact"])
+        # a prediction can mark itself tier 2 on an ordinary candidate record; the
+        # decision is the answer's, whatever the probabilities say
+        ds1 = H.load_dataset([self.write("data/tier1/val.jsonl", [rec("s/c", "causal")])])
+        s, _ = H.evaluate(ds1, [dict(base, item_id="s/c", tier=2, p_causal=0.9,
+                                     answer={"grounded": True, "suggested_action": "reject"})],
+                          gate=fake, snapshots=os.path.join(self.root, "data", "snapshots"))
+        self.assertEqual(s["groups"][0]["tier2_review"]["grounded_correct_rate"], 0.0)
+
+    def test_tier2_review_decision_from_the_answer(self):
+        ds = H.load_dataset([self.write("data/tier2/val.jsonl", [
+            rec("s/u1", "spurious", tier=2, undirected=True, label_reverse="causal"),
+            rec("s/u2", "spurious", tier=2, undirected=True, label_reverse="causal"),
+            rec("s/u3", "spurious", tier=2, undirected=True, label_reverse="causal"),
+            rec("s/d1", "causal", tier=2),
+            rec("s/d2", "confounded", tier=2),
+            rec("s/d3", "confounded", tier=2),
+            rec("s/d4", "causal", tier=2),
+        ])])
+        base = {"model_id": "m", "seed": 0}
+        ans = {"s/u1": {"suggested_action": "confirm", "from": "y"},   # y -> x is causal: correct
+               "s/u2": {"suggested_action": "confirm", "from": "x"},   # x -> y is spurious: wrong
+               "s/u3": {"suggested_action": "confirm"},                # no end: wrong
+               "s/d1": "```json\n{\"suggested_action\": \"confirm\", \"grounded\": true}\n```",  # fenced text
+               "s/d2": {"suggested_action": "reject"},                 # correct
+               "s/d3": {"suggested_action": "defer"},                  # never correct
+               "s/d4": {"suggested_action": "banana"}}                 # undecided: wrong
+        preds = [dict(base, item_id=k, answer=dict(v, grounded=True) if isinstance(v, dict) else v)
+                 for k, v in ans.items()]
+        s, items = H.evaluate(ds, preds, gate=G.FakeGate())
+        got = {r["item_id"]: r["correct"] for r in items}
+        self.assertEqual(got, {"s/u1": True, "s/u2": False, "s/u3": False, "s/d1": True, "s/d2": True,
+                               "s/d3": False, "s/d4": False})
+        rv = s["groups"][0]["tier2_review"]
+        self.assertEqual(rv["actions"], {"confirm": 4, "defer": 1, "reject": 1, "undecided": 1})
+        # majority baseline: the undirected candidates are causal one way round, so a
+        # constant reject is right on d2 and d3 only; a constant confirm from the "to"
+        # end on the three undirected ones and, from the only end there is, on d1 and d4
+        self.assertEqual(rv["majority_baseline"]["by_decision"]["reject"], 2 / 7)
+        self.assertEqual(rv["majority_baseline"]["by_decision"]["confirm_from"], 2 / 7)
+        self.assertEqual(rv["majority_baseline"]["by_decision"]["confirm_to"], 5 / 7)
+        self.assertEqual(rv["majority_baseline"]["decision"], "confirm_to")
+
+    def test_explain_majority_baseline(self):
+        recs = [rec(f"s/e{i}", "causal", task="explain", template="subject_count", explain_truth=t,
+                    explain_tolerance=0) for i, t in enumerate([4, 4, 4, 5])]
+        recs += [rec(f"s/v{i}", "causal", task="explain", template="property_value", explain_truth=t,
+                     explain_tolerance=0.001) for i, t in enumerate([0.1, 0.2])]
+        ds = H.load_dataset([self.write("data/tier2/val.jsonl", recs)])
+        preds = [{"item_id": r["id"], "model_id": "m", "seed": 0, "answer": {"grounded": True, "value": 4}}
+                 for r in recs]
+        s, _ = H.evaluate(ds, preds, gate=G.FakeGate())
+        ex = s["groups"][0]["tier2_explain"]
+        self.assertEqual(ex["by_template"]["subject_count"]["majority_baseline"], {"accuracy": 0.75, "answer": 4})
+        self.assertEqual(ex["by_template"]["property_value"]["majority_baseline"]["accuracy"], 0.5)
+        self.assertAlmostEqual(ex["majority_baseline"]["accuracy"], (3 + 1) / 6)
+        self.assertEqual(ex["grounded_correct_rate"], 0.5)
+
+    def test_grounded_reward(self):
+        ds = H.load_dataset([self.write("data/tier2/val.jsonl", [rec("s/t1", "causal", tier=2)])])
+        r = ds["s/t1"]
+        p = {"item_id": "s/t1", "model_id": "m", "seed": 0, "answer": {"grounded": True, "suggested_action": "confirm"}}
+        fake = G.FakeGate()
+        self.assertEqual(H.grounded_reward(p, r, fake), 1.0)
+        self.assertEqual(fake.options[-1]["transcript"], [])
+        self.assertTrue(fake.options[-1]["redact"])
+        self.assertEqual(H.grounded_reward(dict(p, answer={"grounded": False, "suggested_action": "confirm"}), r,
+                                           fake), 0.0)
+
+    def test_ladder(self):
+        ds = H.load_dataset([self.write("data/ladder/val.jsonl", [
+            rec("s/k1", "composition", tier0={"settled": True, "rule": "composition", "action": "confirm"}),
+            rec("s/k2", "confounded", tier0={"settled": True, "rule": "persistent-correlation",
+                                             "action": "associate"}),
+            rec("s/k3", "causal", undirected=True, label_reverse="spurious", frm="a", to="b"),
+            rec("s/k4", "spurious"),
+        ])])
+        base = {"model_id": "ladder", "seed": 0, "technique": "tuned"}
+        preds = [
+            dict(base, item_id="s/k1", ladder_action="confirm", tier_reached=0),
+            dict(base, item_id="s/k2", ladder_action="associate", tier_reached=0),
+            dict(base, item_id="s/k3", ladder_action="confirm", ladder_from="b", tier_reached=2),
+            dict(base, item_id="s/k4", ladder_action="reject", tier_reached=1),
+        ]
+        s, _ = H.evaluate(ds, preds)
+        ld = s["groups"][0]["ladder"]
+        self.assertAlmostEqual(ld["utility_mean"], (1 + 1 - 1 + 1) / 4)
+        self.assertEqual(ld["escalation_rate"], 0.25)
+        s, _ = H.evaluate(ds, preds, level="bounded")  # tier-1 reject becomes undecided
+        self.assertAlmostEqual(s["groups"][0]["ladder"]["utility_mean"], (1 + 1 - 1 - 0.3) / 4)
+        bad = [dict(preds[1], ladder_action="reject")]
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, bad)
+
+
+class TestStrata(unittest.TestCase):
+    """Per-stratum metrics and --reweight."""
+
+    def _ds(self):
+        # plain: 4 items, the model right on all; hidden_exact: 2 items, wrong on both
+        recs = [rec("s/p%d" % i, "causal" if i % 2 else "spurious", stratum="plain") for i in range(4)]
+        recs += [rec("s/h0", "confounded", stratum="hidden_exact"), rec("s/h1", "causal", stratum="hidden_exact")]
+        ds = {r["id"]: r for r in recs}
+        right = lambda r: (r["label"] == "causal")
+        preds = []
+        for r in recs:
+            pos = right(r) if r["stratum"] == "plain" else not right(r)
+            preds.append({"item_id": r["id"], "model_id": "m", "seed": 0, "p_causal": 0.9 if pos else 0.1})
+        return ds, preds
+
+    def test_per_stratum_and_items(self):
+        ds, preds = self._ds()
+        summary, items = H.evaluate(ds, preds)
+        st = summary["groups"][0]["strata"]
+        self.assertEqual(set(st), {"plain", "hidden_exact"})
+        self.assertEqual(st["plain"]["tier1"]["accuracy"], 1.0)
+        self.assertEqual(st["hidden_exact"]["tier1"]["accuracy"], 0.0)
+        self.assertEqual(st["hidden_exact"]["labels"], {"causal": 1, "confounded": 1})
+        self.assertEqual({r["item_id"]: r["stratum"] for r in items}, {k: r["stratum"] for k, r in ds.items()})
+        self.assertNotIn("reweighted", summary["groups"][0])
+
+    def test_reweight(self):
+        ds, preds = self._ds()
+        # the generated mix (2:1) reproduces the unweighted metrics
+        s, _ = H.evaluate(ds, preds, reweight={"plain": 2, "hidden_exact": 1}, reweight_by="stratum")
+        g = s["groups"][0]
+        self.assertAlmostEqual(g["reweighted"]["tier1"]["accuracy"], g["tier1"]["accuracy"])
+        self.assertAlmostEqual(g["reweighted"]["tier1"]["macro_f1"], g["tier1"]["macro_f1"])
+        self.assertAlmostEqual(g["reweighted"]["tier1"]["brier"], g["tier1"]["brier"])
+        # a 9:1 mix weighs the hard stratum down
+        s, _ = H.evaluate(ds, preds, reweight={"plain": 0.9, "hidden_exact": 0.1, "pod_pod": 0.5},
+                         reweight_by="stratum")
+        rw = s["groups"][0]["reweighted"]["tier1"]
+        self.assertAlmostEqual(rw["accuracy"], 0.9 / 1.0)
+        self.assertEqual(rw["missing"], ["pod_pod"])
+        self.assertAlmostEqual(rw["shares"]["plain"], 0.9)
+        self.assertEqual(s["reweight_target"], {"hidden_exact": 0.1, "plain": 0.9, "pod_pod": 0.5})
+        # a stratum without target weight is excluded
+        s, _ = H.evaluate(ds, preds, reweight={"plain": 1}, reweight_by="stratum")
+        rw = s["groups"][0]["reweighted"]["tier1"]
+        self.assertEqual((rw["accuracy"], rw["excluded"]), (1.0, ["hidden_exact"]))
+        # records without a stratum cannot be reweighted
+        bare = {k: {f: v for f, v in r.items() if f != "stratum"} for k, r in ds.items()}
+        with self.assertRaises(H.DataError):
+            H.evaluate(bare, preds, reweight={"plain": 1}, reweight_by="stratum")
+        s, _ = H.evaluate(bare, preds)
+        self.assertEqual(set(s["groups"][0]["strata"]), {H.NO_STRATUM})
+
+    def test_weighted_metrics(self):
+        y, yp = [1, 0, 1, 0], [1, 0, 0, 1]
+        self.assertAlmostEqual(M.weighted_macro_f1(y, yp, [1, 1, 1, 1]), M.macro_f1(y, yp))
+        self.assertAlmostEqual(M.weighted_macro_f1(y, yp, [2, 2, 0, 0]), 1.0)
+        self.assertTrue(math.isnan(M.weighted_macro_f1(y, yp, [1, 0, 1, 0])))
+        self.assertAlmostEqual(M.weighted_brier([0.5, 1.0], [1, 1], [1, 3]), 0.25 / 4)
+        with self.assertRaises(ValueError):
+            M.weighted_mean([1, 2], [0, 0])
+        w, rep = M.stratum_weights(["a", "a", "b"], {"a": 1, "b": 1, "c": 2})
+        self.assertEqual(list(w), [0.25, 0.25, 0.5])
+        self.assertEqual(rep["missing"], ["c"])
+
+    def test_cli_reweight(self):
+        with tempfile.TemporaryDirectory() as d:
+            ds, preds = self._ds()
+            dsp, pp, out = os.path.join(d, "ds.jsonl"), os.path.join(d, "p.jsonl"), os.path.join(d, "o.json")
+            for path, rows in ((dsp, ds.values()), (pp, preds)):
+                with open(path, "w") as f:
+                    f.writelines(json.dumps(r) + "\n" for r in rows)
+            wp = os.path.join(d, "w.json")
+            with open(wp, "w") as f:
+                json.dump({"plain": 1, "hidden_exact": 1}, f)
+            for arg in (wp, '{"plain": 1, "hidden_exact": 1}'):
+                self.assertEqual(H.main(["--dataset", dsp, "--predictions", pp, "--out", out, "--reweight", arg,
+                                         "--reweight-by", "stratum"]), 0)
+                with open(out) as f:
+                    self.assertAlmostEqual(json.load(f)["groups"][0]["reweighted"]["tier1"]["accuracy"], 0.5)
+            for bad in ('{"plain": -1}', "[1]", "{}", "not json"):
+                self.assertEqual(H.main(["--dataset", dsp, "--predictions", pp, "--out", out, "--reweight", bad]), 2)
+
+
+class TestH1Strata(unittest.TestCase):
+    """Structural (h1_stratum) reporting, the single-class flag, --reweight by h1_stratum
+    and the mixed-name-cell subset."""
+
+    def _ds(self):
+        # pod_node_same: 4 items, both classes, the model right on all;
+        # pod_pod_cross: 2 items, all spurious (single class), wrong on both
+        recs = [rec("s/p%d" % i, "causal" if i % 2 else "spurious", frm="cpu_utilization@pod:a%d" % i,
+                    to="cpu_pressure_ratio", h1_stratum="pod_node_same", stratum="plain") for i in range(4)]
+        recs += [rec("s/x%d" % i, "spurious", frm="cpu_utilization@pod:b%d" % i, to="memory_utilization@pod:c",
+                     h1_stratum="pod_pod_cross", stratum="pod_pod") for i in range(2)]
+        ds = {r["id"]: r for r in recs}
+        preds = []
+        for r in recs:
+            right = r["h1_stratum"] == "pod_node_same"
+            pos = (r["label"] == "causal") == right
+            preds.append({"item_id": r["id"], "model_id": "m", "seed": 0, "p_causal": 0.9 if pos else 0.1})
+        return ds, preds
+
+    def test_per_h1_stratum_and_single_class(self):
+        ds, preds = self._ds()
+        s, items = H.evaluate(ds, preds)
+        g = s["groups"][0]
+        h1 = g["h1_strata"]
+        self.assertEqual(set(h1), {"pod_node_same", "pod_pod_cross"})
+        self.assertFalse(h1["pod_node_same"]["tier1"]["single_class"])
+        self.assertEqual(h1["pod_node_same"]["tier1"]["macro_f1"], 1.0)
+        self.assertTrue(h1["pod_pod_cross"]["tier1"]["single_class"])
+        self.assertIsNone(h1["pod_pod_cross"]["tier1"]["macro_f1"])
+        self.assertEqual(set(g["strata"]), {"plain", "pod_pod"})        # the descriptive strata stay
+        self.assertEqual({r["item_id"]: r["h1_stratum"] for r in items}, {k: r["h1_stratum"] for k, r in ds.items()})
+        self.assertNotIn("name_cells", g)
+
+    def test_reweight_by_h1_stratum(self):
+        ds, preds = self._ds()
+        s, _ = H.evaluate(ds, preds, reweight={"pod_node_same": 0.9, "pod_pod_cross": 0.1})
+        rw = s["groups"][0]["reweighted"]["tier1"]
+        self.assertEqual((rw["by"], s["reweight_by"]), ("h1_stratum", "h1_stratum"))
+        self.assertAlmostEqual(rw["accuracy"], 0.9)
+        bare = {k: {f: v for f, v in r.items() if f != "h1_stratum"} for k, r in ds.items()}
+        with self.assertRaises(H.DataError):
+            H.evaluate(bare, preds, reweight={"pod_node_same": 1})
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, preds, reweight={"pod_node_same": 1}, reweight_by="label")
+
+    def test_name_cells_from_training_only(self):
+        ds, preds = self._ds()
+        train = [rec("t/a", "causal", frm="cpu_utilization@pod:q", to="cpu_pressure_ratio"),
+                 rec("t/b", "spurious", frm="cpu_utilization@pod:r", to="cpu_pressure_ratio"),
+                 rec("t/c", "spurious", frm="cpu_utilization@pod:q", to="memory_utilization@pod:z"),
+                 rec("t/d", "causal", frm="x", to="y", tier0={"settled": True, "action": "confirm"})]
+        with tempfile.TemporaryDirectory() as d:
+            # a labelgen output with four linear scenarios, split by gen/split.py (one to val)
+            src, sdir = os.path.join(d, "lg"), os.path.join(d, "split")
+            os.makedirs(os.path.join(src, "tier1"))
+            with open(os.path.join(src, "tier1", "linear.jsonl"), "w") as f:
+                f.writelines(json.dumps(rec(f"{sc}/r", "causal", scenario=sc)) + "\n"
+                             for sc in ("sc1", "sc2", "sc3", "sc4"))
+            out, rep = SP.split(SP.read_dir(src), seed=0, val_fraction=0.25)
+            SP.write(out, rep, src, sdir, link_snapshots=False)
+            report = os.path.join(sdir, "split.json")
+            where = SP.assign({sc: "linear" for sc in ("sc1", "sc2", "sc3", "sc4")}, 0, 0.25)
+            tr_sc = sorted(sc for sc, w in where.items() if w == "train")[0]
+            val_sc = [sc for sc, w in where.items() if w == "val"][0]
+            train = [dict(r, scenario=tr_sc) for r in train]
+            tp, cp = os.path.join(d, "train.jsonl"), os.path.join(d, "cells.json")
+            with open(tp, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in train)
+            guard = ["--split", "train", "--split-report", report]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(NC.main(["--train", tp, "--out", cp] + guard), 0)
+            with open(cp) as f:
+                built = json.load(f)
+            self.assertEqual(built["mixed"], ["cpu_utilization@pod -> cpu_pressure_ratio"])
+            self.assertEqual(built["n_records"], 3)                       # tier 0 left out
+            self.assertEqual(built["min_minority"], 1)
+            cells = NC.load(cp)
+            # the guard: --split and --split-report are required; train is the only split
+            with contextlib.redirect_stderr(io.StringIO()):
+                for argv in (["--train", tp, "--out", cp], ["--train", tp, "--out", cp, "--split", "val",
+                                                             "--split-report", report]):
+                    with self.assertRaises(SystemExit):
+                        NC.main(argv)
+            # a validation scenario's record is refused, as is a held-out family's
+            for bad in (rec("t/v", "causal", scenario=val_sc), rec("t/e", "causal", family="twin")):
+                held = os.path.join(d, "held.jsonl")
+                with open(held, "w") as f:
+                    f.write(json.dumps(bad) + "\n")
+                with self.assertRaises(SystemExit):
+                    NC.main(["--train", held, "--out", cp] + guard)
+            # --min-minority 2: a cell with one record of its minority class is not mixed
+            with contextlib.redirect_stdout(io.StringIO()):
+                NC.main(["--train", tp, "--out", os.path.join(d, "c2.json"), "--min-minority", "2"] + guard)
+            with open(os.path.join(d, "c2.json")) as f:
+                self.assertEqual(json.load(f)["mixed"], [])
+        s, items = H.evaluate(ds, preds, name_cells=cells)
+        nc = s["groups"][0]["name_cells"]
+        self.assertEqual((nc["mixed"]["n"], nc["unmixed"]["n"], nc["n_unseen_in_training"]), (4, 2, 0))
+        self.assertEqual(nc["mixed"]["accuracy"], 1.0)
+        self.assertTrue(nc["unmixed"]["single_class"])
+        self.assertEqual(s["name_cells"], {"n_mixed_in_training": 1, "n_cells_in_training": 2})
+        by = {r["item_id"]: r for r in items}
+        self.assertTrue(by["s/p0"]["name_cell_mixed"])
+        self.assertEqual(by["s/x0"]["name_cell"], "cpu_utilization@pod -> memory_utilization@pod")
+        self.assertEqual(NC.name_cell("b@pod:1", "a", True), "a <-> b@pod")
+
+
+FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata", "labelgen")
+
+
+class TestLabelgenFixture(unittest.TestCase):
+    """Integration: real labelgen output (28 tier-1 + 3 tier-0 records from the
+    training families, with their snapshots), synthetic predictions."""
+
+    def setUp(self):
+        self.t1 = sorted(os.path.join(FIXTURE, "tier1", f) for f in os.listdir(os.path.join(FIXTURE, "tier1")))
+        self.t0 = sorted(os.path.join(FIXTURE, "tier0", f) for f in os.listdir(os.path.join(FIXTURE, "tier0")))
+        self.raw = [r for p in self.t1 for r in H.read_jsonl(p)]
+
+    def test_fixture_shape(self):
+        self.assertGreaterEqual(len(self.raw), 20)
+        self.assertTrue(any(r["undirected"] for r in self.raw))
+        self.assertTrue(any(r["undirected"] and M.CAUSAL in (r["label"], r["label_reverse"]) for r in self.raw))
+        cids = [r["candidate_id"] for r in self.raw]
+        self.assertLess(len(set(cids)), len(cids))  # candidate_id repeats across scenarios
+        self.assertFalse({r["family"] for r in self.raw} & H.HELDOUT_FAMILIES)
+        self.assertTrue(all(r.get("stratum") for r in self.raw))
+        self.assertGreaterEqual(len({r["stratum"] for r in self.raw}), 5)
+        self.assertGreaterEqual(len({r["h1_stratum"] for r in self.raw}), 4)   # every record carries one
+
+    def test_per_stratum_on_real_records(self):
+        ds = H.load_dataset(self.t1)
+        summary, items = H.evaluate(ds, self._preds(oracle=True),
+                                    reweight={"plain": 0.5, "hidden_exact": 0.25, "pod_pod": 0.25},
+                                    reweight_by="stratum")
+        g = summary["groups"][0]
+        self.assertEqual(sum(b["n"] for b in g["strata"].values()), len(self.raw))
+        self.assertEqual(g["reweighted"]["tier1"]["accuracy"], 1.0)
+        self.assertEqual({r["stratum"] for r in items}, {r["stratum"] for r in self.raw})
+        self.assertEqual(sum(b["n"] for b in g["h1_strata"].values()), len(self.raw))
+        self.assertNotIn("none", g["h1_strata"])
+
+    def _preds(self, oracle: bool):
+        """oracle=True: P(causal) and orientation from the truth; False: the reverse."""
+        out = []
+        for i, r in enumerate(self.raw):
+            und = r["undirected"]
+            truth = M.candidate_label(r["label"], r.get("label_reverse"), und)
+            pos = (truth == M.CAUSAL) == oracle
+            p = {"item_id": r["id"], "model_id": "llm", "seed": 3, "technique": "zero-shot",
+                 "p_confirm": 0.8 if pos else 0.1, "p_reject": 0.1 if pos else 0.8, "p_defer": 0.1}
+            if und:
+                end = r["from"] if r["label"] == M.CAUSAL else r["to"]
+                if not oracle:
+                    end = r["to"] if end == r["from"] else r["from"]
+                other = r["to"] if end == r["from"] else r["from"]
+                p["orientation"] = {end: 0.8, other: 0.1, "unclear": 0.1}
+            out.append(p)
+        return out
+
+    def test_evaluate_real_records(self):
+        ds = H.load_dataset(self.t1)
+        self.assertEqual(set(ds), {r["id"] for r in self.raw})
+        summary, items = H.evaluate(ds, self._preds(oracle=True))
+        g = summary["groups"][0]
+        self.assertEqual(g["tier1"]["n"], len(self.raw))
+        self.assertEqual(g["tier1"]["accuracy"], 1.0)
+        self.assertEqual(g["tier1"]["macro_f1"], 1.0)
+        self.assertEqual(g["tier1"]["n_wrong_orientation"], 0)
+        self.assertEqual(g["n_scenarios"], len({r["scenario"] for r in self.raw}))
+        for row in items:
+            src = ds[row["item_id"]]
+            self.assertEqual(row["scenario"], src["scenario"])
+            self.assertEqual(row["scenario_seed"], src["seed"])
+            self.assertEqual(row["seed"], 3)  # the model seed, kept apart from the scenario seed
+            self.assertEqual(row["family"], src["family"])
+        # orientation is scored against the real property ids
+        und_causal = [r for r in items if r["undirected"] and r["label"] == M.CAUSAL]
+        self.assertTrue(und_causal)
+        for row in und_causal:
+            src = ds[row["item_id"]]
+            self.assertEqual(row["end"], src["from"] if src["label"] == M.CAUSAL else src["to"])
+        # flipped orientation on the same records: every undirected causal confirm is wrong
+        flipped = []
+        for p in self._preds(oracle=True):
+            r = ds[p["item_id"]]
+            if r["undirected"]:
+                p = dict(p, orientation={r["to"] if k == r["from"] else r["from"] if k == r["to"] else k: v
+                                         for k, v in p["orientation"].items()})
+            flipped.append(p)
+        s2, _ = H.evaluate(ds, flipped)
+        self.assertEqual(s2["groups"][0]["tier1"]["n_wrong_orientation"], len(und_causal))
+        s3, _ = H.evaluate(ds, self._preds(oracle=False))
+        self.assertEqual(s3["groups"][0]["tier1"]["accuracy"], 0.0)
+
+    def test_scenario_keys_drive_hierarchical_bootstrap(self):
+        ds = H.load_dataset(self.t1)
+        _, items = H.evaluate(ds, self._preds(oracle=True))
+        d = S.HierarchicalDesign([r["seed"] for r in items], [r["scenario"] for r in items])
+        self.assertEqual(len(d.scenarios), len({r["scenario"] for r in self.raw}))
+        correct = np.array([r["correct"] for r in items], dtype=float)
+        b = S.bootstrap(lambda i: correct[i].mean(), d, n_resamples=50)
+        self.assertEqual(b.observed, 1.0)
+
+    def test_tier0_records_and_snapshots(self):
+        ds = H.load_dataset(self.t0)
+        self.assertTrue(all(r["tier0"]["settled"] for r in ds.values()))
+        with self.assertRaises(H.DataError):
+            H.evaluate(ds, [{"item_id": k, "model_id": "m", "seed": 0, "p_causal": 0.9} for k in ds])
+        ladder = [{"item_id": k, "model_id": "lad", "seed": 0, "ladder_action": r["tier0"]["action"],
+                   "tier_reached": 0} for k, r in ds.items()]
+        s, _ = H.evaluate(ds, ladder)
+        self.assertEqual(s["groups"][0]["ladder"]["n"], len(ds))
+        # every record's snapshot is present where the harness looks by default
+        for p in self.t1 + self.t0:
+            for r in H.read_jsonl(p):
+                self.assertTrue(os.path.isfile(os.path.join(FIXTURE, "snapshots", r["snapshot_id"] + ".json")))
+        # tier-2 review on a real record resolves the snapshot next to tier1/
+        fake = G.FakeGate(lambda a, path: os.path.isfile(path))
+        ds1 = H.load_dataset(self.t1)
+        k = next(iter(ds1))
+        s, _ = H.evaluate(ds1, [{"item_id": k, "model_id": "m", "seed": 0, "tier": 2, "p_causal": 0.5,
+                                 "answer": {}}], gate=fake)
+        self.assertEqual(s["groups"][0]["tier2_review"]["actions"], {"undecided": 1})
+        self.assertEqual(s["groups"][0]["tier2_review"]["gate_pass_rate"], 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

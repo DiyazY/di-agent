@@ -1,0 +1,4 @@
+{"owner":"node-a","inc":7,"seq":8,"revision":8,"at":"2026-11-30T10:00:08Z","kind":"decision","target":"cpu_utilization","actor":"agent","decision":{"id":"review-7.6-c8","at":"2026-11-30T10:00:08Z","revision":8,"kind":"review"},"digest":"08e0fdd8ef307b2ab6b31b9ec9cdb485daf7a238af7f9b809d27c75fbac37cb8"}
+{"owner":"node-a","inc":7,"seq":9,"revision":9,"at":"2026-11-30T10:00:09Z","kind":"observe","target":"cpu_utilization","actor":"agent","digest":"8845194d33cbe642b17a9384f7f9fb198ce224727770f61e374729be0a92177f"}
+{"owner":"node-a","inc":7,"seq":10,"revision":10,"at":"2026-11-30T10:00:10Z","kind":"observe","target":"cpu_utilization","actor":"agent","digest":"9ac5dfb8ca0d88fc68eea37d85ca91154a89a981777a652b7ed792f77c6eb580"}
+{"owner":"node-a","inc":7,"seq":11,"revi

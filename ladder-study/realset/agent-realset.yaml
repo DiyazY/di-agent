@@ -1,0 +1,41 @@
+# Real held-out set (ladder study, Task 0.10): the agent as the master run ran it
+# (poc/casestudy/agent-autonomous.yaml), rules only, with relief OFF, so nothing the
+# agent does changes a planted workload while it is being measured. Review decides by
+# the pinned tier-0 rules alone; tier 1 is the capture backend (pkg/autonomy/capture.go),
+# which evaluates no model and always abstains, so every candidate the rules do not
+# settle is left undecided, as labelgen's abstaining tier 1 leaves it, and the map
+# evolves as in the simulated export. It records what a model would have been given:
+# each review's rendering and one exact map snapshot per review cycle, under
+# capture_dir (index.jsonl, snapshots/<id>.json), which collect.sh copies into the
+# session directory and labelgen export-live reads. No model runs on the node.
+#
+# collect.sh reads capture_dir and the rules from this file (keep them in flow style on
+# one line each). capture_max_bytes: a snapshot of a case-study-sized map is ~0.5 MB and
+# there is at most one per review cycle (1 min), so a 134-min session writes ~70-150 MB;
+# 512 MiB leaves margin on NVMe; on an SD card collect.sh runs the agent with a copy of
+# this spec capped at 256 MiB (schedule.md §2.2), inside the session budget
+# (validate.py SD_TOTAL_WRITE_WARN_MB). Past the cap cycles lose their snapshot (a
+# warning, not an invalid session).
+node: { addr: "0.0.0.0:9090" }
+sources:
+  interval: 5s
+  collectors:
+    - name: cgroup
+      type: cgroup
+      # The host-clock role's realset-host-*.service units are deliberately NOT listed: they
+      # are the hidden host-level load (schedule.md §3), invisible to the agent as subjects.
+      config: { units: [di-agent.service, k0scontroller.service, containerd.service, netdata.service] }
+    - name: netdata
+      type: netdata
+      config: { url: http://localhost:19999, collapse: false }
+runtime: { kind: kubernetes, kubeconfig: /var/lib/k0s/pki/admin.conf }
+loops:
+  review:
+    level: full
+    rules: [composition, persistent-correlation]
+    decision: { backend: capture, capture_dir: /var/lib/di-agent/capture, capture_max_bytes: 536870912 }
+    reasoning: { backend: none }
+  relief: { enabled: false }
+persist:
+  file: /var/lib/di-agent/state.json
+domain: { path: none }

@@ -1,0 +1,118 @@
+{
+  "name": "s-5c0a7e11d2",
+  "family": "linear",
+  "seed": 11,
+  "tick_seconds": 10,
+  "duration_seconds": 3600,
+  "noise": 0.01,
+  "node": {
+    "cpu_utilization": {
+      "coupling": "sum",
+      "base": 0.05,
+      "of": "cpu_utilization",
+      "mechanism": "total"
+    },
+    "cpu_pressure_ratio": {
+      "coupling": "logistic",
+      "of": "cpu_utilization",
+      "theta": 0.6,
+      "k": 0.3,
+      "mechanism": "pod_obvious"
+    }
+  },
+  "subjects": [
+    {
+      "id": "pod:cache-1a",
+      "arrive": 0,
+      "properties": {
+        "cpu_utilization": {
+          "pattern": "sine",
+          "min": 0.05,
+          "max": 0.45,
+          "period": 600
+        },
+        "network_rx_bps": {
+          "pattern": "sine",
+          "min": 0.02,
+          "max": 0.2,
+          "period": 600
+        }
+      }
+    },
+    {
+      "id": "pod:api-2b",
+      "arrive": 0,
+      "properties": {
+        "cpu_utilization": {
+          "coupling": "sum",
+          "inputs": [
+            "cpu_utilization@pod:cache-1a"
+          ],
+          "base": 0.3,
+          "gain": -0.4,
+          "mechanism": "contention"
+        },
+        "cpu_contention_ratio": {
+          "coupling": "logistic",
+          "inputs": [
+            "cpu_utilization@pod:cache-1a"
+          ],
+          "base": 0.02,
+          "theta": 0.55,
+          "k": 0.25,
+          "mechanism": "contention"
+        }
+      }
+    },
+    {
+      "id": "pod:batch-3c",
+      "arrive": 0,
+      "properties": {
+        "cpu_contention_ratio": {
+          "pattern": "sine",
+          "min": 0.1,
+          "max": 0.3,
+          "period": 540
+        }
+      }
+    },
+    {
+      "id": "ext:tenant-4d",
+      "hidden": true,
+      "arrive": 0,
+      "properties": {
+        "ext_cpu": {
+          "pattern": "sine",
+          "min": 0.05,
+          "max": 0.3,
+          "period": 760
+        }
+      }
+    },
+    {
+      "id": "pod:worker-5e",
+      "arrive": 0,
+      "properties": {
+        "cpu_contention_ratio": {
+          "coupling": "logistic",
+          "inputs": [
+            "ext_cpu@ext:tenant-4d"
+          ],
+          "base": 0.02,
+          "theta": 0.4,
+          "k": 0.25,
+          "mechanism": "hidden_other"
+        },
+        "cpu_utilization": {
+          "coupling": "sum",
+          "inputs": [
+            "ext_cpu@ext:tenant-4d"
+          ],
+          "base": 0.2,
+          "gain": -0.3,
+          "mechanism": "hidden_other"
+        }
+      }
+    }
+  ]
+}

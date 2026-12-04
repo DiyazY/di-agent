@@ -1,0 +1,5 @@
+{
+ "export_live": false,
+ "validate": false,
+ "why": "a complete line whose digest does not verify"
+}

@@ -1,0 +1,145 @@
+# eval — evaluation harness
+
+Scores model predictions against `labelgen` dataset records. Every metric is the one pre-registered in the study plan (`small-models-review-ladder-plan.md`, sections *Labels*, *Primary metrics*, *Falsification thresholds*). The decision semantics follow `semantic-map/go/pkg/autonomy` (`autonomy.go`, `logprobs.go`).
+
+Run manifests and local MLflow tracking are documented in [`../track/README.md`](../track/README.md).
+
+```sh
+python3 -m venv ladder-study/.venv
+ladder-study/.venv/bin/pip install -r ladder-study/requirements.txt
+ladder-study/.venv/bin/python -m unittest discover ladder-study/eval
+
+ladder-study/.venv/bin/python ladder-study/eval/harness.py \
+  --dataset ladder-study/data/split/tier1/val.jsonl \
+  --predictions runs/gbt-seed0.jsonl \
+  --out results/gbt-seed0.json [--items-out results/gbt-seed0.items.jsonl] \
+  [--snapshots ladder-study/data/snapshots] [--gate-bin path/to/labelgen] [--level full] [--allow-heldout] \
+  [--reweight '{"pod_node_same": 0.4, "pod_pod_same": 0.3, ...}' | --reweight weights.json] [--reweight-by h1_stratum|stratum] \
+  [--name-cells results/name_cells.json] \
+  [--no-require-transcript] [--no-redact]
+```
+
+Metrics are reported per `(model_id, technique, seed)`, overall, per structural `h1_stratum` and per descriptive `stratum`. `--items-out` writes one scored row per item. Those rows are the input to the bootstraps in `stats.py`.
+
+**Held-out rule.** Until pre-registration (plan Task 0.11) the harness refuses, with exit code 2, any dataset file with a path component starting with `real`, any record with `source: "real"`, and any evaluated item whose family is `saturation` or `twin`. `--allow-heldout` lifts the refusal. Pass it only after the freeze.
+
+## Files
+
+| File | Holds |
+|---|---|
+| `metrics.py` | P(causal) and option mass, forced choice with orientation, macro-F1, ECE (15 equal-mass bins), Brier, grounded-correct, Explain tolerance, the correct-outcome table as data, utility, escalation rate, a mirror of `Reviewer.choose` and `Level.permits` |
+| `stats.py` | bootstrap engine with IID (paired), clustered (sessions → configurations) and hierarchical (seeds × scenarios, crossed) designs; one-sided percentile and basic bounds; percentile and re-centred p-values for "difference > margin", "difference < margin" and non-inferiority; seed-level paired t-interval with variance components; best-model selection inside the resample or on validation; Kendall τ-b with a one-sided permutation test; Holm |
+| `gate.py` | `gate_check(answer, snapshot_path, task=, candidate=, require=, transcript=, redact=)` → `GateResult(passed, violations)` by calling `labelgen gate -snapshot <path>` with the matching flags (answer JSON on stdin, `{"passed": bool, "violations": [...]}` on stdout, exit 0 either way). Raises `GateUnavailable` when the binary is missing. `FakeGate` is for tests. |
+| `harness.py` | join, score, aggregate, CLI; `grounded_reward(pred, rec, gate)`, the RL reward of one tier-2 episode |
+| `SCHEMA.md` | dataset, prediction and items-out record schemas |
+| `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
+| `name_cells.py` | metric-name cells and the mixed-name-cell file, from the training split only (`--name-cells`) |
+| `testdata/labelgen/` | real labelgen records and snapshots for the integration tests |
+
+## Definitions
+
+- **Option mass** is di-agent's `Verdict.OptionMass`: the share of the model's first-token probability on the option letters, summed before normalisation. For an undirected candidate it is the minimum over the action and orientation questions. Give either raw letter probabilities (`p_confirm/p_reject/p_defer` with no `option_mass`, plus `orientation_mass` if undirected), or `Verdict.Actions` together with `option_mass`. `option_mass: 0` means the backend answers over the options by construction, and no check applies. A mass below `MIN_OPTION_MASS = 0.5` makes the item a wrong answer.
+- **P(causal)** = P(confirm) / (P(confirm) + P(reject)). If both are 0 the value is undefined: the item is wrong for the forced choice and enters calibration at 0.5. `decision_share` = (P(confirm)+P(reject)) / total is reported. Classical models give `p_causal` directly.
+- **Macro-F1** is the mean of the two class F1s. It is undefined (NaN, written as `null` in the summary) when the truth holds a single class.
+- **Forced choice:** confirm iff P(causal) ≥ 0.5. The truth is positive iff the candidate is causal; an undirected candidate takes the higher-precedence label of its two orders. An undirected confirm asserts the order running from the orientation argmax. di-agent's `argmax` sorts keys, and the first strict maximum wins. The confirm is correct iff that ordered pair is causal. An argmax of `unclear`, or no orientation at all, makes the confirm wrong. Classical models have no orientation of their own. They can pass a deterministic `orientation` (the chosen end id as a string, e.g. from a separate classifier). Without one, every undirected confirm they make is scored wrong (`n_undirected_confirm_without_orientation`). A wrong item goes in the confusion cell opposite its truth.
+- **ECE:** 15 equal-mass bins whose edges are value quantiles, and ties are never split.
+  - Sort the N values s₁ ≤ … ≤ s_N. The edges are e_k = s_⌈kN/15⌉, k = 1..14.
+  - Bin b holds the items with e_{b−1} < p ≤ e_b. An item equal to an edge goes to the lower bin, so items sharing a value always share a bin.
+  - The bins depend only on the multiset of values, so permuting the input never changes ECE. With distinct values the bin sizes differ by at most 1. Ties make bins unequal, and coinciding edges leave empty bins, which are dropped (all values equal gives one bin).
+  - ECE = Σ (n_b/N)·|ȳ_b − p̄_b|.
+- **Tier-2 review decision:** the gated answer's `suggested_action`, with its `from` for an undirected confirm (a directed confirm runs from the candidate's `from`), scored under the correct-outcome table: a confirm is correct iff the pair it asserts is causal, a reject iff the candidate is not causal, a defer (or a missing or unknown action) never. The p-fields are optional for tier 2 and only reported (`brier`, `n_with_probabilities`); they decide nothing, so the decision scored is the one whose citations the gate checked.
+- **Grounded-correct (tier 2):** the gate passed **and** the decision is correct. For Explain: the gate passed **and** |answer − truth| ≤ tolerance (exact equality for non-numeric answers). `tier2_review` and `tier2_explain` are reported apart; `tier2_pooled` weighs them by the fixed `TIER2_POOL_WEIGHTS` (½, ½), so it does not move with the task mix. Which figure is the H2 endpoint is a pre-registration decision.
+- **Majority baseline (tier 2):** what a constant answer would score per task type: for review, the best of a constant reject, confirm from the `from` end and confirm from the `to` end (`majority_baseline.by_decision`); for Explain, per template the share of its most common answer (numbers to three decimals) and their item-weighted mean. A constant policy cannot pass the gate, so this is the floor a model's decision or answer accuracy has to clear, not a grounded-correct rate.
+- **Utility:** +1 correct, −1 wrong, −0.3 defer/undecided, from `metrics.OUTCOME_TABLE`. A confirm is judged on the ordered pair it asserts. Under `--level`, an action the level does not permit counts as undecided.
+- **Escalation rate:** the share of ladder candidates with `tier_reached = 2`.
+
+## The gate: what it checks and what it cannot
+
+The tier-2 reasoner has no validator of its own (`autonomy.Chat` keeps its analysis as
+free text for the decision model). The gate is the Explain layer's deterministic
+citation validator, `explain.Validate`, applied to the citations a tier-2 answer
+carries, against the map rebuilt from the review moment's snapshot (the same rebuilt
+map `labelgen tools` serves), plus the rules below. Answer forms are in `SCHEMA.md`.
+
+The validator checks, per citation: that the id exists as its kind (property in the
+state model; edge, proposition, construct, peer); for an edge, which relationship is
+meant — by label, and by `from`/`to` whenever the label is shared (every discovered
+relationship is labelled `discovered`, every association `association`), which the
+citation must then give; a property's `value` and `confidence`, an edge's `ema_weight`,
+`established`, `effective`, `confidence` and `n_observations`, and a proposition's
+`effective`, each within 1e-3 of the map (absolute) — a cited 0 included, an omitted
+field not; that a retired relationship is cited with `deprecated: true` and a retired
+property not at all (as current state); that every `Pn` named in the analysis (review)
+or answer text (Explain) is cited; and a proposal's shape.
+
+The harness calls `labelgen gate` with the task's form (`-task`), the review's candidate
+(`-candidate`), the task's `gate_require` (`-require`, `-require-edge`), the episode's
+transcript (`-transcript`, `--require-transcript`, default on) and `-redact`, which adds:
+
+- **grounded:** at least one property or edge citation that states a number; a citation
+  that names an element and states nothing can be wrong only about its existence;
+- **required:** both ends of a review's candidate, and the element an Explain question
+  asks about, cited with their value (an edge with its ends and a number); the
+  validator then checks the number, so a required element passes only when the answer
+  states what the map holds;
+- **form:** a review answer's `suggested_action` is confirm, reject or defer and it has
+  no `answer`/`value`; an Explain answer has a `value` and no `analysis`,
+  `suggested_action` or `from` (so the proposition rule reads the text it should);
+- **decision:** an undirected confirm's `from` is one of the candidate's ends, a directed
+  confirm's is its `from` or empty — and the harness scores this decision, not separate
+  probability fields;
+- **tool use:** every cited element and every number cited for it appears in a response
+  of the episode's tool calls, which the gate replays against the snapshot itself (a
+  recorded response that differs is refused). A review rendering shows both ends'
+  values, so without this rule an answer copied from the prompt passes every other
+  rule having called nothing. A prediction without a `transcript` is an episode that
+  called nothing. The gate compares cited numbers with tool responses within
+  max(1e-3, 1e-3·|x|) (observation counts exactly); the validator's own 1e-3 absolute
+  against the map is unchanged and also applies;
+- no event citations (the validator only parses their timestamp).
+
+**Violations must never be fed back to a model** being trained or evaluated, redacted or
+not: they name what is wrong and can hand it the answer. The harness never writes them
+to its outputs; `-redact` (default here) keeps the map's values out of them for logs.
+
+It cannot check: numbers in the free text (only structured citations); whether the
+citations support the action beyond the required ends; and whether the action,
+orientation or Explain value is right — the harness scores those against the labels and
+`explain_truth`.
+
+## Record schemas
+
+The record schemas are in [`SCHEMA.md`](SCHEMA.md): dataset record, prediction record and items-out record. labelgen's record is canonical. Predictions join on the dataset `id` (`<scenario key>/<candidate_id>`; `candidate_id` alone is not unique). Orientation keys are the record's `from`/`to` property ids. The dataset `seed` is the scenario seed (`scenario_seed` in items-out), kept apart from the prediction's model `seed`. `scenario` is the scenario unit for the hierarchical bootstrap. A record is tier-0 settled iff `tier0.settled`. `gen/split.py` makes the train/val/test files from a labelgen output directory.
+
+`testdata/labelgen/` is 28 tier-1 and 3 tier-0 records copied from real labelgen output of the realistic-name generator (training families only: the first scenarios of churn, confounded, lagged and linear at seeds 1000+ in `semantic-map/go/cmd/labelgen/testdata/scenarios`, seven tier-1 records per family taken round-robin over strata; including undirected pairs causal one way, candidate ids repeated across scenarios and seven strata), with their snapshots (re-exported in the current format, with the `ontology` block the tool server and the gate read). The records gained `h1_stratum` (2026-11-30), taken from a fresh export of the same scenarios, which reproduced every other field unchanged. `TestLabelgenFixture` runs `harness.evaluate` on them; `test_labelgen_integration.py` runs the real gate, the tool server and the tier-2 tasks on them.
+
+**Strata.** Every summary group reports its metrics per `h1_stratum` — the structural stratum labelgen writes from the candidate's ids alone (end kinds; same vs cross resource; `identity` for free/idle accounting pairs), identical for simulated and real records, flagged `single_class` where the evaluated items hold one class — and per descriptive `stratum` (mechanism- and label-defined; SCHEMA.md gives both definitions). `--reweight '<json>'` adds overall metrics reweighted to a target `h1_stratum` mix (`--reweight-by stratum` for the descriptive one) next to the generated mix's, so a different case mix (say on the real testbed) does not masquerade as a ranking change. `--name-cells` (`name_cells.py --split train --split-report <split.json> --train <training split> [--min-minority N] --out <file>`: training data only, every record's scenario checked against `gen/split.py`'s assignment) marks each item `name_cell_mixed` — its metric-name pair occurs with both classes in training (the less frequent with at least N records, default 1) — and reports the mixed-name-cell subset, where names alone cannot decide.
+
+## Interval and test options (chosen at pre-registration)
+
+`stats.py` exposes these alternatives side by side. The plan fixes one of each before any Stage-1 result exists.
+
+- **Percentile vs basic bounds.** A `BootstrapResult` has a two-sided percentile CI (`ci_low`/`ci_high`). It also has one-sided bounds at a chosen level that match the one-sided tests:
+  - `lower_bound(level)` / `upper_bound(level)` are percentile bounds. `lower_bound(1−α) > m` iff the percentile `p_greater(m) ≤ α`.
+  - `basic_lower_bound` / `basic_upper_bound` are pivotal bounds, `2·observed − quantile`. They match the re-centred p-values.
+- **Percentile vs re-centred p-values.**
+  - `method="percentile"` (default): the share of resamples on the null side of the margin, `(1 + #{samples ≤ m}) / (1 + B)` for "difference > m".
+  - `method="recentred"`: the bootstrap distribution is shifted to sit on the margin (`samples − observed + m`) and compared with the observed value.
+  - Both are available on `p_value_greater`, `p_value_less` and `noninferiority_p`, and on the `BootstrapResult` methods.
+- **Crossed bootstrap vs seed-level t-interval.** The crossed seeds × scenarios bootstrap under-covers when between-seed variance dominates: 0.85 at 5 seeds, 0.73 at 3 in the review's simulation.
+  - `seed_t_interval(metric, a, b, seeds)` computes the metric difference per seed, paired by seed, and gives a t-interval with df = n_seeds − 1. It also offers one-sided t-tests, `lower_bound`/`upper_bound`, and the variance components:
+    - `between_seed_var`: the variance of the per-seed differences;
+    - `within_seed_var`: the item-sampling variance of one seed's difference, from an IID item bootstrap within each seed;
+    - `seed_component_var` = max(0, between − within).
+  - The test suite checks that its coverage stays within [0.90, 0.99] at 3 and 5 seeds in a seed-dominated simulation.
+- **NaN resamples.** `macro_f1` is NaN when `y_true` holds a single class. `bootstrap` drops NaN resamples and reports `n_nan_dropped`. It raises if more than `max_nan_fraction` (default 1%) are NaN.
+
+## Best-model selection (H1, H3)
+
+"Best LLM vs reference" contrasts must not pick the winner on the same data they then test it on.
+
+- `best_vs_reference(metric, candidates, reference, design, select_metric=None, maximize=True)` redoes the argmax over the candidate models inside every resample. `selection_counts` says how often each model won. Use `select_metric` to pick on one metric and compare on another: H1's ΔECE picks the best LLM on macro-F1 and compares its ECE.
+  - The maximum over resampled candidates is inflated (`bias` > 0). Read this result with the basic bounds or the re-centred p-values, which subtract that inflation. The percentile bounds would add it, and the test suite shows they give the most false positives.
+  - At exact ties among the best models no bootstrap of a maximum is exact.
+- `best_vs_reference_validated(metric, val_candidates, test_candidates, test_reference)` selects once on a separate validation set, fixes the model, and runs an ordinary paired bootstrap on test. Selection and evaluation use disjoint data.
+- For H3, which takes two argmaxes (best tier-2 LLM, best tier-1 LLM), write a statistic that calls `select_best` for each and pass it to `bootstrap`. `TestBestModelSelection.test_h3_style_two_argmaxes` shows how.

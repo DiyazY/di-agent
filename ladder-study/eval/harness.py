@@ -1,0 +1,625 @@
+"""Evaluation harness: predictions JSONL + labelgen dataset JSONL -> JSON summary.
+
+    python ladder-study/eval/harness.py --dataset data/tier1/val.jsonl \
+        --predictions runs/gbt.jsonl --out results/gbt.json [--items-out items.jsonl] \
+        [--reweight '{"pod_node_same": 0.4, "pod_pod_same": 0.3, ...}' | --reweight weights.json] \
+        [--name-cells results/name_cells.json]
+
+Metrics are computed per (model_id, technique, seed), overall, per structural stratum
+(labelgen's ``h1_stratum``: the kinds of the candidate's ends and whether their metrics
+measure one resource, label-blind and the same for simulated and real records; a
+stratum whose evaluated tier-1 items are all of one class is flagged ``single_class``,
+its macro-F1 undefined) and per descriptive stratum (labelgen's mechanism/label-defined
+``stratum``). ``--reweight`` adds overall metrics reweighted to a target mix of
+``h1_stratum`` (``--reweight-by stratum`` for the descriptive one) next to those of the
+generated mix. ``--name-cells`` (name_cells.py, computed from the training split only)
+marks each item ``name_cell_mixed`` -- its metric-name pair occurs with both classes in
+training -- and adds metrics on the mixed and unmixed subsets. The dataset, prediction
+and items-out record schemas are in SCHEMA.md (labelgen's record is canonical:
+predictions join on the dataset ``id``); README.md gives the plan section each
+metric comes from.
+
+Tier 2. A review task is scored from its gated answer: the answer's
+``suggested_action`` and, for an undirected confirm, its ``from`` (the decision the
+gate checked), under the correct-outcome table -- a confirm is correct when the pair it
+asserts is causal, a reject when the candidate is not, a defer never. ``p_confirm`` /
+``p_reject`` / ``p_defer`` are optional there and only reported (calibration). The
+gate is called with the task's form, candidate and ``gate_require``, redacted, and --
+by default, ``--require-transcript`` -- with the episode's tool calls (the
+prediction's ``transcript``): an answer whose citations no tool response of the
+episode showed fails, which is what makes the rendering's values uncopyable. The
+summary reports ``tier2_review`` and ``tier2_explain`` apart, each with the
+majority-class baseline a constant answer per task type would score, and a
+fixed-weight pooled figure (``TIER2_POOL_WEIGHTS``) that does not move with the task
+mix. Violations are never written to the outputs: they must not reach a model.
+
+Held-out rule (plan, Task 0.11): until pre-registration no model is evaluated on
+the ``saturation`` or ``twin`` families or on the real set. The harness refuses,
+with a hard error, any dataset file under a path component starting with
+``real`` or any record with ``source == "real"``, and any evaluated item whose
+family is held out -- unless ``--allow-heldout`` is passed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import statistics
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Callable, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import metrics as M  # noqa: E402
+import name_cells as NC  # noqa: E402
+from gate import GateResult, GateUnavailable, LabelgenGate  # noqa: E402
+
+HELDOUT_FAMILIES = frozenset({"saturation", "twin"})
+
+# The pooled tier-2 figure weighs review and Explain by these fixed shares, so it does
+# not move with the task mix. Which figure is the H2 endpoint is a pre-registration
+# decision, not this harness's.
+TIER2_POOL_WEIGHTS = {"review": 0.5, "explain": 0.5}
+REVIEW_ACTIONS = (M.CONFIRM, M.REJECT, M.DEFER)
+
+
+class HeldOutError(RuntimeError):
+    """Evaluation on held-out data before pre-registration."""
+
+
+class DataError(ValueError):
+    pass
+
+
+# --- loading -------------------------------------------------------------------
+
+def read_jsonl(path: str) -> list[dict]:
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                raise DataError(f"{path}:{n}: not JSON: {e}") from e
+    return out
+
+
+def is_real_file(path: str) -> bool:
+    parts = list(Path(path).parts) + list(Path(path).resolve().parts)
+    return any(p.lower().startswith("real") for p in parts)
+
+
+REQUIRED_FIELDS = ("id", "candidate_id", "scenario", "family", "seed", "from", "to", "undirected", "label",
+                   "tier0")
+
+
+def item_key(rec: dict) -> str:
+    """The join key: labelgen's ``id`` (``<scenario key>/<candidate_id>``).
+    ``candidate_id`` is *not* a key -- the same pair recurs across scenarios."""
+    k = rec.get("id")
+    if k is None or k == "":
+        raise DataError(f"dataset record has no id (labelgen schema, see SCHEMA.md): "
+                        f"{ {f: rec.get(f) for f in ('candidate_id', 'scenario', 'family')} }")
+    return str(k)
+
+
+def _check_record(rec: dict, path: str) -> None:
+    missing = [f for f in REQUIRED_FIELDS if f not in rec]
+    if missing:
+        raise DataError(f"{path}: record {rec.get('id')!r} lacks {missing} (labelgen schema, see SCHEMA.md)")
+    if not isinstance(rec["tier0"], dict) or not isinstance(rec["tier0"].get("settled"), bool):
+        raise DataError(f"{path}: record {rec['id']!r}: tier0 must be an object with a boolean 'settled'")
+    if rec["undirected"] and "label_reverse" not in rec:
+        raise DataError(f"{path}: undirected record {rec['id']!r} has no label_reverse")
+
+
+def load_dataset(paths: list[str], allow_heldout: bool = False) -> dict[str, dict]:
+    ds: dict[str, dict] = {}
+    for p in paths:
+        if is_real_file(p) and not allow_heldout:
+            raise HeldOutError(f"{p} is a real-set file; the real set is untouched before pre-registration "
+                               "(plan Task 0.11). Pass --allow-heldout only after the freeze.")
+        for rec in read_jsonl(p):
+            if rec.get("source") == "real" and not allow_heldout:
+                raise HeldOutError(f"{p} holds real-set records (source=real); refused before pre-registration")
+            k = item_key(rec)
+            _check_record(rec, p)
+            if k in ds:
+                raise DataError(f"duplicate dataset item {k!r} ({p})")
+            rec = dict(rec, _file=p)
+            ds[k] = rec
+    return ds
+
+
+# --- scoring one item ------------------------------------------------------------
+
+def _tier0(rec: dict) -> Optional[str]:
+    """The tier-0 action if the pinned rules settled the candidate (labelgen
+    ``tier0: {settled, rule, action, why}``; action is confirm or associate)."""
+    t0 = rec.get("tier0") or {}
+    if not t0.get("settled"):
+        return None
+    action = t0.get("action")
+    if action not in (M.CONFIRM, M.ASSOCIATE):
+        raise DataError(f"{rec['id']}: tier0 settled with unknown action {action!r}")
+    return action
+
+
+def _prob(pred: dict, undirected: bool) -> M.CausalProb:
+    if "p_causal" in pred and pred.get("p_confirm") is None:
+        pc = float(pred["p_causal"])
+        if not 0 <= pc <= 1:
+            raise DataError(f"p_causal out of [0,1] for {pred.get('item_id')}")
+        return M.CausalProb(pc, 1.0, 1.0, False, True)
+    try:
+        return M.p_causal(float(pred["p_confirm"]), float(pred["p_reject"]), float(pred["p_defer"]),
+                          option_mass=pred.get("option_mass"),
+                          orientation_mass=pred.get("orientation_mass") if undirected else None)
+    except KeyError as e:
+        raise DataError(f"prediction {pred.get('item_id')} has neither p_causal nor p_confirm/p_reject/p_defer") from e
+
+
+def _labels(rec: dict) -> tuple[str, Optional[str], bool]:
+    undirected = bool(rec["undirected"])
+    label, rev = rec["label"], rec.get("label_reverse") if undirected else None
+    for lab in (label, rev) if undirected else (label,):
+        if lab not in M.PRECEDENCE:
+            raise DataError(f"{rec['id']}: label {lab!r} is not scorable (unlabelled candidates are excluded "
+                            "from evaluation sets; see gen/split.py)")
+    return label, rev, undirected
+
+
+def parse_answer(answer) -> Optional[dict]:
+    """A tier-2 answer as a dict: as given, or decoded from the model's text (a code
+    fence or prose around the object is tolerated, as the gate tolerates it). None when
+    there is no JSON object."""
+    if isinstance(answer, dict):
+        return answer
+    if not isinstance(answer, str):
+        return None
+    i, j = answer.find("{"), answer.rfind("}")
+    if i < 0 or j <= i:
+        return None
+    try:
+        out = json.loads(answer[i:j + 1])
+    except json.JSONDecodeError:
+        return None
+    return out if isinstance(out, dict) else None
+
+
+def answer_key(truth):
+    """An Explain answer as the majority baseline compares it (gen/tier2_tasks.py's
+    answer_key): numbers to three decimals, anything else as is."""
+    return round(truth, 3) if isinstance(truth, float) else truth
+
+
+def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str], level: str,
+               require_transcript: bool = True, redact: bool = True, name_cells: Optional[dict] = None) -> dict:
+    label, rev, undirected = _labels(rec)
+    from_id, to_id = rec["from"], rec["to"]
+    cell = NC.name_cell(from_id, to_id, undirected)
+    row = {"item_id": pred["item_id"], "candidate_id": rec["candidate_id"], "family": rec["family"],
+           "scenario": rec["scenario"], "scenario_seed": rec["seed"],
+           "session": rec.get("session"), "config": rec.get("config"),
+           "label": M.candidate_label(label, rev, undirected), "undirected": undirected,
+           "stratum": rec.get("stratum"), "h1_stratum": rec.get("h1_stratum"), "name_cell": cell,
+           "name_cell_mixed": (cell in name_cells["mixed"]) if name_cells is not None else None,
+           "name_cell_seen": (cell in name_cells["seen"]) if name_cells is not None else None}
+    t0 = _tier0(rec)
+
+    if "ladder_action" in pred:
+        tier = int(pred.get("tier_reached", 0))
+        action = pred["ladder_action"]
+        if t0 is not None and (tier != 0 or action != t0):
+            raise DataError(f"{pred['item_id']}: tier 0 settles this candidate as {t0!r}, but the ladder "
+                            f"record says {action!r} at tier {tier}")
+        eff = M.effective_action(level, tier, action)
+        out = M.ladder_outcome(label, rev, undirected, eff, pred.get("ladder_from"), from_id, to_id)
+        row.update(kind="ladder", action=eff, tier_reached=tier, outcome=out, utility=M.UTILITY_VALUE[out])
+        return row
+
+    tier = int(pred.get("tier", rec.get("tier", 1)))
+    task = rec.get("task", "review")
+    if task == "explain":
+        g = _gate(pred, rec, gate, snapshots, require_transcript, redact)
+        ans = parse_answer(pred.get("answer"))
+        val = ans.get("value") if ans else None
+        ok = M.explain_correct(val, rec["explain_truth"], rec.get("explain_tolerance", 0.0))
+        row.update(kind="explain", template=rec.get("template"), answer_key=answer_key(rec["explain_truth"]),
+                   gate_passed=g.passed, correct=ok, grounded_correct=M.grounded_correct(g.passed, ok))
+        return row
+
+    if t0 is not None:
+        raise DataError(f"{pred['item_id']}: tier 0 settled this candidate ({t0}); it is not in tier-1 or "
+                        "tier-2 sets")
+    if tier not in (1, 2):
+        raise DataError(f"{pred['item_id']}: tier must be 1 or 2, got {tier}")
+    if tier == 2:
+        return _score_tier2_review(pred, rec, row, gate, snapshots, require_transcript, redact)
+    prob = _prob(pred, undirected)
+    orientation = pred.get("orientation")
+    fc = M.forced_choice(prob, label, rev, undirected, orientation, from_id, to_id)
+    row.update(p_causal=prob.p_causal, option_mass=prob.option_mass, decision_share=prob.decision_share,
+               low_mass=prob.low_mass, defined=prob.defined, confirm=fc.confirm, end=fc.end,
+               correct=fc.correct, y_true=fc.y_true, y_pred=fc.y_pred,
+               wrong_orientation=bool(prob.valid and fc.confirm and undirected and not fc.correct and fc.y_true == 1),
+               no_orientation=bool(prob.valid and fc.confirm and undirected and not orientation),
+               kind="tier1")
+    return row
+
+
+def _score_tier2_review(pred, rec, row, gate, snapshots, require_transcript, redact) -> dict:
+    """A tier-2 review scored from its gated answer: the action and, for a confirm, the
+    end it runs from (directed: the candidate's from). The p-fields, if given, are
+    reported for calibration and decide nothing."""
+    label, rev, undirected = _labels(rec)
+    from_id, to_id = rec["from"], rec["to"]
+    g = _gate(pred, rec, gate, snapshots, require_transcript, redact)
+    ans = parse_answer(pred.get("answer")) or {}
+    action = ans.get("suggested_action")
+    if action not in REVIEW_ACTIONS:
+        action = M.UNDECIDED
+    end = None
+    if action == M.CONFIRM:
+        end = ans.get("from") if undirected else from_id
+    outcome = M.ladder_outcome(label, rev, undirected, action, end, from_id, to_id)
+    correct = outcome == M.CORRECT
+    y_true = int(row["label"] == M.CAUSAL)
+    # What each constant decision would have scored here: the majority baseline. A
+    # directed candidate has one confirm, from its from, so "confirm from the to end"
+    # is that confirm there.
+    const = {"reject": M.ladder_outcome(label, rev, undirected, M.REJECT) == M.CORRECT,
+             "confirm_from": M.ladder_outcome(label, rev, undirected, M.CONFIRM, from_id, from_id, to_id) == M.CORRECT}
+    const["confirm_to"] = (M.ladder_outcome(label, rev, undirected, M.CONFIRM, to_id, from_id, to_id) == M.CORRECT
+                           if undirected else const["confirm_from"])
+    row.update(kind="tier2", action=action, end=end, outcome=outcome, confirm=action == M.CONFIRM,
+               correct=correct, y_true=y_true, y_pred=y_true if correct else 1 - y_true, constant_correct=const,
+               gate_passed=g.passed, grounded_correct=M.grounded_correct(g.passed, correct))
+    if any(k in pred for k in ("p_causal", "p_confirm")):
+        prob = _prob(pred, undirected)
+        row.update(p_causal=prob.p_causal, option_mass=prob.option_mass, low_mass=prob.low_mass,
+                   defined=prob.defined)
+    return row
+
+
+def _gate(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str],
+          require_transcript: bool = True, redact: bool = True) -> GateResult:
+    if gate is None:
+        raise DataError("tier-2 items need a gate")
+    if "answer" not in pred:
+        raise DataError(f"tier-2 prediction {pred['item_id']} has no answer payload")
+    sid = rec.get("snapshot_id")
+    if not sid:
+        raise DataError(f"tier-2 item {pred['item_id']} has no snapshot_id")
+    base = snapshots or str(Path(rec["_file"]).resolve().parent.parent / "snapshots")
+    path = os.path.join(base, sid if str(sid).endswith(".json") else f"{sid}.json")
+    task = rec.get("task", "review")
+    transcript = pred.get("transcript")
+    if transcript is None and require_transcript:
+        transcript = []  # no transcript: an episode that called nothing
+    return gate(pred["answer"], path, task=task, candidate=rec["candidate_id"] if task == "review" else None,
+                require=rec.get("gate_require") or (), transcript=transcript, redact=redact)
+
+
+def grounded_reward(pred: dict, rec: dict, gate: Callable, snapshots: Optional[str] = None,
+                    require_transcript: bool = True) -> float:
+    """The RL reward of one tier-2 episode: 1.0 when the item is grounded-correct
+    (redacted gate, transcript required by default), else 0.0. The gate's violations
+    are not returned: they must never be fed back to the model."""
+    row = score_item(pred, rec, gate, snapshots, "full", require_transcript=require_transcript, redact=True)
+    if row["kind"] not in ("tier2", "explain"):
+        raise DataError(f"{pred.get('item_id')}: not a tier-2 item")
+    return 1.0 if row["grounded_correct"] else 0.0
+
+
+# --- aggregation ----------------------------------------------------------------------
+
+def _median(xs):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else None
+
+
+def _finite(x: float) -> Optional[float]:
+    """NaN (e.g. macro-F1 on a single-class group) is written as null."""
+    return x if x is not None and math.isfinite(x) else None
+
+
+NO_STRATUM = "none"  # the strata key of rows whose record has no stratum
+REWEIGHT_KEYS = ("h1_stratum", "stratum")
+
+
+def _stratum(r: dict, key: str = "stratum") -> str:
+    return r.get(key) or NO_STRATUM
+
+
+def _tier1_core(t1: list[dict], w=None) -> dict:
+    """macro-F1, accuracy and Brier of tier-1 rows, under item weights ``w`` if given."""
+    y, yp, p = [r["y_true"] for r in t1], [r["y_pred"] for r in t1], [r["p_causal"] for r in t1]
+    if w is None:
+        return {"macro_f1": _finite(M.macro_f1(y, yp)), "accuracy": sum(r["correct"] for r in t1) / len(t1),
+                "brier": M.brier(p, y)}
+    return {"macro_f1": _finite(M.weighted_macro_f1(y, yp, w)),
+            "accuracy": M.weighted_mean([float(r["correct"]) for r in t1], w),
+            "brier": M.weighted_brier(p, y, w)}
+
+
+def _tier1_block(t1: list[dict]) -> dict:
+    """The tier-1 metrics of a subset, flagged ``single_class`` when its items are all of
+    one class (macro-F1 is then undefined, and the subset cannot test H1)."""
+    npos = sum(r["y_true"] for r in t1)
+    return {"n": len(t1), "n_positive": npos, "single_class": npos in (0, len(t1)), **_tier1_core(t1)}
+
+
+def summarise_strata(rows: list[dict], key: str = "stratum") -> dict:
+    """Per stratum (``key``: ``stratum`` or ``h1_stratum``): the tier-1 metrics and label
+    mix, and the ladder's mean utility."""
+    out: dict = {}
+    for s in sorted({_stratum(r, key) for r in rows}):
+        rs = [r for r in rows if _stratum(r, key) == s]
+        block: dict = {"n": len(rs), "labels": dict(sorted(Counter(r["label"] for r in rs).items()))}
+        t1 = [r for r in rs if r["kind"] == "tier1"]
+        if t1:
+            block["tier1"] = _tier1_block(t1)
+        ld = [r for r in rs if r["kind"] == "ladder"]
+        if ld:
+            block["ladder"] = {"n": len(ld), "utility_mean": statistics.fmean(r["utility"] for r in ld)}
+        out[s] = block
+    return out
+
+
+def summarise_name_cells(rows: list[dict]) -> dict:
+    """Tier-1 metrics on the mixed-name-cell subset (the item's metric-name pair holds both
+    classes in the training split) and on the rest, with the count of items whose cell
+    the training split never held."""
+    t1 = [r for r in rows if r["kind"] == "tier1" and r.get("name_cell_mixed") is not None]
+    out: dict = {"n_unseen_in_training": sum(not r["name_cell_seen"] for r in t1)}
+    for name, flag in (("mixed", True), ("unmixed", False)):
+        rs = [r for r in t1 if r["name_cell_mixed"] is flag]
+        if rs:
+            out[name] = _tier1_block(rs)
+    return out
+
+
+def summarise_reweighted(rows: list[dict], target: dict, key: str = "h1_stratum") -> dict:
+    """Overall tier-1 and ladder metrics with each stratum (``key``) given its ``target``
+    share (metrics.stratum_weights)."""
+    out: dict = {}
+    for kind in ("tier1", "ladder"):
+        rs = [r for r in rows if r["kind"] == kind]
+        if not rs:
+            continue
+        missing = [r["item_id"] for r in rs if not r.get(key)]
+        if missing:
+            raise DataError(f"--reweight needs `{key}` on every record; {len(missing)} have none "
+                            f"(e.g. {missing[:3]}): re-export with a labelgen that writes `{key}`")
+        w, rep = M.stratum_weights([r[key] for r in rs], target)
+        block = {"n": len(rs), "by": key, **rep}
+        if kind == "tier1":
+            block.update(_tier1_core(rs, w))
+        else:
+            block["utility_mean"] = M.weighted_mean([r["utility"] for r in rs], w)
+        out[kind] = block
+    return out
+
+
+def summarise_tier2_review(t2: list[dict]) -> dict:
+    n = len(t2)
+    const = {k: sum(r["constant_correct"].get(k, False) for r in t2) / n
+             for k in ("reject", "confirm_from", "confirm_to")}
+    best = max(const, key=const.get)
+    block = {"n": n, "grounded_correct_rate": sum(r["grounded_correct"] for r in t2) / n,
+             "gate_pass_rate": sum(r["gate_passed"] for r in t2) / n,
+             "decision_accuracy": sum(r["correct"] for r in t2) / n,
+             "actions": dict(sorted(Counter(r["action"] for r in t2).items())),
+             "majority_baseline": {"accuracy": const[best], "decision": best, "by_decision": const}}
+    withp = [r for r in t2 if "p_causal" in r]
+    block["n_with_probabilities"] = len(withp)
+    if withp:
+        block["brier"] = M.brier([r["p_causal"] for r in withp], [r["y_true"] for r in withp])
+        block["n_low_option_mass"] = sum(r["low_mass"] for r in withp)
+    return block
+
+
+def _majority(keys: list) -> tuple[float, object]:
+    top, k = Counter(map(json.dumps, keys)).most_common(1)[0]
+    return k / len(keys), json.loads(top)
+
+
+def summarise_tier2_explain(ex: list[dict]) -> dict:
+    n = len(ex)
+    by_t: dict = {}
+    hits = 0
+    for tpl in sorted({str(r.get("template")) for r in ex}):
+        rs = [r for r in ex if str(r.get("template")) == tpl]
+        share, top = _majority([r["answer_key"] for r in rs])
+        hits += share * len(rs)
+        by_t[tpl] = {"n": len(rs), "grounded_correct_rate": sum(r["grounded_correct"] for r in rs) / len(rs),
+                     "answer_accuracy": sum(r["correct"] for r in rs) / len(rs),
+                     "majority_baseline": {"accuracy": share, "answer": top}}
+    return {"n": n, "grounded_correct_rate": sum(r["grounded_correct"] for r in ex) / n,
+            "gate_pass_rate": sum(r["gate_passed"] for r in ex) / n,
+            "answer_accuracy": sum(r["correct"] for r in ex) / n,
+            # The constant answer per template (the template is in the question).
+            "majority_baseline": {"accuracy": hits / n}, "by_template": by_t}
+
+
+def summarise(rows: list[dict], preds: list[dict], level: str, reweight: Optional[dict] = None,
+              reweight_by: str = "h1_stratum") -> dict:
+    out: dict = {"n": len(rows), "families": dict(Counter(r["family"] for r in rows)),
+                 "n_scenarios": len({r["scenario"] for r in rows})}
+    t1 = [r for r in rows if r["kind"] == "tier1"]
+    if t1:
+        y, yp, p = [r["y_true"] for r in t1], [r["y_pred"] for r in t1], [r["p_causal"] for r in t1]
+        out["tier1"] = {
+            "n": len(t1), "n_positive": sum(y), "macro_f1": _finite(M.macro_f1(y, yp)),
+            "ece_15_equal_mass": M.ece(p, y),
+            "brier": M.brier(p, y), "accuracy": sum(r["correct"] for r in t1) / len(t1),
+            "n_low_option_mass": sum(r["low_mass"] for r in t1), "n_undefined": sum(not r["defined"] for r in t1),
+            "n_wrong_orientation": sum(r["wrong_orientation"] for r in t1),
+            "n_undirected_confirm_without_orientation": sum(r["no_orientation"] for r in t1),
+            "mean_option_mass": statistics.fmean(r["option_mass"] for r in t1),
+            "mean_decision_share": statistics.fmean(r["decision_share"] for r in t1),
+        }
+    t2 = [r for r in rows if r["kind"] == "tier2"]
+    if t2:
+        out["tier2_review"] = summarise_tier2_review(t2)
+    ex = [r for r in rows if r["kind"] == "explain"]
+    if ex:
+        out["tier2_explain"] = summarise_tier2_explain(ex)
+    if t2 and ex:
+        w = TIER2_POOL_WEIGHTS
+        out["tier2_pooled"] = {
+            "weights": dict(w), "n_review": len(t2), "n_explain": len(ex),
+            "grounded_correct_rate": (w["review"] * out["tier2_review"]["grounded_correct_rate"]
+                                      + w["explain"] * out["tier2_explain"]["grounded_correct_rate"])
+                                     / (w["review"] + w["explain"])}
+    ld = [r for r in rows if r["kind"] == "ladder"]
+    if ld:
+        out["ladder"] = {
+            "n": len(ld), "level": level, "utility_mean": statistics.fmean(r["utility"] for r in ld),
+            "utility_total": sum(r["utility"] for r in ld),
+            "escalation_rate": M.escalation_rate(r["tier_reached"] for r in ld),
+            "outcomes": dict(Counter(r["outcome"] for r in ld)), "actions": dict(Counter(r["action"] for r in ld)),
+        }
+    out["h1_strata"] = summarise_strata(rows, "h1_stratum")
+    out["strata"] = summarise_strata(rows, "stratum")
+    if any(r.get("name_cell_mixed") is not None for r in rows):
+        out["name_cells"] = summarise_name_cells(rows)
+    if reweight is not None:
+        out["reweighted"] = summarise_reweighted(rows, reweight, reweight_by)
+    out["cost"] = {
+        "median_latency_ms": _median([p.get("latency_ms") for p in preds]),
+        "peak_mem_mb": max((p["peak_mem_mb"] for p in preds if p.get("peak_mem_mb") is not None), default=None),
+        "median_energy_j": _median([p.get("energy_j") for p in preds]),
+    }
+    return out
+
+
+def evaluate(dataset: dict[str, dict], predictions: list[dict], gate: Optional[Callable] = None,
+             snapshots: Optional[str] = None, level: str = "full", allow_heldout: bool = False,
+             reweight: Optional[dict] = None, require_transcript: bool = True,
+             redact: bool = True, reweight_by: str = "h1_stratum",
+             name_cells: Optional[dict] = None) -> tuple[dict, list]:
+    if level not in M.LEVELS:
+        raise DataError(f"unknown level {level!r}")
+    if reweight_by not in REWEIGHT_KEYS:
+        raise DataError(f"--reweight-by must be one of {REWEIGHT_KEYS}, got {reweight_by!r}")
+    joined, seen = [], set()
+    for p in predictions:
+        for f in ("item_id", "model_id", "seed"):
+            if f not in p:
+                raise DataError(f"prediction lacks {f}: {p}")
+        key = (str(p["item_id"]), p["model_id"], p.get("technique"), p["seed"])
+        if key in seen:
+            raise DataError(f"duplicate prediction {key}")
+        seen.add(key)
+        rec = dataset.get(str(p["item_id"]))
+        if rec is None:
+            raise DataError(f"prediction for unknown item {p['item_id']!r}")
+        joined.append((p, rec))
+    # Refuse before computing anything.
+    if not allow_heldout:
+        bad = sorted({str(p["item_id"]) for p, r in joined if r.get("family") in HELDOUT_FAMILIES})
+        if bad:
+            raise HeldOutError(f"{len(bad)} item(s) from held-out families {sorted(HELDOUT_FAMILIES)} "
+                               f"(e.g. {bad[:3]}); refused before pre-registration (plan Task 0.11). "
+                               "Pass --allow-heldout only after the freeze.")
+    groups: dict = defaultdict(lambda: ([], []))
+    items = []
+    for p, rec in joined:
+        row = score_item(p, rec, gate, snapshots, level, require_transcript, redact, name_cells)
+        row.update(model_id=p["model_id"], technique=p.get("technique"), seed=p["seed"])
+        g = groups[(p["model_id"], p.get("technique"), p["seed"])]
+        g[0].append(row)
+        g[1].append(p)
+        items.append(row)
+    summary = {"min_option_mass": M.MIN_OPTION_MASS, "level": level, "thresholds": M.DEFAULT_THRESHOLDS,
+               "allow_heldout": allow_heldout, "require_transcript": require_transcript, "redact": redact,
+               "groups": []}
+    if reweight is not None:
+        summary["reweight_target"] = dict(sorted(reweight.items()))
+        summary["reweight_by"] = reweight_by
+    if name_cells is not None:
+        summary["name_cells"] = {"n_mixed_in_training": len(name_cells["mixed"]),
+                                 "n_cells_in_training": len(name_cells["seen"])}
+    for (model, tech, seed), (rows, preds) in sorted(groups.items(), key=lambda kv: tuple(map(str, kv[0]))):
+        summary["groups"].append({"model_id": model, "technique": tech, "seed": seed,
+                                  **summarise(rows, preds, level, reweight, reweight_by)})
+    return summary, items
+
+
+def load_reweight(arg: str) -> dict:
+    """--reweight: a JSON object {stratum: weight}, inline or in a file."""
+    try:
+        if os.path.isfile(arg):
+            with open(arg, encoding="utf-8") as f:
+                w = json.load(f)
+        else:
+            w = json.loads(arg)
+    except (OSError, json.JSONDecodeError) as e:
+        raise DataError(f"--reweight: neither a readable JSON file nor a JSON object: {e}") from e
+    if not isinstance(w, dict) or not w or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 or not math.isfinite(v)
+            for v in w.values()) or not any(v > 0 for v in w.values()):
+        raise DataError("--reweight: want a JSON object of non-negative finite weights, at least one positive")
+    return {str(k): float(v) for k, v in w.items()}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dataset", action="append", required=True, help="labelgen JSONL (repeatable)")
+    ap.add_argument("--predictions", required=True, help="predictions JSONL")
+    ap.add_argument("--out", required=True, help="summary JSON")
+    ap.add_argument("--items-out", help="optional per-item scored rows (JSONL), input to stats.py bootstraps")
+    ap.add_argument("--snapshots", help="snapshot directory (default: <dataset dir>/../snapshots)")
+    ap.add_argument("--gate-bin", help="labelgen binary for the gate (default: $LABELGEN or labelgen on PATH)")
+    ap.add_argument("--level", default="full", choices=M.LEVELS, help="autonomy level for ladder records")
+    ap.add_argument("--allow-heldout", action="store_true",
+                    help="permit saturation/twin families and the real set (only after pre-registration)")
+    ap.add_argument("--reweight", help="target stratum weights, as a JSON object or a JSON file: adds overall "
+                                       "metrics reweighted to that stratum mix (see SCHEMA.md)")
+    ap.add_argument("--reweight-by", default="h1_stratum", choices=REWEIGHT_KEYS,
+                    help="the record field --reweight's keys name (default: the structural h1_stratum)")
+    ap.add_argument("--name-cells", help="name_cells.py output, computed from the training split only: marks "
+                                         "each item name_cell_mixed and reports the mixed-name-cell subset")
+    ap.add_argument("--require-transcript", action=argparse.BooleanOptionalAction, default=True,
+                    help="tier 2: gate each answer against its episode's tool calls (the prediction's "
+                         "`transcript`); an answer without one fails (default on)")
+    ap.add_argument("--redact", action=argparse.BooleanOptionalAction, default=True,
+                    help="tier 2: keep the map's values out of the gate's violations (default on)")
+    a = ap.parse_args(argv)
+    try:
+        reweight = load_reweight(a.reweight) if a.reweight else None
+        cells = None
+        if a.name_cells:
+            try:
+                cells = NC.load(a.name_cells)
+            except (OSError, ValueError) as e:
+                raise DataError(f"--name-cells: {e}") from e
+        ds = load_dataset(a.dataset, a.allow_heldout)
+        summary, items = evaluate(ds, read_jsonl(a.predictions), LabelgenGate(a.gate_bin), a.snapshots,
+                                  a.level, a.allow_heldout, reweight, a.require_transcript, a.redact,
+                                  a.reweight_by, cells)
+    except (HeldOutError, DataError, GateUnavailable) as e:
+        print(f"harness: {e}", file=sys.stderr)
+        return 2
+    summary.update(dataset=a.dataset, predictions=a.predictions)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, sort_keys=True)
+    if a.items_out:
+        with open(a.items_out, "w", encoding="utf-8") as f:
+            for r in items:
+                f.write(json.dumps(r, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

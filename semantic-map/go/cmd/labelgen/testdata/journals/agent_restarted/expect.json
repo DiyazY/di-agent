@@ -1,0 +1,5 @@
+{
+ "export_live": true,
+ "validate": false,
+ "why": "two incarnations: export-live reads them, the session gate refuses a restart"
+}

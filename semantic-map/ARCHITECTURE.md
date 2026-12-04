@@ -2698,6 +2698,14 @@ and `qwen3.8:27b-nvfp4` (18 GB) as tier 2; the two do not stay resident together
 tier 2 review pays a model load. On an 8 GB node, `tev1:4b` (4.4 GB) as tier 1 with no tier
 2. Nothing is known yet about either decision model's accuracy on candidates like these.
 
+**Capture and labelgen.** The capture backend's moment is the one labelgen snapshots at, its
+abstaining tier 1 is labelgen's, and its snapshot format is labelgen's (`TakeSnapshot` is
+shared), so a captured session is a real system's equivalent of a simulated export. `labelgen
+export-live` rebuilds each record from the review decision in the journal, refusing a journal
+whose sequence numbers do not run unbroken from the session's start, and checks its rendering
+against the captured one; a lost cycle line or a torn index line is a counted gap in the
+capture, not a reason to refuse the session.
+
 | Test | Covers |
 | ---- | ------ |
 | `pkg/autonomy/parts_test.go` | A part registered from outside is built by name; unknown names are refused; `openai-logprobs` normalises over the letters and records the mass; little mass is undecided; a refused `reasoning_effort` is dropped; a reasoner that keeps calling tools is stopped |

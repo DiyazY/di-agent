@@ -10,7 +10,9 @@ spec:
   - name: w
     image: busybox:1.36
     # 65 s holding 400 MB in a memory-backed volume, 66 s with it freed: a 131 s cycle.
-    command: ["sh", "-c", "while true; do dd if=/dev/zero of=/shm/f bs=1M count=400 2>/dev/null; sleep 65; rm -f /shm/f; sleep 66; done"]
+    # Optional (ladder-study/realset; unset = as described): MB, HOLD / FREE, CLOCK_PERIOD /
+    # CLOCK_ON (hold MB while the wall clock mod CLOCK_PERIOD < CLOCK_ON, as the twins).
+    command: ["sh", "-c", "if [ -n \"${CLOCK_PERIOD}\" ]; then while true; do if [ $(( $(date +%s) % ${CLOCK_PERIOD} )) -lt ${CLOCK_ON} ]; then [ -e /shm/f ] || dd if=/dev/zero of=/shm/f bs=1M count=${MB:-400} 2>/dev/null; else rm -f /shm/f; fi; sleep 1; done; else while true; do dd if=/dev/zero of=/shm/f bs=1M count=${MB:-400} 2>/dev/null; sleep ${HOLD:-65}; rm -f /shm/f; sleep ${FREE:-66}; done; fi"]
     resources: { requests: { cpu: 50m, memory: 32Mi }, limits: { cpu: 500m, memory: 600Mi } }
     volumeMounts: [{ name: shm, mountPath: /shm }]
   volumes: [{ name: shm, emptyDir: { medium: Memory, sizeLimit: 450Mi } }]

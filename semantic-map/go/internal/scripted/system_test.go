@@ -147,3 +147,93 @@ func TestSystemScriptSaysWhenTheScenarioIsOver(t *testing.T) {
 		t.Errorf("logged %v; want exactly one line saying the scenario finished", lines)
 	}
 }
+
+// TestCouplingGain: an absent gain is +1 (today's behaviour); −1 makes a sum fall as
+// its subjects rise and a logistic fall as its input rises.
+func TestCouplingGain(t *testing.T) {
+	neg := -1.0
+	half := 0.5
+	sc := scenarioForTest()
+	sc.Node["free"] = Coupling{Coupling: "sum", Base: 0.9, Of: "cpu_utilization", Gain: &neg}
+	sc.Node["half"] = Coupling{Coupling: "sum", Base: 0.1, Of: "cpu_utilization", Gain: &half}
+	sc.Node["headroom"] = Coupling{Coupling: "logistic", Theta: 0.5, K: 0.05, Of: "node_cpu", Gain: &neg}
+	s, err := NewSystemScript("sim", sc, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := s.NodeValues(100, nil) // pod:a's cpu_utilization is 0.3, node_cpu 0.4
+	if !nearf(v["node_cpu"], 0.4) {
+		t.Errorf("node_cpu=%.3f with no gain; want 0.4 (gain +1)", v["node_cpu"])
+	}
+	if !nearf(v["free"], 0.6) || !nearf(v["half"], 0.25) {
+		t.Errorf("free=%.3f half=%.3f; want 0.6 and 0.25", v["free"], v["half"])
+	}
+	if want := 1 / (1 + math.Exp((0.4-0.5)/0.05)); !nearf(v["headroom"], want) {
+		t.Errorf("headroom=%.4f want %.4f", v["headroom"], want)
+	}
+	if !nearf(v["headroom"]+v["pressure"], 1) {
+		t.Errorf("a gain of -1 must mirror the logistic: headroom %.4f + pressure %.4f != 1", v["headroom"], v["pressure"])
+	}
+	up := s.NodeValues(100, map[string]float64{"cpu_utilization@pod:a": 0.5})
+	if !(up["free"] < v["free"] && up["headroom"] < v["headroom"]) {
+		t.Errorf("negative-gain properties must fall as the subject rises: free %.3f→%.3f headroom %.3f→%.3f",
+			v["free"], up["free"], v["headroom"], up["headroom"])
+	}
+	// Labels ignore the sign: a path is causal whatever it is.
+	l := Labels(*sc)
+	wantLabel(t, l, "cpu_utilization@pod:a", "free", LabelCausal)
+	wantLabel(t, l, "cpu_utilization@pod:a", "headroom", LabelCausal)
+	wantLabel(t, l, "node_cpu", "headroom", LabelCausal)
+}
+
+func TestCouplingGainJSON(t *testing.T) {
+	sc, err := loadFrom(t, strings.Replace(minimalScenario, `"of": "node_cpu"}`, `"of": "node_cpu", "gain": -1}`, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := sc.Node["pressure"].GainOrDefault(); g != -1 {
+		t.Errorf("gain=%v; want -1", g)
+	}
+	if g := sc.Node["node_cpu"].GainOrDefault(); g != 1 {
+		t.Errorf("absent gain=%v; want 1", g)
+	}
+}
+
+// TestHiddenSubject: load no collector attributes is never emitted, still counts in
+// the sums over its properties, and drives like any subject in the labels.
+func TestHiddenSubject(t *testing.T) {
+	sc := scenarioForTest()
+	sc.Node["network_latency_ms"] = Coupling{Coupling: "sum", Base: 0.05, Of: "network_latency_ms"}
+	sc.Node["network_loss_ratio"] = Coupling{Coupling: "logistic", Theta: 0.3, K: 0.1, Of: "network_latency_ms"}
+	sc.Subjects = append(sc.Subjects,
+		SubjectSpec{ID: "ext:link", Hidden: true, Properties: map[string]PropertySpec{
+			"network_latency_ms": {Pattern: "sine", Min: 0.1, Max: 0.4, Period: 200}}},
+		SubjectSpec{ID: "host:backup", Hidden: true, Properties: map[string]PropertySpec{
+			"cpu_utilization": {Pattern: "constant", Value: 0.2}}})
+	s, err := NewSystemScript("sim", sc, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, _ := s.Collect()
+	for _, x := range samples {
+		if x.Subject == "ext:link" || x.Subject == "host:backup" {
+			t.Errorf("hidden subject emitted: %+v", x)
+		}
+	}
+	v := s.NodeValues(100, nil)
+	if !nearf(v["node_cpu"], 0.6) {
+		t.Errorf("node_cpu=%.3f; want 0.1 + 0.3 (pod:a) + 0.2 (hidden)", v["node_cpu"])
+	}
+	l := Labels(*sc)
+	for p := range l {
+		if strings.Contains(p.From, "ext:") || strings.Contains(p.To, "ext:") || strings.Contains(p.From, "host:") {
+			t.Errorf("hidden property labelled: %v", p)
+		}
+	}
+	wantLabel(t, l, "cpu_utilization@pod:a", "network_latency_ms", LabelSpurious)
+	wantLabel(t, l, "network_latency_ms", "network_loss_ratio", LabelCausal)
+	wantLabel(t, l, "cpu_utilization@pod:a", "node_cpu", LabelCausal)
+	// node_cpu and network_latency_ms: pod:a's constant-with-departure is a driver of
+	// node_cpu only, the link's sine of latency only; neither path nor shared driver.
+	wantLabel(t, l, "node_cpu", "network_latency_ms", LabelSpurious)
+}
