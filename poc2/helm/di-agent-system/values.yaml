@@ -72,6 +72,7 @@ pontos:
 agent:
   # One agent on each eligible worker; control-plane/master nodes are excluded.
   enabled: true
+  discovery: false
   image:
     repository: di-agent
     tag: ""
