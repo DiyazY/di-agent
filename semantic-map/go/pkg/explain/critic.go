@@ -58,23 +58,29 @@ func buildCriticPrompt(question string, candidate *ExplainResponse, evidence str
 	} else {
 		for _, c := range candidate.Citations {
 			fmt.Fprintf(&b, "- kind=%s id=%s", c.Kind, c.ID)
+			if c.From != "" || c.To != "" {
+				fmt.Fprintf(&b, " from=%s to=%s", c.From, c.To)
+			}
+			if c.Value != nil {
+				fmt.Fprintf(&b, " value=%.4f", *c.Value)
+			}
 			if c.Established != nil {
 				fmt.Fprintf(&b, " established=%.4f", *c.Established)
 			}
 			if c.Effective != nil {
 				fmt.Fprintf(&b, " effective=%.4f", *c.Effective)
 			}
-			if c.EMAWeight != 0 {
-				fmt.Fprintf(&b, " ema=%.4f", c.EMAWeight)
+			if c.EMAWeight != nil {
+				fmt.Fprintf(&b, " ema=%.4f", *c.EMAWeight)
 			}
-			if c.Confidence != 0 {
-				fmt.Fprintf(&b, " confidence=%.4f", c.Confidence)
+			if c.Confidence != nil {
+				fmt.Fprintf(&b, " confidence=%.4f", *c.Confidence)
 			}
-			if c.NObservations != 0 {
-				fmt.Fprintf(&b, " n_obs=%d", c.NObservations)
+			if c.NObservations != nil {
+				fmt.Fprintf(&b, " n_obs=%d", *c.NObservations)
 			}
-			if c.Trust != 0 {
-				fmt.Fprintf(&b, " trust=%.4f", c.Trust)
+			if c.Trust != nil {
+				fmt.Fprintf(&b, " trust=%.4f", *c.Trust)
 			}
 			b.WriteByte('\n')
 		}

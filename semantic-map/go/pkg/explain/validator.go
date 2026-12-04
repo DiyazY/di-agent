@@ -30,8 +30,14 @@ const Epsilon = 1e-3
 //
 // Deterministic checks, in order:
 //  1. Every Citation.ID exists as the right kind (edge/proposition/peer/construct/event).
-//  2. Every numeric field (ema_weight, prior_weight, confidence, n_observations,
-//     trust) that the citation carries matches the live value.
+//     An edge is named by its label (Citation.ID) and, when the label is carried
+//     by more than one relationship, by its ends (Citation.From, .To) as well:
+//     a citation of a shared label without them does not say which relationship
+//     it means and is refused.
+//  2. Every numeric field (value, ema_weight, established, effective, confidence,
+//     n_observations, trust) that the citation carries matches the live value.
+//     Every one is a pointer: present means cited and checked, zero included;
+//     nil means not cited.
 //  3. Deprecated edges are not cited as active evidence (kind == "edge" &&
 //     deprecated=false is required); operators may reference them via
 //     kind == "event".
@@ -48,7 +54,7 @@ func Validate(reader SemanticMapReader, resp *ExplainResponse) ValidationResult 
 	}
 	var issues []string
 
-	edgesByPID, propsByID, peersByID, constructIDs := indexGraph(reader)
+	edgesByLabel, propsByID, peersByID, constructIDs := indexGraph(reader)
 
 	// Track which proposition IDs the LLM actually cited, so we can check the
 	// answer for uncited proposition references below.
@@ -58,16 +64,16 @@ func Validate(reader SemanticMapReader, resp *ExplainResponse) ValidationResult 
 		prefix := fmt.Sprintf("citations[%d] (kind=%s, id=%s)", i, c.Kind, c.ID)
 		switch c.Kind {
 		case "edge":
-			edge, ok := edgesByPID[c.ID]
-			if !ok {
-				issues = append(issues, prefix+": no edge with this proposition_id exists")
+			edge, issue := resolveEdge(edgesByLabel, c)
+			if issue != "" {
+				issues = append(issues, prefix+": "+issue)
 				continue
 			}
 			if edge.Deprecated && !c.Deprecated {
 				issues = append(issues, prefix+": edge is deprecated but citation does not mark it so")
 			}
-			if c.EMAWeight != 0 && !floatMatch(c.EMAWeight, edge.EMAWeight) {
-				issues = append(issues, fmt.Sprintf("%s: ema_weight %.4f ≠ live %.4f", prefix, c.EMAWeight, edge.EMAWeight))
+			if c.EMAWeight != nil && !floatMatch(*c.EMAWeight, edge.EMAWeight) {
+				issues = append(issues, fmt.Sprintf("%s: ema_weight %.4f ≠ live %.4f", prefix, *c.EMAWeight, edge.EMAWeight))
 			}
 			if c.Established != nil {
 				if edge.Established == nil {
@@ -85,11 +91,11 @@ func Validate(reader SemanticMapReader, resp *ExplainResponse) ValidationResult 
 						prefix, *c.Effective, *edge.Effective))
 				}
 			}
-			if c.Confidence != 0 && !floatMatch(c.Confidence, edge.Confidence) {
-				issues = append(issues, fmt.Sprintf("%s: confidence %.4f ≠ live %.4f", prefix, c.Confidence, edge.Confidence))
+			if c.Confidence != nil && !floatMatch(*c.Confidence, edge.Confidence) {
+				issues = append(issues, fmt.Sprintf("%s: confidence %.4f ≠ live %.4f", prefix, *c.Confidence, edge.Confidence))
 			}
-			if c.NObservations != 0 && c.NObservations != edge.NObservations {
-				issues = append(issues, fmt.Sprintf("%s: n_observations %d ≠ live %d", prefix, c.NObservations, edge.NObservations))
+			if c.NObservations != nil && *c.NObservations != edge.NObservations {
+				issues = append(issues, fmt.Sprintf("%s: n_observations %d ≠ live %d", prefix, *c.NObservations, edge.NObservations))
 			}
 			citedProps[c.ID] = struct{}{}
 
@@ -113,8 +119,8 @@ func Validate(reader SemanticMapReader, resp *ExplainResponse) ValidationResult 
 				issues = append(issues, prefix+": no peer registered with this ID")
 				continue
 			}
-			if c.Trust != 0 && !floatMatch(c.Trust, pd.Trust) {
-				issues = append(issues, fmt.Sprintf("%s: trust %.4f ≠ live %.4f", prefix, c.Trust, pd.Trust))
+			if c.Trust != nil && !floatMatch(*c.Trust, pd.Trust) {
+				issues = append(issues, fmt.Sprintf("%s: trust %.4f ≠ live %.4f", prefix, *c.Trust, pd.Trust))
 			}
 
 		case "construct":
@@ -138,15 +144,15 @@ func Validate(reader SemanticMapReader, resp *ExplainResponse) ValidationResult 
 				issues = append(issues, prefix+": no property with this ID is in the map")
 				break
 			}
-			// Zero means "not cited": a citation that omits a value is making no
-			// numeric claim, and inventing one to check would reject honest answers.
-			if c.Value != 0 && !floatMatch(c.Value, p.Value) {
+			// An omitted value is making no numeric claim, and inventing one to check
+			// would reject honest answers; a cited one, zero included, is checked.
+			if c.Value != nil && !floatMatch(*c.Value, p.Value) {
 				issues = append(issues, fmt.Sprintf("%s: cited value %.4f but the map holds %.4f",
-					prefix, c.Value, p.Value))
+					prefix, *c.Value, p.Value))
 			}
-			if c.Confidence != 0 && !floatMatch(c.Confidence, p.Confidence) {
+			if c.Confidence != nil && !floatMatch(*c.Confidence, p.Confidence) {
 				issues = append(issues, fmt.Sprintf("%s: cited confidence %.4f but the map holds %.4f",
-					prefix, c.Confidence, p.Confidence))
+					prefix, *c.Confidence, p.Confidence))
 			}
 			if p.Status == statemap.Retired {
 				issues = append(issues, prefix+
@@ -221,20 +227,77 @@ func floatMatch(a, b float64) bool {
 	return math.Abs(a-b) <= Epsilon
 }
 
+// resolveEdge finds the relationship an edge citation means: the one carrying the
+// cited label whose ends match the cited From and To, those that are given. It
+// returns a non-empty issue when there is none, or when the label is shared and the
+// citation does not say which relationship it means. An association matches its ends
+// in either order. Two relationships with the same ends and label (a conflict pair)
+// are told apart by the values cited: the first that every cited value matches is
+// returned, else the first.
+func resolveEdge(edgesByLabel map[string][]*types.EdgeDescriptor, c Citation) (*types.EdgeDescriptor, string) {
+	all := edgesByLabel[c.ID]
+	if len(all) == 0 {
+		return nil, "no edge with this proposition_id exists"
+	}
+	if c.From == "" && c.To == "" {
+		if len(all) > 1 {
+			return nil, fmt.Sprintf("%d relationships carry the label %q; cite its from and to "+
+				"to say which one is meant", len(all), c.ID)
+		}
+		return all[0], ""
+	}
+	ends := func(e *types.EdgeDescriptor, from, to string) bool {
+		return (from == "" || from == e.FromID) && (to == "" || to == e.ToID)
+	}
+	var match []*types.EdgeDescriptor
+	for _, e := range all {
+		if ends(e, c.From, c.To) || (e.Association && ends(e, c.To, c.From)) {
+			match = append(match, e)
+		}
+	}
+	switch {
+	case len(match) == 0:
+		return nil, fmt.Sprintf("no relationship from %q to %q carries the label %q", c.From, c.To, c.ID)
+	case len(match) > 1 && (c.From == "" || c.To == ""):
+		return nil, fmt.Sprintf("%d relationships carrying the label %q match the ends cited; cite both "+
+			"from and to", len(match), c.ID)
+	}
+	for _, e := range match {
+		if edgeValuesMatch(e, c) {
+			return e, ""
+		}
+	}
+	return match[0], ""
+}
+
+// edgeValuesMatch reports whether every value an edge citation carries matches e.
+func edgeValuesMatch(e *types.EdgeDescriptor, c Citation) bool {
+	opt := func(cited, live *float64) bool {
+		return cited == nil || (live != nil && floatMatch(*cited, *live))
+	}
+	return (c.EMAWeight == nil || floatMatch(*c.EMAWeight, e.EMAWeight)) &&
+		opt(c.Established, e.Established) && opt(c.Effective, e.Effective) &&
+		(c.Confidence == nil || floatMatch(*c.Confidence, e.Confidence)) &&
+		(c.NObservations == nil || *c.NObservations == e.NObservations)
+}
+
+// indexGraph indexes the graph for the validator. Edges are indexed by label, each
+// label to every relationship carrying it: discovered relationships and associations
+// share theirs, so a label is a key to a list, never to one relationship.
 func indexGraph(reader SemanticMapReader) (
-	edges map[string]*types.EdgeDescriptor,
+	edges map[string][]*types.EdgeDescriptor,
 	props map[string]*types.Proposition,
 	peersByID map[string]*peers.Descriptor,
 	constructs map[string]struct{},
 ) {
-	edges = make(map[string]*types.EdgeDescriptor)
+	edges = make(map[string][]*types.EdgeDescriptor)
 	props = make(map[string]*types.Proposition)
 	peersByID = make(map[string]*peers.Descriptor)
 	constructs = make(map[string]struct{})
 
 	if all, err := reader.AllEdges(); err == nil {
 		for _, e := range all {
-			edges[e.PropositionID] = e
+			edges[e.PropositionID] = append(edges[e.PropositionID], e)
 		}
 	}
 	if allProps, err := reader.Propositions(); err == nil {

@@ -212,13 +212,28 @@ type CriticVerdict struct {
 // match the current graph state within a small epsilon.
 type Citation struct {
 	Kind string `json:"kind"` // "property"|"edge"|"proposition"|"peer"|"event"|"construct"
-	ID   string `json:"id"`   // property / proposition_id / peer_id / construct_id / event_target
+	ID   string `json:"id"`   // property / proposition_id (an edge's label) / peer_id / construct_id / event_target
+
+	// From and To name the relationship an edge citation means, by its ends. Several
+	// relationships can carry one label — every discovered relationship is labelled
+	// "discovered", every association "association" — so a label alone does not say
+	// which one is cited: the validator requires From and To whenever the cited label
+	// is carried by more than one relationship, and checks them whenever they are given.
+	// An association's ends may be given in either order.
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
 
 	// Value is the cited value of a property, checked against the state model — the
 	// model the agent reasons from. Citing a property is the form an answer about
 	// what the system is currently doing should take.
-	Value     float64 `json:"value,omitempty"`
-	EMAWeight float64 `json:"ema_weight,omitempty"`
+	//
+	// Every numeric field is a pointer, as Established and Effective are, so that a
+	// cited zero is a claim the validator checks rather than an omitted field: a
+	// citation of value 0 for a property at 0.5, or of n_observations 0 for a
+	// relationship observed forty times, is a wrong number, not silence. Nil is "not
+	// cited"; anything else is checked.
+	Value     *float64 `json:"value,omitempty"`
+	EMAWeight *float64 `json:"ema_weight,omitempty"`
 
 	// Established and Effective are pointers so that citing a relationship the map has
 	// no strength for is distinguishable from citing one whose strength is zero. An
@@ -227,11 +242,20 @@ type Citation struct {
 	Established *float64 `json:"established,omitempty"`
 	Effective   *float64 `json:"effective,omitempty"`
 
-	Confidence    float64 `json:"confidence,omitempty"`
-	NObservations int     `json:"n_observations,omitempty"`
-	Trust         float64 `json:"trust,omitempty"`      // peers only
-	Timestamp     string  `json:"timestamp,omitempty"`  // events only, RFC3339
-	Deprecated    bool    `json:"deprecated,omitempty"` // edges/props only
+	Confidence    *float64 `json:"confidence,omitempty"`
+	NObservations *int     `json:"n_observations,omitempty"`
+	Trust         *float64 `json:"trust,omitempty"`      // peers only
+	Timestamp     string   `json:"timestamp,omitempty"`  // events only, RFC3339
+	Deprecated    bool     `json:"deprecated,omitempty"` // edges/props only
+}
+
+// HasNumericClaim reports whether the citation states at least one number the
+// validator checks against the map: a value, a strength, a confidence, an
+// observation count or a trust. A cited zero is a claim. A citation that names an element and states nothing about it
+// can only be checked for existence.
+func (c Citation) HasNumericClaim() bool {
+	return c.Value != nil || c.Confidence != nil || c.Established != nil || c.Effective != nil ||
+		c.EMAWeight != nil || c.NObservations != nil || c.Trust != nil
 }
 
 // Proposal is a draft action the LLM suggests. The Explainer never applies it

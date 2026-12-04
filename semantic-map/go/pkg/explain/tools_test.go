@@ -135,7 +135,7 @@ func TestValidate_AcceptsGroundedCitations(t *testing.T) {
 	resp := &explain.ExplainResponse{
 		Answer: "Cost is dominated by " + e.PropositionID + ".",
 		Citations: []explain.Citation{
-			{Kind: "edge", ID: e.PropositionID, EMAWeight: e.EMAWeight, Confidence: e.Confidence},
+			{Kind: "edge", ID: e.PropositionID, EMAWeight: fp(e.EMAWeight), Confidence: fp(e.Confidence)},
 		},
 	}
 	v := explain.Validate(r, resp)
@@ -149,7 +149,7 @@ func TestValidate_RejectsFabricatedEdgeID(t *testing.T) {
 	resp := &explain.ExplainResponse{
 		Answer: "P99 explains everything.",
 		Citations: []explain.Citation{
-			{Kind: "edge", ID: "P99", EMAWeight: 0.42},
+			{Kind: "edge", ID: "P99", EMAWeight: fp(0.42)},
 		},
 	}
 	v := explain.Validate(r, resp)
@@ -166,7 +166,7 @@ func TestValidate_RejectsWrongEMAValue(t *testing.T) {
 	resp := &explain.ExplainResponse{
 		Answer: "See " + e.PropositionID + ".",
 		Citations: []explain.Citation{
-			{Kind: "edge", ID: e.PropositionID, EMAWeight: e.EMAWeight + 0.5},
+			{Kind: "edge", ID: e.PropositionID, EMAWeight: fp(e.EMAWeight + 0.5)},
 		},
 	}
 	v := explain.Validate(r, resp)
@@ -316,7 +316,7 @@ func TestValidatorChecksPropertyCitationsAgainstTheStateModel(t *testing.T) {
 	honest := &explain.ExplainResponse{
 		Answer: "cpu utilization is 0.42",
 		Citations: []explain.Citation{
-			{Kind: "property", ID: "cpu_utilization", Value: 0.42},
+			{Kind: "property", ID: "cpu_utilization", Value: fp(0.42)},
 		},
 	}
 	if v := explain.Validate(r, honest); !v.IsValid {
@@ -326,7 +326,7 @@ func TestValidatorChecksPropertyCitationsAgainstTheStateModel(t *testing.T) {
 	invented := &explain.ExplainResponse{
 		Answer: "cpu utilization is 0.99",
 		Citations: []explain.Citation{
-			{Kind: "property", ID: "cpu_utilization", Value: 0.99},
+			{Kind: "property", ID: "cpu_utilization", Value: fp(0.99)},
 		},
 	}
 	if v := explain.Validate(r, invented); v.IsValid {

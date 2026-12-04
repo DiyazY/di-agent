@@ -2,8 +2,10 @@ package autonomy
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/DiyazY/di-agent/pkg/statemap"
+	"github.com/DiyazY/di-agent/pkg/types"
 )
 
 // Tool is something a reasoning model may call. Every tool reads; none writes — the
@@ -127,6 +129,10 @@ func (t getCandidates) Call(args map[string]string) (any, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	// By candidate id, not in the proposer's emission order: one reading can raise
+	// several candidates in either order, and the answer should not depend on it.
+	hist = append([]*types.CandidateEdge(nil), hist...)
+	sort.SliceStable(hist, func(i, j int) bool { return hist[i].CandidateID < hist[j].CandidateID })
 	var rows []map[string]any
 	for _, h := range hist {
 		if h.FromID != id && h.ToID != id {

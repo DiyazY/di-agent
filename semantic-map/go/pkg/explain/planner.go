@@ -198,6 +198,11 @@ func compactArgs(args map[string]any) string {
 	return string(raw)
 }
 
+// StripJSONEnvelope is the envelope the explain loop strips from a model's message
+// before decoding it: a code fence, and prose before the first brace or after the
+// last.
+func StripJSONEnvelope(content string) string { return stripJSONEnvelope(content) }
+
 // stripJSONEnvelope removes ``` fences and any prose surrounding a JSON
 // object. Shared by parsePlan, parseExplainResponse, and parseCriticVerdict —
 // all three consume "JSON only" responses from models that sometimes disagree.

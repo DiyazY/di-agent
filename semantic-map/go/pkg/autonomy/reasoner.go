@@ -112,6 +112,11 @@ func (c *Chat) Reason(ctx context.Context, e Evidence) (*Analysis, error) {
 	}
 }
 
+// CallTool answers one tool call as the reasoning loop does: rawArgs is the model's
+// arguments text, and the first result is the content the loop puts in the tool
+// message. t may be nil, for a name the model made up.
+func CallTool(t Tool, name, rawArgs string) (content, digest string) { return call(t, name, rawArgs) }
+
 // call runs one tool and returns its JSON result and a digest for the trace. A
 // failure goes back to the model as an error result, so it can try something else.
 func call(t Tool, name, rawArgs string) (string, string) {
