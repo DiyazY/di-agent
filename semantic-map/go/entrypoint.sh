@@ -24,9 +24,14 @@ CGROUP_ROOT=${CGROUP_ROOT:-"/sys/fs/cgroup"}
 # true serves the web console at /ui/; the agent is headless by default. Only
 # true or false: the value is written into the spec as a YAML bool.
 UI=${UI:-"false"}
+PEER_DISCOVERY=${PEER_DISCOVERY:-"false"}
 case "${UI}" in
     true|false) ;;
     *) echo "UI must be true or false, got '${UI}'" >&2; exit 1 ;;
+esac
+case "${PEER_DISCOVERY}" in
+    true|false) ;;
+    *) echo "PEER_DISCOVERY must be true or false, got '${PEER_DISCOVERY}'" >&2; exit 1 ;;
 esac
 
 echo "Starting di-agent with:"
@@ -42,6 +47,7 @@ echo "  DOMAIN_SPEC=${DOMAIN_SPEC}"
 echo "  DATASET_COLLECTOR_URL=${DATASET_COLLECTOR_URL}"
 echo "  CGROUP_ROOT=${CGROUP_ROOT}"
 echo "  UI=${UI}"
+echo "  PEER_DISCOVERY=${PEER_DISCOVERY}"
 
 # The agent is described by a spec file; write this container's from the variables.
 SPEC_FILE=${SPEC_FILE:-"/tmp/agent.yaml"}
@@ -87,6 +93,8 @@ cat >> "${SPEC_FILE}" <<SPEC
 map:
   proposer:
     enabled: ${PROPOSER}
+peers:
+  discovery: ${PEER_DISCOVERY}
 loops:
   review:
     level: "${REVIEW_LEVEL}"

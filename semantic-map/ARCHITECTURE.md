@@ -1784,12 +1784,17 @@ This section covers the registry and the trust mechanics that decide *where work
 
 ### The peer registry — concrete, not a contract
 
-In v1 the peer registry lives at `pkg/peers/` as a **concrete package**, not a contract. The contract surface stays at seven (the five in `pkg/contracts` — Collector, Ontology, Reasoner, Proposer, Tuner — plus Runtime and Actuator, §2) — broadening it would force every profile to re-implement a peer table that the edge-minimal profile already provides for free. We promote to a contract when a second implementation arrives:
-
-- SQLite-backed registry for the edge-standard / cloud-full profile, keeping full trust history (today each peer's trust and penalty time survive a restart in the snapshot's `loops`, §5 Persistence, and its observation count starts again);
-- gossip-based discovery (mDNS / dat-style) so peers find each other without a static `peers.urls` list.
+In v1 the peer registry lives at `pkg/peers/` as a **concrete package**, not a contract. The contract surface stays at seven (the five in `pkg/contracts` — Collector, Ontology, Reasoner, Proposer, Tuner — plus Runtime and Actuator, §2) — broadening it would force every profile to re-implement a peer table that the edge-minimal profile already provides for free. A future SQLite-backed registry could keep full trust history; today each peer's trust and penalty time survive a restart in the snapshot's `loops`, §5 Persistence, and its observation count starts again.
 
 The trade-off: callers couple to `peers.Registry` and `peers.Client` directly. That is acceptable inside `internal/minimal/` (the only consumer in v1). When external implementations appear, we lift the surface into `pkg/contracts/PeerCoordinatorContract` and the existing concrete types become its first implementation.
+
+Optional Kubernetes DNS discovery adds directly reachable addresses to this
+registry; it is not a separate registry or a membership protocol. A headless
+Service supplies addresses, and a bounded state probe excludes this node.
+Discovery-only URLs expire after consecutive successful DNS polls omit them;
+operator-owned URLs do not. DNS failure preserves the last set. The claimed
+node ID and network traffic are unauthenticated, so discovery is for trusted
+networks only; it does not relay or merge peer state.
 
 ### Trust mechanics
 

@@ -466,6 +466,18 @@ func Main() {
 	go pace.Run(ctx)
 	startSaveLoop(ctx, state, cfg.Persist.File, cfg.Persist.Interval, pace)
 	startPeerStateLoop(ctx, peerFetcher, cfg.Peers.StatePoll)
+	var discoveryDone chan struct{}
+	if cfg.Peers.Discovery {
+		discovery, err := newPeerDiscovery(sm.Peers(), cfg.Node.ID, os.Getenv("POD_NAMESPACE"), cfg.Node.Addr)
+		if err != nil {
+			log.Fatalf("peer discovery: %v", err)
+		}
+		discoveryDone = make(chan struct{})
+		go func() {
+			defer close(discoveryDone)
+			discovery.run(ctx)
+		}()
+	}
 	startAdmissionLoop(ctx, admit.tracker, cfg.Loops.Relief.Interval)
 
 	// A nil *Supervisor in the interface would not compare equal to nil, and the loop
@@ -489,6 +501,9 @@ func Main() {
 	<-quit
 	log.Println("shutting down")
 	cancel()
+	if discoveryDone != nil {
+		<-discoveryDone
+	}
 
 	// The final save happens HERE, synchronously, not in the save loop. Cancelling the
 	// context and returning let the process exit while the goroutine was still racing to
