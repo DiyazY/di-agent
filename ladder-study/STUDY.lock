@@ -1,0 +1,40 @@
+# Ladder study pin (plan Task 0.4). Everything the study runs against, fixed before Stage 1.
+# Flat `key: value` lines: realset/collect.sh reads di_agent_commit with sed. A change after
+# this file is committed is a logged deviation in the study's private log.
+
+pinned: 2026-12-04
+di_agent_tag: ladder-study-v1
+di_agent_commit: 34027faaf7778205779d8dc819f4661140346ae2
+go_toolchain: go1.26.5
+python_requirements: ladder-study/requirements.txt
+
+# Review ladder as reviewed in every export (labelgen uses spec.Default(); the real-set agent
+# realset/agent-realset.yaml sets no thresholds, so both take autonomy.DefaultThresholds)
+autonomy_level: full
+review_interval: 1m
+review_per_cycle: 10
+tier0_rules: [composition, persistent-correlation]
+renderer: text            # registered name; Renderer.Name() = text-v2
+thresholds: { confirm: 0.85, reject: 0.95, defer: 0.7 }
+min_option_mass: 0.5
+tier2_tools: [get_property, get_state, get_candidates]                            # autonomy.DefaultTools, toolserver registry "review"
+explain_registry: [get_cost, get_edges, get_history, get_peers, get_recommend, get_state, explain_property, get_graph]
+explain_served_from_snapshots: [get_edges, get_peers, get_state, explain_property, get_graph]   # toolserver registry "explain"; get_cost, get_history, get_recommend not served (toolserver.go notServed)
+gate: labelgen gate at di_agent_commit (no separate version; the commit is the gate version)
+
+# Students: Qwen3.8 has no small dense checkpoints on the Hugging Face Hub (checked 2026-12-04:
+# only 27B and larger), so the plan's fallback applies: Qwen3.
+student_0_6b: Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca
+student_1_7b: Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
+student_4b: Qwen/Qwen3-4B@1cfa9a7208912126459214e8b04321603b3df60c
+student_8b: Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218
+
+# Teacher: Qwen3.8-27B as served by the TUNI AIC API (vLLM). The locally deployed Ollama build
+# is kept as an out-of-the-box comparison point.
+teacher: Qwen3.8-27B-AIC
+teacher_version_id: 66963927-9b52-437d-a4f6-f52464c4a35b
+teacher_upstream: Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0
+comparison_local: ollama qwen3.8:27b-nvfp4 sha256:5642e97495e1a088883805981563dcdc4a040c2f53388b7a41d1f24d3622cf7e
+comparison_local_student: ollama qwen3:1.7b sha256:8f68893c685c3ddff2aa3fffce2aa60a30bb2da65ca488b61fff134a4d1730e7
+
+# Real held-out set (realset/README.md "Freeze"): filled in once, in a commit of this file alone

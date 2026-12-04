@@ -346,7 +346,8 @@ Procedure:
    and reports the smallest session count (from 24 to 45, prefixes of `sessions.json`) with
    power ≥ 0.80 two-sided and at Holm step 1 two-sided, each also with the Monte Carlo lower
    bound ≥ 0.80.
-4. The session count = the Holm-step-1 count (rounded up to a multiple of 3, balancing the
+4. The session count = the count with power ≥ 0.80 two-sided at unadjusted α (pre-registered
+   2026-12-04: H1 is tested alone at Gate 2, so no Holm step applies; rounded up to a multiple of 3, balancing the
    machine types), recorded in the private log with the refit before session s01 runs. If
    the positive share of the H1 population leaves 30–60%, change the templates and regenerate
    with `sessions.py --from-session 1` before s01 (logged).
