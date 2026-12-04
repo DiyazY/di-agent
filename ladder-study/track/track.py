@@ -276,15 +276,20 @@ def write_manifest(path: str | os.PathLike, manifest: dict) -> Path:
 
 
 def is_heldout_path(path: str | os.PathLike) -> bool:
-    """Reuse the harness's real-file guard and add held-out test path components."""
+    """Reuse the real-file guard and detect test files/directories precisely."""
     eval_dir = LADDER_STUDY / "eval"
     if str(eval_dir) not in sys.path:
         sys.path.insert(0, str(eval_dir))
     import harness
 
     raw = Path(path)
-    parts = list(raw.parts) + list(raw.resolve().parts)
-    return harness.is_real_file(str(path)) or any(part.lower().startswith("test") for part in parts)
+    resolved = raw.resolve()
+    test_directory = any(
+        part.lower() == "test"
+        for part in (*raw.parts[:-1], *resolved.parts[:-1])
+    )
+    test_file = raw.stem.lower().startswith("test") or resolved.stem.lower().startswith("test")
+    return harness.is_real_file(str(path)) or test_directory or test_file
 
 
 def validate_heldout(manifest: dict) -> None:
@@ -441,6 +446,7 @@ def log_run(
     if not mlflow_enabled:
         return manifest_file
 
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
     try:
         import mlflow
     except ImportError as e:

@@ -20,8 +20,10 @@ ladder-study/.venv/bin/pip install -r ladder-study/requirements.txt
 2. **Files are the record.** The atomic manifest, predictions, and harness summary
    remain readable without MLflow; the manifest records dataset digests and run
    provenance.
-3. **Validation only until the analysis run.** Paths with a component beginning
-   `real` or `test` are refused. `--analysis-run` requires
+3. **Validation only until the analysis run.** Paths with a file stem beginning
+   `test` or a directory component exactly equal to `test` (case-insensitive)
+   are refused, along with paths rejected by the harness's `real*` guard.
+   `--analysis-run` requires
    `--selected-configs <json>` to document configurations selected using validation.
 
 ## Example

@@ -6,7 +6,6 @@ import hashlib
 import importlib.util
 import io
 import json
-import shutil
 import socket
 import sys
 import tempfile
@@ -73,7 +72,7 @@ class TestTracking(unittest.TestCase):
             T.validate_manifest(incomplete)
 
     def test_heldout_path_refusal_and_analysis_selection(self):
-        for path in ("/tmp/test-split/train.jsonl", "/tmp/real-data/train.jsonl"):
+        for path in ("/tmp/test/train.jsonl", "/tmp/real-data/train.jsonl"):
             manifest = dict(self.manifest)
             manifest["datasets"] = [{"path": path, "sha256": "abc"}]
             with self.subTest(path=path), self.assertRaises(T.TrackingError):
@@ -89,6 +88,18 @@ class TestTracking(unittest.TestCase):
         analysis["datasets"] = [{"path": "/tmp/test-split/tier1/test.jsonl", "sha256": "abc"}]
         T.validate_heldout(analysis)
         self.assertIn("run-1", analysis["selected_configs"])
+
+    def test_test_path_detection_uses_filename_or_exact_directory(self):
+        paths = {
+            "/scratch/testproj/data/split/tier1/val.jsonl": False,
+            str(LADDER_STUDY / "eval/testdata/labelgen/tier1/churn.jsonl"): False,
+            "data/split/tier1/test.jsonl": True,
+            "data/split/tier1/TEST-750.jsonl": True,
+            "data/test/tier1/x.jsonl": True,
+        }
+        for path, expected in paths.items():
+            with self.subTest(path=path):
+                self.assertEqual(T.is_heldout_path(path), expected)
 
     def test_cli_heldout_refusal_returns_two(self):
         test_dataset = self.root / "test_split" / "test.jsonl"
@@ -148,9 +159,7 @@ class TestTracking(unittest.TestCase):
         import harness
 
         fixture = eval_dir / "testdata" / "labelgen" / "tier1" / "churn.jsonl"
-        staged = self.root / "train_data" / "churn.jsonl"
-        shutil.copyfile(fixture, staged)
-        records = harness.read_jsonl(str(staged))
+        records = harness.read_jsonl(str(fixture))
         predictions = []
         for record in records:
             predictions.append({
@@ -160,15 +169,15 @@ class TestTracking(unittest.TestCase):
                 "seed": 0,
                 "p_causal": 0.8,
             })
-        dataset = harness.load_dataset([str(staged)])
+        dataset = harness.load_dataset([str(fixture)])
         summary, _ = harness.evaluate(dataset, predictions)
-        summary["dataset"] = [str(staged)]
+        summary["dataset"] = [str(fixture)]
         summary["predictions"] = str(self.predictions)
         summary_path = self.root / "harness-summary.json"
         summary_path.write_text(json.dumps(summary, allow_nan=False), encoding="utf-8")
         self.predictions.write_text(
             "".join(json.dumps(row) + "\n" for row in predictions), encoding="utf-8")
-        manifest = self.make_manifest(dataset_paths=[staged])
+        manifest = self.make_manifest(dataset_paths=[fixture])
         tracking_path = self.root / "mlruns"
         manifest_path = T.log_run(
             manifest,
