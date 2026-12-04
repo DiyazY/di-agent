@@ -315,10 +315,11 @@ func (p *MICorrelationProposer) ObserveConstruct(constructID string, value float
 	defer p.mu.Unlock()
 	p.latestConstructs[constructID] = value
 	var firstErr error
-	for otherID, otherVal := range p.latestConstructs {
+	for _, otherID := range sortedKeys(p.latestConstructs) {
 		if otherID == constructID {
 			continue
 		}
+		otherVal := p.latestConstructs[otherID]
 		fromID, toID, valA, valB := constructID, otherID, value, otherVal
 		if otherID < constructID {
 			fromID, toID, valA, valB = otherID, constructID, otherVal, value
@@ -379,8 +380,13 @@ func (p *MICorrelationProposer) ObserveProperty(r types.PropertyReading) error {
 	if at.After(p.latestAt) {
 		p.latestAt = at
 	}
-	for otherID := range p.partners[id] {
-		p.foldLocked(id, otherID)
+	// In id order: a fold can move the bar and emit a candidate, so the order of folds
+	// is observable, and map iteration would make it differ run to run. A fold can
+	// regroup and drop later pairs of id; those are skipped, not folded into a stray buffer.
+	for _, otherID := range sortedKeys(p.partners[id]) {
+		if p.paired(id, otherID) {
+			p.foldLocked(id, otherID)
+		}
 	}
 	if p.roomLocked() {
 		p.admitAllLocked(id, at)
@@ -465,8 +471,8 @@ func settled(c *types.CandidateEdge) bool {
 }
 
 // admitAllLocked starts testing every pair id can form now, while the budget has
-// room. When there is less room than pairs, they are taken in id order so the choice
-// does not follow map iteration.
+// room. The pairs are taken in id order, so neither which pairs fit nor the order of
+// their first folds (which move the bar) follows map iteration.
 func (p *MICorrelationProposer) admitAllLocked(id string, at time.Time) {
 	var others []string
 	for otherID, other := range p.latestProps {
@@ -475,9 +481,7 @@ func (p *MICorrelationProposer) admitAllLocked(id string, at time.Time) {
 		}
 		others = append(others, otherID)
 	}
-	if p.maxPairs > 0 && p.maxPairs-len(p.slots) < len(others) {
-		sort.Strings(others)
-	}
+	sort.Strings(others)
 	for _, otherID := range others {
 		if !p.roomLocked() {
 			return
@@ -622,8 +626,9 @@ func (p *MICorrelationProposer) foldLocked(id, otherID string) {
 //     displaced, and a pair is never displaced by one that ranks no higher, so the
 //     budget settles instead of rotating.
 func (p *MICorrelationProposer) rationLocked(now time.Time) {
-	for key, sl := range p.slots {
-		if !p.worthTestingLocked(sl.from, sl.to, sl.class != types.PairSubjectNode) {
+	for _, key := range sortedKeys(p.slots) {
+		// In key order: a drop can regroup, which can drop further pairs.
+		if sl := p.slots[key]; sl != nil && !p.worthTestingLocked(sl.from, sl.to, sl.class != types.PairSubjectNode) {
 			p.dropLocked(key)
 		}
 	}
@@ -826,8 +831,9 @@ func (p *MICorrelationProposer) regroupLocked() {
 			p.repOf[m] = rep
 		}
 	}
-	for key, sl := range p.slots {
-		if !p.barredLocked(sl.from, sl.to) {
+	for _, key := range sortedKeys(p.slots) {
+		sl := p.slots[key]
+		if sl == nil || !p.barredLocked(sl.from, sl.to) {
 			continue
 		}
 		if c := p.candidates[candidateID(sl.from, sl.to, sl.class != types.PairSubjectNode)]; c != nil && c.Status == types.Pending {
@@ -956,8 +962,8 @@ func (p *MICorrelationProposer) Forget(propertyID string) error {
 	delete(p.latestProps, propertyID)
 	delete(p.latestConstructs, propertyID)
 	delete(p.recent, propertyID)
-	for key, sl := range p.slots {
-		if sl.from == propertyID || sl.to == propertyID {
+	for _, key := range sortedKeys(p.slots) {
+		if sl := p.slots[key]; sl != nil && (sl.from == propertyID || sl.to == propertyID) {
 			p.dropLocked(key)
 		}
 	}
@@ -1588,4 +1594,14 @@ func weakenedBelow(threshold float64, n int) float64 {
 		return threshold // no band to give
 	}
 	return math.Tanh(math.Atanh(threshold) - 1/math.Sqrt(float64(n-3)))
+}
+
+// sortedKeys is a map's keys in order, for loops whose order is observable.
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
