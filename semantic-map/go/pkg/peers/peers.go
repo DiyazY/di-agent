@@ -91,6 +91,7 @@ type Registry struct {
 	mu      sync.RWMutex
 	byID    map[string]*Descriptor
 	urlToID map[string]string
+	manual  map[string]bool
 	// saved is restored trust for peers not registered yet (added later via
 	// POST /peers): applied when the peer is added, kept in Trusts until then.
 	saved map[string]TrustState
@@ -101,6 +102,7 @@ func NewRegistry() *Registry {
 	return &Registry{
 		byID:    make(map[string]*Descriptor),
 		urlToID: make(map[string]string),
+		manual:  make(map[string]bool),
 	}
 }
 
@@ -111,12 +113,24 @@ func NewRegistry() *Registry {
 //
 // Returns ErrEmptyURL when url is the empty string after trimming.
 func (r *Registry) Add(url, note string) (*Descriptor, error) {
+	return r.add(url, note, true)
+}
+
+// AddDiscovered registers a discovery-owned URL without claiming manual ownership.
+func (r *Registry) AddDiscovered(url string) (*Descriptor, error) {
+	return r.add(url, "", false)
+}
+
+func (r *Registry) add(url, note string, manual bool) (*Descriptor, error) {
 	url = strings.TrimSpace(url)
 	if url == "" {
 		return nil, ErrEmptyURL
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if manual {
+		r.manual[url] = true
+	}
 	if id, ok := r.urlToID[url]; ok {
 		return r.byID[id].clone(), nil
 	}
@@ -136,6 +150,19 @@ func (r *Registry) Add(url, note string) (*Descriptor, error) {
 	return d.clone(), nil
 }
 
+// RemoveDiscovered removes a URL only if no operator has registered it.
+func (r *Registry) RemoveDiscovered(url string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.manual[url] {
+		return
+	}
+	if id, ok := r.urlToID[url]; ok {
+		delete(r.byID, id)
+		delete(r.urlToID, url)
+	}
+}
+
 // Remove deletes the peer with the given ID. Returns ErrUnknownPeer when no
 // such ID is registered. Successful removal is idempotent at the API level —
 // callers can re-issue Remove to confirm absence, but the second call returns
@@ -149,6 +176,7 @@ func (r *Registry) Remove(id string) error {
 	}
 	delete(r.byID, id)
 	delete(r.urlToID, d.URL)
+	delete(r.manual, d.URL)
 	return nil
 }
 

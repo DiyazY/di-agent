@@ -52,6 +52,31 @@ func TestRegistry_AddEmptyURL(t *testing.T) {
 	}
 }
 
+func TestDiscoveryRemovalAndManualRegistration(t *testing.T) {
+	r := NewRegistry()
+	peer, err := r.AddDiscovered("http://node:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Add(peer.URL, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	r.RemoveDiscovered(peer.URL)
+	if got, _ := r.Get(peer.ID); got == nil {
+		t.Fatal("discovery removed manually registered peer")
+	}
+	if err := r.Remove(peer.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.AddDiscovered(peer.URL); err != nil {
+		t.Fatal(err)
+	}
+	r.RemoveDiscovered(peer.URL)
+	if got, _ := r.Get(peer.ID); got != nil {
+		t.Fatal("discovery-only peer was not removed")
+	}
+}
+
 func TestRegistry_RemoveUnknownReturnsError(t *testing.T) {
 	r := NewRegistry()
 	if err := r.Remove("nope"); !errors.Is(err, ErrUnknownPeer) {
