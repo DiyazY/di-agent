@@ -1792,9 +1792,11 @@ Optional Kubernetes DNS discovery adds directly reachable addresses to this
 registry; it is not a separate registry or a membership protocol. A headless
 Service supplies addresses, and a bounded state probe excludes this node.
 Discovery-only URLs expire after consecutive successful DNS polls omit them;
-operator-owned URLs do not. DNS failure preserves the last set. The claimed
-node ID and network traffic are unauthenticated, so discovery is for trusted
-networks only; it does not relay or merge peer state.
+operator-owned URLs do not. DNS failure preserves the last set. Optional
+operator-pinned Ed25519 keys authenticate the state owner and fresh challenge
+on peer-state fetches and discovery probes. Unsigned mode remains the default.
+Signatures do not encrypt traffic or authenticate other endpoints, so use a
+trusted network. Discovery does not relay or merge peer state.
 
 ### Trust mechanics
 

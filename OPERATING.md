@@ -18,6 +18,10 @@ If you are changing code, read [`DEVELOPING.md`](DEVELOPING.md) instead. If you 
 
 None of these are oversights — they are recorded scope decisions ([ARCHITECTURE §10](semantic-map/ARCHITECTURE.md#10-coordination)) for a lab-network deployment, with production hardening deferred to P7. But they mean the deployment rule is simple:
 
+Optional peer-state signatures authenticate pinned state responses only. They
+do not authenticate callers, protect other endpoints, or encrypt traffic, and
+do not change the deployment rule below.
+
 > **Run it on an isolated or trusted network segment, bound to a private interface. Set `persist.file` if a restart must keep its learned state; without it, a restart returns to cold-start priors.**
 
 If you need it on a shared network, put it behind something that terminates TLS and authenticates — a reverse proxy with client certs, or a WireGuard/Tailscale interface. Do not expose port 8080 to anything you do not control.
