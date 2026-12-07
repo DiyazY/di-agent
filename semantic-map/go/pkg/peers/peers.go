@@ -346,17 +346,28 @@ func (r *Registry) MarkSeen(id string, when time.Time) error {
 // /cost, /state, /healthz and /offers endpoints; Health is not called by the
 // agent yet.
 type Client struct {
-	http    *http.Client
-	Timeout time.Duration
+	http     *http.Client
+	Timeout  time.Duration
+	identity *Identity
 }
 
 // NewClient returns a Client with the given per-request timeout. Pass 0 to
 // disable the timeout (not recommended in production).
 func NewClient(timeout time.Duration) *Client {
+	return NewClientWithHTTPClient(&http.Client{Timeout: timeout})
+}
+
+// NewClientWithHTTPClient uses the supplied client for peer requests.
+func NewClientWithHTTPClient(client *http.Client) *Client {
 	return &Client{
-		http:    &http.Client{Timeout: timeout},
-		Timeout: timeout,
+		http:    client,
+		Timeout: client.Timeout,
 	}
+}
+
+// SetIdentity enables strict signed-state verification for this client.
+func (c *Client) SetIdentity(identity *Identity) {
+	c.identity = identity
 }
 
 // ActionCost mirrors the daemon's /cost response. Defined locally so this
@@ -427,18 +438,58 @@ func (c *Client) State(ctx context.Context, peerURL string) (*statemap.PeerState
 	if err != nil {
 		return nil, fmt.Errorf("peers.Client.State: %w", err)
 	}
-	resp, err := c.http.Do(req)
+	var challenge string
+	if c.identity != nil {
+		challenge, err = NewStateChallenge()
+		if err != nil {
+			return nil, fmt.Errorf("peers.Client.State: challenge: %w", err)
+		}
+		req.Header.Set(StateChallengeHeader, challenge)
+	}
+	client := c.http
+	if c.identity != nil {
+		copy := *client
+		copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copy
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("peers.Client.State: transport: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		var body io.Reader = resp.Body
+		if c.identity != nil {
+			body = io.LimitReader(resp.Body, MaxSignedStateBytes+1)
+		}
+		data, err := io.ReadAll(body)
+		if err != nil {
+			return nil, fmt.Errorf("peers.Client.State: read error response: %w", err)
+		}
+		if c.identity != nil && len(data) > MaxSignedStateBytes {
+			return nil, fmt.Errorf("peers.Client.State: peer %s returned %d with oversized error response",
+				peerURL, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("peers.Client.State: peer %s returned %d: %s",
-			peerURL, resp.StatusCode, strings.TrimSpace(string(body)))
+			peerURL, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	var view statemap.StateView
-	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+	if c.identity == nil {
+		err = json.NewDecoder(resp.Body).Decode(&view)
+	} else {
+		var data []byte
+		data, err = io.ReadAll(io.LimitReader(resp.Body, MaxSignedStateBytes+1))
+		if err == nil && len(data) > MaxSignedStateBytes {
+			err = errors.New("signed state response exceeds size limit")
+		}
+		if err == nil {
+			err = json.Unmarshal(data, &view)
+		}
+		if err == nil {
+			err = c.identity.Verify(view.Owner, challenge, resp.Header.Get(StateSignatureHeader), data)
+		}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("peers.Client.State: decode: %w", err)
 	}
 	if view.Owner == "" {
