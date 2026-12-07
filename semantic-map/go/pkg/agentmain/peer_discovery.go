@@ -33,7 +33,7 @@ type peerDiscovery struct {
 	misses   map[string]int
 }
 
-func newPeerDiscovery(registry *peers.Registry, self, namespace, addr string) (*peerDiscovery, error) {
+func newPeerDiscovery(registry *peers.Registry, self, namespace, addr string, identity ...*peers.Identity) (*peerDiscovery, error) {
 	if self == "" || namespace == "" {
 		return nil, errors.New("peer discovery requires a node ID and POD_NAMESPACE")
 	}
@@ -48,7 +48,7 @@ func newPeerDiscovery(registry *peers.Registry, self, namespace, addr string) (*
 	resolver := &net.Resolver{PreferGo: true, StrictErrors: true}
 	client := &http.Client{Timeout: discoveryTimeout, Transport: &http.Transport{Proxy: nil},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &peerDiscovery{
+	discovery := &peerDiscovery{
 		registry: registry, self: self, host: "di-agent-discovery." + namespace + ".svc",
 		port: port, lookup: resolver.LookupIPAddr, misses: make(map[string]int),
 		probe: func(ctx context.Context, address string) (string, error) {
@@ -82,7 +82,19 @@ func newPeerDiscovery(registry *peers.Registry, self, namespace, addr string) (*
 			}
 			return state.Owner, nil
 		},
-	}, nil
+	}
+	if len(identity) > 0 && identity[0] != nil {
+		stateClient := peers.NewClientWithHTTPClient(client)
+		stateClient.SetIdentity(identity[0])
+		discovery.probe = func(ctx context.Context, address string) (string, error) {
+			state, err := stateClient.State(ctx, address)
+			if err != nil {
+				return "", err
+			}
+			return state.PeerID, nil
+		}
+	}
+	return discovery, nil
 }
 
 func (d *peerDiscovery) poll(ctx context.Context) error {

@@ -121,6 +121,13 @@ func Main() {
 			cfg.Node.ID = h
 		}
 	}
+	var peerIdentity *peers.Identity
+	if cfg.Peers.Identity.Enabled {
+		peerIdentity, err = peers.LoadIdentity(cfg.Peers.Identity.PrivateKeyFile, cfg.Peers.Identity.PinsFile, cfg.Node.ID)
+		if err != nil {
+			log.Fatalf("peer identity: %v", err)
+		}
+	}
 
 	// The domain model is data, not code, and it is optional: the binary ships with
 	// no constructs, propositions or routing of its own, and a node may have none to
@@ -340,6 +347,7 @@ func Main() {
 		store:    peerState,
 		state:    state,
 	}
+	peerFetcher.client.SetIdentity(peerIdentity)
 
 	mux := http.NewServeMux()
 	registerRoutes(mux, sm, explainer)
@@ -383,7 +391,7 @@ func Main() {
 	if err != nil {
 		log.Fatalf("autonomy: %v", err)
 	}
-	registerStateRoutes(mux, state, sm.Discovery, autonomyStatus(reviewer))
+	registerStateRoutes(mux, state, sm.Discovery, autonomyStatus(reviewer), peerIdentity)
 	registerAutonomyRoutes(mux, reviewer)
 	// CgroupRoot does not re-check the entries: collectors.Build above has already
 	// refused a list whose cgroup config does not decode.
@@ -468,7 +476,7 @@ func Main() {
 	startPeerStateLoop(ctx, peerFetcher, cfg.Peers.StatePoll)
 	var discoveryDone chan struct{}
 	if cfg.Peers.Discovery {
-		discovery, err := newPeerDiscovery(sm.Peers(), cfg.Node.ID, os.Getenv("POD_NAMESPACE"), cfg.Node.Addr)
+		discovery, err := newPeerDiscovery(sm.Peers(), cfg.Node.ID, os.Getenv("POD_NAMESPACE"), cfg.Node.Addr, peerIdentity)
 		if err != nil {
 			log.Fatalf("peer discovery: %v", err)
 		}

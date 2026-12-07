@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"slices"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/DiyazY/di-agent/pkg/autonomy"
 	"github.com/DiyazY/di-agent/pkg/explain"
+	"github.com/DiyazY/di-agent/pkg/peers"
 	"github.com/DiyazY/di-agent/pkg/statemap"
 	"github.com/DiyazY/di-agent/pkg/types"
 )
@@ -38,7 +40,7 @@ type stateResponse struct {
 // discovery, when non-nil, supplies the proposer's rationing counts for GET /state:
 // an empty candidate list means nothing only if the pairs were actually tested.
 func registerStateRoutes(mux *http.ServeMux, sm *statemap.Map, discovery func() (*types.DiscoveryCounts, error),
-	autonomyOf func() *autonomy.Status) {
+	autonomyOf func() *autonomy.Status, identities ...*peers.Identity) {
 	if sm == nil {
 		return
 	}
@@ -93,7 +95,26 @@ func registerStateRoutes(mux *http.ServeMux, sm *statemap.Map, discovery func() 
 		if autonomyOf != nil {
 			view.Autonomy = autonomyOf()
 		}
-		writeJSON(w, view)
+		if len(identities) == 0 || identities[0] == nil || r.Header.Get(peers.StateChallengeHeader) == "" {
+			writeJSON(w, view)
+			return
+		}
+		data, err := json.Marshal(view)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "cannot encode state")
+			return
+		}
+		data = append(data, '\n')
+		signature, err := identities[0].Sign(r.Header.Get(peers.StateChallengeHeader), data)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(peers.StateSignatureHeader, signature)
+		if _, err := w.Write(data); err != nil {
+			log.Printf("state: writing signed response: %v", err)
+		}
 	})
 
 	// GET /state/properties/{id} — one property, or its explanation as text when

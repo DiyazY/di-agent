@@ -185,6 +185,13 @@ type Peers struct {
 	StatePoll  time.Duration `yaml:"state_poll"`
 	StateStale time.Duration `yaml:"state_stale"`
 	Discovery  bool          `yaml:"discovery"`
+	Identity   PeerIdentity  `yaml:"identity"`
+}
+
+type PeerIdentity struct {
+	Enabled        bool   `yaml:"enabled"`
+	PrivateKeyFile string `yaml:"private_key_file"`
+	PinsFile       string `yaml:"pins_file"`
 }
 
 // Domain is the path to domain_spec.json; empty searches upward from the working directory,
@@ -869,6 +876,10 @@ func (s Spec) Validate() error {
 	notNegative("map.retire_after", s.Map.RetireAfter)
 	notNegative("persist.interval", s.Persist.Interval)
 	notNegative("peers.state_poll", s.Peers.StatePoll)
+	if s.Peers.Identity.Enabled && (strings.TrimSpace(s.Peers.Identity.PrivateKeyFile) == "" ||
+		strings.TrimSpace(s.Peers.Identity.PinsFile) == "") {
+		errs = append(errs, errors.New("peers.identity requires private_key_file and pins_file"))
+	}
 
 	if !slices.Contains([]string{"off", "suggest", "rules", "bounded", "full"}, s.Loops.Review.Level) {
 		errs = append(errs, fmt.Errorf("loops.review.level = %q, want off, suggest, rules, bounded or full", s.Loops.Review.Level))
