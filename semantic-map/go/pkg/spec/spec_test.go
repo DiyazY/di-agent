@@ -91,6 +91,9 @@ func TestInvalidValuesAreRefused(t *testing.T) {
 		"rule cores negative": "policy: {rules: [{match: {name: a}, floor: {cpu.limit: {min: -1}}}]}",
 		"expiry under settle": "loops: {relief: {levers: [{action: cpu.limit, settle: 2m, expiry: 1m}]}}",
 		"expiry at settle":    "loops: {relief: {levers: [{action: cpu.limit, settle: 2m, expiry: 2m}]}}",
+		"identity no files":   "peers: {identity: {enabled: true}}",
+		"identity no pins":    "peers: {identity: {enabled: true, private_key_file: key.pem}}",
+		"identity no key":     "peers: {identity: {enabled: true, pins_file: pins.json}}",
 	} {
 		if _, err := Parse([]byte(doc)); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -99,6 +102,16 @@ func TestInvalidValuesAreRefused(t *testing.T) {
 	_, err := Parse([]byte("loops: {relief: {levers: [{action: cpu.limit, exit: 0.3}]}}"))
 	if err == nil || !strings.Contains(err.Error(), "exit") {
 		t.Errorf("err = %v, want one mentioning exit", err)
+	}
+}
+
+func TestPeerIdentityConfiguration(t *testing.T) {
+	got, err := Parse([]byte("peers: {identity: {enabled: true, private_key_file: key.pem, pins_file: pins.json}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Peers.Identity.Enabled || got.Peers.Identity.PrivateKeyFile != "key.pem" || got.Peers.Identity.PinsFile != "pins.json" {
+		t.Fatalf("identity configuration = %+v", got.Peers.Identity)
 	}
 }
 

@@ -30,7 +30,7 @@ func TestNodePairDiscoveredAndConfirmedWithADirection(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	registerRoutes(mux, sm, explain.NewDisabled())
-	registerStateRoutes(mux, state, sm.Discovery, nil)
+	registerStateRoutes(mux, state, sm.Discovery, nil, nil)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -159,7 +159,7 @@ func TestStateReportsHowFarDiscoveryWasRationed(t *testing.T) {
 				t.Fatal(err)
 			}
 			mux := http.NewServeMux()
-			registerStateRoutes(mux, state, sm.Discovery, nil)
+			registerStateRoutes(mux, state, sm.Discovery, nil, nil)
 			srv := httptest.NewServer(mux)
 			defer srv.Close()
 

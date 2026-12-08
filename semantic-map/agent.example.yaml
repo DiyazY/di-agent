@@ -73,6 +73,10 @@ peers:
     state_poll: 30s
     state_stale: 1m30s
     discovery: false
+    identity:
+        enabled: false
+        private_key_file: ""
+        pins_file: ""
 domain:
     path: ""
 explain:

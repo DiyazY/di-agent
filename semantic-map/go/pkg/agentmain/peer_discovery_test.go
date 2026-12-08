@@ -38,7 +38,7 @@ func TestDiscoveredPeersFeedPeerStatePoll(t *testing.T) {
 	}
 	for _, owner := range []string{"node-a", "node-b"} {
 		registry := peers.NewRegistry()
-		d, err := newPeerDiscovery(registry, owner, "lab", net.JoinHostPort("", strconv.Itoa(port)))
+		d, err := newPeerDiscovery(registry, owner, "lab", net.JoinHostPort("", strconv.Itoa(port)), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,7 +65,7 @@ func TestDiscoveredPeersFeedPeerStatePoll(t *testing.T) {
 
 func TestPeerDiscoveryReconcilesAndProtectsManualPeers(t *testing.T) {
 	registry := peers.NewRegistry()
-	d, err := newPeerDiscovery(registry, "self", "lab", ":8080")
+	d, err := newPeerDiscovery(registry, "self", "lab", ":8080", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestPeerDiscoveryReconcilesAndProtectsManualPeers(t *testing.T) {
 }
 
 func TestPeerDiscoveryProbeRejectsRedirectAndOversizedState(t *testing.T) {
-	d, err := newPeerDiscovery(peers.NewRegistry(), "self", "lab", ":8080")
+	d, err := newPeerDiscovery(peers.NewRegistry(), "self", "lab", ":8080", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestPeerDiscoveryRequiresNamespaceAndPort(t *testing.T) {
 		{"node", "lab", ":0"},
 		{"node", "lab", "localhost"},
 	} {
-		if _, err := newPeerDiscovery(peers.NewRegistry(), input.self, input.namespace, input.address); err == nil {
+		if _, err := newPeerDiscovery(peers.NewRegistry(), input.self, input.namespace, input.address, nil); err == nil {
 			t.Fatalf("invalid discovery config accepted: %+v", input)
 		}
 	}
