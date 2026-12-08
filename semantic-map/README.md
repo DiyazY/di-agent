@@ -784,7 +784,7 @@ The five summaries above are the original control-plane queries. Phase 1 of the 
 | GET  | `/tasks`                            | — `{submissions, answered, pending, outcomes}`: recent submissions with their chains, this node's answers by verdict, its accepts awaiting an outcome, and their outcomes | Admission |
 | POST | `/explain`                          | `{question, session_id?, use_planner?, use_critic?, stream?, max_iterations?, max_tool_calls?}` | Explain v1/v2 |
 | GET  | `/ui/...`                           | — the web console; only with `node.ui: true`, `404` otherwise | Phase 2B |
-| GET  | `/state`                            | `?kind=&status=&min-confidence=&related-to=&id=&subject=` — `kind` and `status` (`active`, `stale`, `unobservable`, `retired`) repeat or take a comma list; an unknown value is `400`. `pace` and `pace_since` say the attention level (`base` or `slow`) and when it last changed. Counts carry `properties_unobservable`, the properties whose collector is down. Carries `discovery`, the pair budget and how far it rationed, and `calibration`, each prediction basis's record (n, mean error, mean absolute error, hit rate) | State model |
+| GET  | `/state`                            | `?kind=&status=&min-confidence=&related-to=&id=&subject=` — `kind` and `status` (`active`, `stale`, `unobservable`, `retired`) repeat or take a comma list; an unknown value is `400`. When identity is enabled, `X-Di-State-Challenge` requests an `X-Di-State-Signature` response; a malformed challenge returns `400`. `pace` and `pace_since` say the attention level (`base` or `slow`) and when it last changed. Counts carry `properties_unobservable`, the properties whose collector is down. Carries `discovery`, the pair budget and how far it rationed, and `calibration`, each prediction basis's record (n, mean error, mean absolute error, hit rate) | State model |
 | GET  | `/state/properties/{id}`            | path only; `Accept: text/plain` renders the neighbourhood; `410` with `{id, retired_at, forgotten: true}` for a property forgotten after 24 h retired | State model |
 | POST | `/state/properties`                 | `Property`                                               | State model |
 | DELETE | `/state/properties/{id}`          | `?reason=&actor=` — `reason` required                    | State model |
@@ -1354,7 +1354,7 @@ A snapshot replays its review moment. `labelgen tools -snapshot <snapshots>/<id>
 | `peers.state_poll`       | `30s`   | How often to fetch each peer's map. `0s` disables polling, leaving `GET /state/cluster` to report only what a manual refresh collected. |
 | `peers.state_stale`      | `90s`   | How old a peer's snapshot may be before the cluster view marks it history. Nothing is deleted at this age: during a partition the last snapshot is all this agent has about that node. |
 | `peers.discovery`        | `false` | Discover Kubernetes peers using the chart's headless Service. Requires `POD_NAMESPACE` and the same HTTP port on all agents. |
-| `peers.identity.enabled` | `false` | Require pinned Ed25519 signatures for peer-state polling and discovery probes. |
+| `peers.identity.enabled` | `false` | Require pinned Ed25519 signatures for state polls and discovery probes; this does not authenticate the probed address or later requests. |
 | `peers.identity.private_key_file` | `""` | Local Ed25519 PKCS#8 PEM private key file. |
 | `peers.identity.pins_file` | `""` | JSON map of node IDs to base64-encoded raw Ed25519 public keys. |
 
@@ -1619,13 +1619,17 @@ base64-encoded 32-byte public key, including the local node. Keys must be unique
 per node; startup rejects missing or mismatched local pins. Files are loaded at
 startup; update and restart nodes to rotate keys. Protect the private file and
 distribute pins through a trusted channel. Signed mode rejects unsigned or
-unpinned peers and verifies a fresh challenge to prevent replay of a previous
-response. Signing is disabled by default; ordinary `/state` requests remain
+unpinned state and verifies a fresh challenge and the request method and target
+to prevent replay or substitution of a filtered response. Signing is disabled
+by default; ordinary `/state` requests remain
 unsigned, and only clients with identity enabled require verification. A valid
 response does not authenticate the URL or subsequent requests to it. Strict
-clients reject state responses larger than 8 MiB. The chart does not provision
-keys. This does not encrypt traffic, authenticate requesters or secure `/cost`,
-`/offers`, or other endpoints.
+discovery can register a relay of a pinned node's response, and `/cost` and
+`/offers` requests may then go to that relay. Verification refusals are recorded
+as `peer.state.refused` journal events rather than reachability failures. Strict
+clients reject state responses larger than 8 MiB; the server returns `500` if
+asked to sign one. The chart does not provision keys. This does not encrypt
+traffic, authenticate requesters or secure `/cost`, `/offers`, or other endpoints.
 
 ### HTTP surface
 
