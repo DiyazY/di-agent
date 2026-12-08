@@ -86,6 +86,7 @@ const (
 	EventAdmissionArrived EventKind = "admission.arrived"
 	EventPeerUnreachable  EventKind = "peer.unreachable"
 	EventPeerRecovered    EventKind = "peer.recovered"
+	EventPeerStateRefused EventKind = "peer.state.refused"
 
 	// EventDecisionRefused records a commit under an id the journal already holds:
 	// the second answer is not recorded, and this says that it was given.

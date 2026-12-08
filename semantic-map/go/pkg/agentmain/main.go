@@ -339,15 +339,8 @@ func Main() {
 	// itself. This is how a cluster-level question is answered without pretending the
 	// answer came from local observation.
 	peerState := statemap.NewPeerStore(cfg.Node.ID, cfg.Peers.StateStale)
-	peerFetcher := &peerStateFetcher{
-		// The registry, not the peers.urls list: a peer added at runtime via POST /peers is
-		// then polled without a restart.
-		registry: sm.Peers(),
-		client:   peers.NewClient(5 * time.Second),
-		store:    peerState,
-		state:    state,
-	}
-	peerFetcher.client.SetIdentity(peerIdentity)
+	// The registry includes peers added at runtime via POST /peers.
+	peerFetcher := newPeerStateFetcher(sm.Peers(), peerState, state, peerIdentity)
 
 	mux := http.NewServeMux()
 	registerRoutes(mux, sm, explainer)

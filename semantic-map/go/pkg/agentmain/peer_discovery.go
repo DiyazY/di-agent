@@ -33,7 +33,7 @@ type peerDiscovery struct {
 	misses   map[string]int
 }
 
-func newPeerDiscovery(registry *peers.Registry, self, namespace, addr string, identity ...*peers.Identity) (*peerDiscovery, error) {
+func newPeerDiscovery(registry *peers.Registry, self, namespace, addr string, identity *peers.Identity) (*peerDiscovery, error) {
 	if self == "" || namespace == "" {
 		return nil, errors.New("peer discovery requires a node ID and POD_NAMESPACE")
 	}
@@ -83,9 +83,8 @@ func newPeerDiscovery(registry *peers.Registry, self, namespace, addr string, id
 			return state.Owner, nil
 		},
 	}
-	if len(identity) > 0 && identity[0] != nil {
-		stateClient := peers.NewClientWithHTTPClient(client)
-		stateClient.SetIdentity(identity[0])
+	if identity != nil {
+		stateClient := peers.NewClientWithHTTPClient(client, identity)
 		discovery.probe = func(ctx context.Context, address string) (string, error) {
 			state, err := stateClient.State(ctx, address)
 			if err != nil {

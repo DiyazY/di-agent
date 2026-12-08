@@ -40,7 +40,7 @@ type stateResponse struct {
 // discovery, when non-nil, supplies the proposer's rationing counts for GET /state:
 // an empty candidate list means nothing only if the pairs were actually tested.
 func registerStateRoutes(mux *http.ServeMux, sm *statemap.Map, discovery func() (*types.DiscoveryCounts, error),
-	autonomyOf func() *autonomy.Status, identities ...*peers.Identity) {
+	autonomyOf func() *autonomy.Status, identity *peers.Identity) {
 	if sm == nil {
 		return
 	}
@@ -95,7 +95,7 @@ func registerStateRoutes(mux *http.ServeMux, sm *statemap.Map, discovery func() 
 		if autonomyOf != nil {
 			view.Autonomy = autonomyOf()
 		}
-		if len(identities) == 0 || identities[0] == nil || r.Header.Get(peers.StateChallengeHeader) == "" {
+		if identity == nil || r.Header.Get(peers.StateChallengeHeader) == "" {
 			writeJSON(w, view)
 			return
 		}
@@ -105,7 +105,12 @@ func registerStateRoutes(mux *http.ServeMux, sm *statemap.Map, discovery func() 
 			return
 		}
 		data = append(data, '\n')
-		signature, err := identities[0].Sign(r.Header.Get(peers.StateChallengeHeader), data)
+		if len(data) > peers.MaxSignedStateBytes {
+			log.Printf("state: signed response exceeds %d bytes", peers.MaxSignedStateBytes)
+			writeError(w, http.StatusInternalServerError, "signed state response exceeds size limit")
+			return
+		}
+		signature, err := identity.Sign(r.Header.Get(peers.StateChallengeHeader), r.Method, r.URL.RequestURI(), data)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

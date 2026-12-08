@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -71,12 +72,16 @@ func LoadIdentity(privatePath, pinsPath, self string) (*Identity, error) {
 	return result, nil
 }
 
-func stateMessage(challenge string, body []byte) ([]byte, error) {
+func stateMessage(challenge, method, target string, body []byte) ([]byte, error) {
 	nonce, err := base64.StdEncoding.DecodeString(challenge)
 	if err != nil || len(nonce) != 32 {
 		return nil, errors.New("invalid state challenge")
 	}
 	message := append([]byte("di-agent/state/v1\x00"), nonce...)
+	message = binary.BigEndian.AppendUint64(message, uint64(len(method)))
+	message = append(message, method...)
+	message = binary.BigEndian.AppendUint64(message, uint64(len(target)))
+	message = append(message, target...)
 	return append(message, body...), nil
 }
 
@@ -88,20 +93,20 @@ func NewStateChallenge() (string, error) {
 	return base64.StdEncoding.EncodeToString(nonce), nil
 }
 
-func (i *Identity) Sign(challenge string, body []byte) (string, error) {
-	message, err := stateMessage(challenge, body)
+func (i *Identity) Sign(challenge, method, target string, body []byte) (string, error) {
+	message, err := stateMessage(challenge, method, target, body)
 	if err != nil {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(ed25519.Sign(i.private, message)), nil
 }
 
-func (i *Identity) Verify(owner, challenge, signature string, body []byte) error {
+func (i *Identity) Verify(owner, challenge, method, target, signature string, body []byte) error {
 	key, ok := i.pins[owner]
 	if !ok {
 		return fmt.Errorf("node %q is not pinned", owner)
 	}
-	message, err := stateMessage(challenge, body)
+	message, err := stateMessage(challenge, method, target, body)
 	if err != nil {
 		return err
 	}

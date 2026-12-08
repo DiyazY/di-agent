@@ -354,21 +354,25 @@ type Client struct {
 // NewClient returns a Client with the given per-request timeout. Pass 0 to
 // disable the timeout (not recommended in production).
 func NewClient(timeout time.Duration) *Client {
-	return NewClientWithHTTPClient(&http.Client{Timeout: timeout})
+	return NewClientWithHTTPClient(&http.Client{Timeout: timeout}, nil)
 }
 
-// NewClientWithHTTPClient uses the supplied client for peer requests.
-func NewClientWithHTTPClient(client *http.Client) *Client {
+// NewStateClient enables signed-state verification when identity is non-nil.
+func NewStateClient(timeout time.Duration, identity *Identity) *Client {
+	return NewClientWithHTTPClient(&http.Client{Timeout: timeout}, identity)
+}
+
+// NewClientWithHTTPClient uses the supplied client and optional state identity.
+func NewClientWithHTTPClient(client *http.Client, identity *Identity) *Client {
 	return &Client{
-		http:    client,
-		Timeout: client.Timeout,
+		http:     client,
+		Timeout:  client.Timeout,
+		identity: identity,
 	}
 }
 
-// SetIdentity enables strict signed-state verification for this client.
-func (c *Client) SetIdentity(identity *Identity) {
-	c.identity = identity
-}
+// ErrUnverifiedState indicates that a peer's response cannot be accepted as state.
+var ErrUnverifiedState = errors.New("unverified peer state")
 
 // ActionCost mirrors the daemon's /cost response. Defined locally so this
 // package stays independent of pkg/agentmain — peers.Client only knows the wire
@@ -448,9 +452,9 @@ func (c *Client) State(ctx context.Context, peerURL string) (*statemap.PeerState
 	}
 	client := c.http
 	if c.identity != nil {
-		copy := *client
-		copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		client = &copy
+		strictClient := *client
+		strictClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &strictClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -467,37 +471,48 @@ func (c *Client) State(ctx context.Context, peerURL string) (*statemap.PeerState
 			return nil, fmt.Errorf("peers.Client.State: read error response: %w", err)
 		}
 		if c.identity != nil && len(data) > MaxSignedStateBytes {
-			return nil, fmt.Errorf("peers.Client.State: peer %s returned %d with oversized error response",
-				peerURL, resp.StatusCode)
+			return nil, fmt.Errorf("peers.Client.State: %w: peer %s returned %d with oversized error response",
+				ErrUnverifiedState, peerURL, resp.StatusCode)
+		}
+		if c.identity != nil {
+			return nil, fmt.Errorf("peers.Client.State: %w: peer %s returned %d: %s",
+				ErrUnverifiedState, peerURL, resp.StatusCode, strings.TrimSpace(string(data)))
 		}
 		return nil, fmt.Errorf("peers.Client.State: peer %s returned %d: %s",
 			peerURL, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	var view statemap.StateView
+	var data []byte
 	if c.identity == nil {
 		err = json.NewDecoder(resp.Body).Decode(&view)
 	} else {
-		var data []byte
 		data, err = io.ReadAll(io.LimitReader(resp.Body, MaxSignedStateBytes+1))
-		if err == nil && len(data) > MaxSignedStateBytes {
-			err = errors.New("signed state response exceeds size limit")
+		if err != nil {
+			return nil, fmt.Errorf("peers.Client.State: read: %w", err)
 		}
-		if err == nil {
-			err = json.Unmarshal(data, &view)
+		if len(data) > MaxSignedStateBytes {
+			return nil, fmt.Errorf("peers.Client.State: %w: signed state response exceeds size limit", ErrUnverifiedState)
 		}
-		if err == nil {
-			err = c.identity.Verify(view.Owner, challenge, resp.Header.Get(StateSignatureHeader), data)
-		}
+		err = json.Unmarshal(data, &view)
 	}
 	if err != nil {
+		if c.identity != nil {
+			return nil, fmt.Errorf("peers.Client.State: %w: decode: %v", ErrUnverifiedState, err)
+		}
 		return nil, fmt.Errorf("peers.Client.State: decode: %w", err)
 	}
 	if view.Owner == "" {
 		// Refused here rather than stored and puzzled over later: unattributed state is
 		// the one kind that could quietly be read as someone else's.
-		return nil, fmt.Errorf("peers.Client.State: peer %s returned state naming no owner: "+
+		return nil, fmt.Errorf("peers.Client.State: %w: peer %s returned state naming no owner: "+
 			"that agent is running without a node identity, so its properties cannot be "+
-			"attributed to a system", peerURL)
+			"attributed to a system", ErrUnverifiedState, peerURL)
+	}
+	if c.identity != nil {
+		if err := c.identity.Verify(view.Owner, challenge, req.Method, req.URL.RequestURI(),
+			resp.Header.Get(StateSignatureHeader), data); err != nil {
+			return nil, fmt.Errorf("peers.Client.State: %w: verify: %v", ErrUnverifiedState, err)
+		}
 	}
 	st := statemap.PeerStateFrom(peerURL, view, time.Now())
 	return &st, nil
