@@ -9,10 +9,12 @@ import json
 import math
 import os
 import re
+import signal
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -704,6 +706,303 @@ class TestCollectScript(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("study lock is missing or unreadable", result.stderr)
 
+    @unittest.skipIf(shutil.which("jq") is None, "page-cache probe requires jq")
+    def test_pagecache_probe_checks_rises_and_skips_non_nvme(self):
+        with tempfile.TemporaryDirectory() as root:
+            fakebin = os.path.join(root, "bin")
+            os.makedirs(fakebin)
+            fake_dd = os.path.join(fakebin, "dd")
+            with open(fake_dd, "w") as fh:
+                fh.write("""#!/bin/sh
+if [ "${1:-}" = --version ]; then
+    [ "${DD_GNU:-1}" = 1 ] || exit 1
+    echo 'dd (GNU coreutils)'
+    exit 0
+fi
+printf '%s\\n' "$*" >>"$DD_LOG"
+output=
+for arg do case "$arg" in of=*) output=${arg#of=} ;; esac; done
+case " $* " in *"if=/dev/zero"*) printf x >"$output" ;; esac
+""")
+            os.chmod(fake_dd, 0o755)
+            fake_cat = os.path.join(fakebin, "cat")
+            with open(fake_cat, "w") as fh:
+                fh.write('#!/bin/sh\nprintf read >"$READ_MARKER"\n'
+                          'printf "Cached: %s kB\\n" "$MEMINFO_AFTER_KIB" >"$MEMINFO_PATH"\n'
+                          'exec /bin/cat "$@"\n')
+            os.chmod(fake_cat, 0o755)
+            functions = ""
+            for name in ("netdata_sample_wait", "ram_dims_rising", "ram_dims_delta_mib", "meminfo_cached_mib",
+                         "pagecache_probe", "preflight_refuse", "pagecache_refuse_if_needed"):
+                functions += subprocess.check_output(
+                    ["sed", "-n", f"/^{name}()/,/^}}/p", COLLECT], text=True) + "\n"
+            harness = functions + r"""
+netdata_ram() {
+    local calls=0
+    if [ -f "$NETDATA_COUNT_FILE" ]; then read -r calls <"$NETDATA_COUNT_FILE"; fi
+    calls=$((calls + 1))
+    printf '%s\n' "$calls" >"$NETDATA_COUNT_FILE"
+    if [ "${FAIL_NETDATA_AT:-}" = "$calls" ]; then return 1; fi
+    if [ -f "$READ_MARKER" ] && [ "${NETDATA_RISE:-1}" = 1 ]; then
+        printf '{"cached":201,"free":300}\n'
+    else
+        printf '{"cached":1,"free":500}\n'
+    fi
+}
+sleep() { printf '%s\n' "$1" >>"$SLEEP_LOG"; }
+"""
+            helpers = (harness + 'wait=$(netdata_sample_wait)\n'
+                       'pagecache_probe "$KIND" "$PROBE_DIR" "$wait" "$MEMINFO_PATH"\n')
+            fake_curl = os.path.join(fakebin, "curl")
+            with open(fake_curl, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$*" >>"$CURL_LOG"\nprintf "%s\\n" "$CHART_JSON"\n')
+            os.chmod(fake_curl, 0o755)
+            probe_dir = os.path.join(root, "k0s")
+            os.makedirs(probe_dir)
+            meminfo_path = os.path.join(root, "meminfo")
+            with open(meminfo_path, "w") as fh:
+                fh.write("Cached: 102400 kB\n")
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"],
+                       DD_LOG=os.path.join(root, "dd.log"),
+                       NETDATA_COUNT_FILE=os.path.join(root, "netdata.count"),
+                       READ_MARKER=os.path.join(root, "read.marker"),
+                       SLEEP_LOG=os.path.join(root, "sleep.log"),
+                       CURL_LOG=os.path.join(root, "curl.log"), NETDATA="http://netdata",
+                       CHART_JSON='{"update_every":3}',
+                       MEMINFO_PATH=meminfo_path, MEMINFO_AFTER_KIB="256000",
+                       PROBE_DIR=probe_dir, KIND="nvme")
+            result = subprocess.run(["bash", "-c", helpers], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["dims"], ["cached"])
+            self.assertEqual(report["probe"], "file")
+            self.assertIsNone(report["error"])
+            self.assertEqual(report["check"]["meminfo_cached_rise_mib"], 150)
+            self.assertEqual(report["check"]["netdata_rises_mib"]["cached"], 200)
+            self.assertEqual(os.listdir(probe_dir), [])
+            with open(env["SLEEP_LOG"]) as fh:
+                self.assertEqual(fh.read().splitlines(), ["6", "6"])
+            with open(env["CURL_LOG"]) as fh:
+                self.assertIn("http://netdata/api/v1/chart?chart=system.ram", fh.read())
+            with open(env["DD_LOG"]) as fh:
+                dd_calls = fh.read()
+            self.assertIn("bs=1M count=256 conv=fsync", dd_calls)
+            self.assertIn("iflag=nocache count=0", dd_calls)
+            self.assertIn("oflag=nocache conv=notrunc,fdatasync count=0", dd_calls)
+
+            for kind in ("sd", "other", "null"):
+                skip_dir = os.path.join(root, f"skip-{kind}")
+                os.makedirs(skip_dir)
+                result = subprocess.run(["bash", "-c", helpers], capture_output=True, text=True,
+                                        env=dict(env, KIND=kind, PROBE_DIR=skip_dir))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                skipped = json.loads(result.stdout)
+                self.assertEqual(skipped["dims"], [])
+                self.assertEqual(skipped["probe"], f"skipped ({kind})")
+                self.assertEqual(os.listdir(skip_dir), [])
+
+            no_gnu_dir = os.path.join(root, "no-gnu")
+            os.makedirs(no_gnu_dir)
+            result = subprocess.run(["bash", "-c", helpers], capture_output=True, text=True,
+                                    env=dict(env, DD_GNU="0", KIND="nvme", PROBE_DIR=no_gnu_dir))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["probe"], "skipped (no GNU dd)")
+            self.assertEqual(os.listdir(no_gnu_dir), [])
+
+            def reset_probe_fixtures(meminfo_after="102400", netdata_rise="0"):
+                with open(meminfo_path, "w") as fh:
+                    fh.write("Cached: 102400 kB\n")
+                for path in (env["READ_MARKER"], env["NETDATA_COUNT_FILE"], env["SLEEP_LOG"]):
+                    if os.path.exists(path):
+                        os.unlink(path)
+                return dict(env, MEMINFO_AFTER_KIB=meminfo_after, NETDATA_RISE=netdata_rise)
+
+            def check_refusal(name, expected_error, meminfo_after="102400", netdata_rise="0"):
+                out = os.path.join(root, name)
+                probe_path = os.path.join(root, name + "-probe")
+                os.makedirs(out)
+                os.makedirs(probe_path)
+                refusal_script = (harness + 'wait=$(netdata_sample_wait)\n'
+                                  'report=$(pagecache_probe "$KIND" "$PROBE_DIR" "$wait" "$MEMINFO_PATH")\n'
+                                  'pagecache_refuse_if_needed "$OUT" \'[]\' "$report"\n')
+                result = subprocess.run(
+                    ["bash", "-c", refusal_script], capture_output=True, text=True,
+                    env=dict(reset_probe_fixtures(meminfo_after, netdata_rise), CHART_JSON='{"update_every":3}',
+                             OUT=out, PROBE_DIR=probe_path))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                with open(os.path.join(out, "preflight.json")) as fh:
+                    refusal = json.load(fh)
+                self.assertEqual(refusal["preflight_errors"], [expected_error])
+                self.assertIn("meminfo_cached_rise_mib", refusal["ram_pagecache_check"])
+                self.assertIn("netdata_rises_mib", refusal["ram_pagecache_check"])
+                self.assertEqual(os.listdir(probe_path), [])
+
+            check_refusal("no-rises", "cache drop failed")
+            check_refusal("netdata-missed", "Netdata did not see the page cache",
+                          meminfo_after="256000", netdata_rise="0")
+            check_refusal("meminfo-missed", "/proc/meminfo Cached did not rise by 150 MiB",
+                          meminfo_after="102400", netdata_rise="1")
+
+            catbin = os.path.join(root, "bad-cat")
+            os.makedirs(catbin)
+            with open(os.path.join(catbin, "cat"), "w") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(catbin, "cat"), 0o755)
+            read_fail_dir = os.path.join(root, "read-fail")
+            os.makedirs(read_fail_dir)
+            result = subprocess.run(
+                ["bash", "-c", helpers], capture_output=True, text=True,
+                env=dict(reset_probe_fixtures(), CHART_JSON='{"update_every":3}',
+                         PATH=catbin + os.pathsep + env["PATH"],
+                         PROBE_DIR=read_fail_dir))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(os.listdir(read_fail_dir), [])
+
+            netdata_fail_dir = os.path.join(root, "netdata-fail")
+            os.makedirs(netdata_fail_dir)
+            result = subprocess.run(
+                ["bash", "-c", helpers], capture_output=True, text=True,
+                env=dict(reset_probe_fixtures(), CHART_JSON='{"update_every":3}', FAIL_NETDATA_AT="1",
+                         NETDATA_COUNT_FILE=os.path.join(root, "fail.count"),
+                         PROBE_DIR=netdata_fail_dir))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(os.listdir(netdata_fail_dir), [])
+
+    @unittest.skipIf(shutil.which("jq") is None, "Netdata sample wait requires jq")
+    def test_netdata_update_every_waits_after_tmpfs_write(self):
+        with tempfile.TemporaryDirectory() as root:
+            fakebin = os.path.join(root, "bin")
+            os.makedirs(fakebin)
+            fake_dd = os.path.join(fakebin, "dd")
+            with open(fake_dd, "w") as fh:
+                fh.write("""#!/bin/sh
+output=
+for arg do case "$arg" in of=*) output=${arg#of=} ;; esac; done
+printf x >"$output"
+""")
+            os.chmod(fake_dd, 0o755)
+            fake_curl = os.path.join(fakebin, "curl")
+            with open(fake_curl, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$CHART_JSON"\n')
+            os.chmod(fake_curl, 0o755)
+            wait_fn = subprocess.check_output(
+                ["sed", "-n", "/^netdata_sample_wait()/,/^}/p", COLLECT], text=True)
+            shmem_fn = subprocess.check_output(
+                ["sed", "-n", "/^ram_shmem_after_write()/,/^}/p", COLLECT], text=True)
+            script = (wait_fn + "\n" + shmem_fn + r"""
+netdata_ram() { printf '{"used":10}\n'; }
+sleep() { printf '%s\n' "$1" >>"$SLEEP_LOG"; }
+wait=$(netdata_sample_wait)
+ram_shmem_after_write "$wait" "$SHMEM_FILE" >/dev/null
+printf '%s\n' "$wait"
+""")
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"],
+                       NETDATA="http://netdata", CHART_JSON='{"update_every":3}',
+                       SLEEP_LOG=os.path.join(root, "sleep.log"),
+                       SHMEM_FILE=os.path.join(root, "shmem-probe"))
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "6")
+            with open(env["SLEEP_LOG"]) as fh:
+                self.assertEqual(fh.read().splitlines(), ["6"])
+            result = subprocess.run(["bash", "-c", wait_fn + "\nnetdata_sample_wait\n"],
+                                    capture_output=True, text=True,
+                                    env=dict(env, CHART_JSON="{}"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "4")
+
+    @unittest.skipIf(shutil.which("jq") is None, "storage snapshot composition requires jq")
+    def test_storage_snapshot_follows_pagecache_probe(self):
+        with tempfile.TemporaryDirectory() as d:
+            function = subprocess.check_output(
+                ["sed", "-n", "/^pagecache_storage_snapshot()/,/^}/p", COLLECT], text=True)
+            script = function + r"""
+pagecache_probe() {
+    printf 'pagecache\n' >>"$TRACE"
+    printf '%s\n' '{"dims":["cached"],"probe":"file","check":{},"error":null}'
+}
+storage_facts() {
+    printf 'storage\n' >>"$TRACE"
+    printf '%s\n' '{"sectors_written":100}'
+}
+pagecache_storage_snapshot nvme /tmp 6
+"""
+            trace = os.path.join(d, "order")
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    env=dict(os.environ, TRACE=trace))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(trace) as fh:
+                self.assertEqual(fh.read().splitlines(), ["pagecache", "storage"])
+            facts = json.loads(result.stdout)
+            self.assertEqual(facts["storage"]["sectors_written"], 100)
+            self.assertEqual(facts["pagecache"]["probe"], "file")
+
+    def test_sigint_during_pagecache_probe_removes_temp_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            fakebin = os.path.join(root, "bin")
+            os.makedirs(fakebin)
+            fake_dd = os.path.join(fakebin, "dd")
+            with open(fake_dd, "w") as fh:
+                fh.write("""#!/bin/sh
+if [ "${1:-}" = --version ]; then echo 'dd (GNU coreutils)'; exit 0; fi
+output=
+for arg do case "$arg" in of=*) output=${arg#of=} ;; esac; done
+case " $* " in *"if=/dev/zero"*) printf x >"$output" ;; esac
+""")
+            os.chmod(fake_dd, 0o755)
+            fake_cat = os.path.join(fakebin, "cat")
+            with open(fake_cat, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "Cached: 256000 kB\\n" >"$MEMINFO_PATH"\nexec /bin/cat "$@"\n')
+            os.chmod(fake_cat, 0o755)
+            functions = ""
+            for name in ("ram_dims_rising", "ram_dims_delta_mib", "meminfo_cached_mib", "pagecache_probe"):
+                functions += subprocess.check_output(
+                    ["sed", "-n", f"/^{name}()/,/^}}/p", COLLECT], text=True) + "\n"
+            script = functions + r"""
+netdata_ram() { printf '{"cached":1,"free":500}\n'; }
+sleep() { : >"$SLEEP_MARKER"; /bin/sleep 30; }
+pagecache_probe nvme "$PROBE_DIR" 4 "$MEMINFO_PATH"
+"""
+            probe_dir = os.path.join(root, "k0s")
+            os.makedirs(probe_dir)
+            meminfo_path = os.path.join(root, "meminfo")
+            with open(meminfo_path, "w") as fh:
+                fh.write("Cached: 102400 kB\n")
+            sleep_marker = os.path.join(root, "sleep.marker")
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"],
+                       PROBE_DIR=probe_dir, MEMINFO_PATH=meminfo_path,
+                       SLEEP_MARKER=sleep_marker)
+            proc = subprocess.Popen(["bash", "-c", script], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if os.path.exists(sleep_marker):
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(sleep_marker), "probe did not reach its wait")
+            self.assertTrue(any(name.startswith(".realset-pagecache.") for name in os.listdir(probe_dir)))
+            os.killpg(proc.pid, signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=10)
+            self.assertNotEqual(proc.returncode, 0, stdout + stderr)
+            self.assertEqual(os.listdir(probe_dir), [])
+
+    def test_stale_pagecache_files_are_removed_and_logged(self):
+        with tempfile.TemporaryDirectory() as d:
+            stale = os.path.join(d, ".realset-pagecache.old")
+            other = os.path.join(d, "keep")
+            open(stale, "w").close()
+            open(other, "w").close()
+            function = subprocess.check_output(
+                ["sed", "-n", "/^remove_stale_pagecache_files()/,/^}/p", COLLECT], text=True)
+            result = subprocess.run(["bash", "-c", function + f'\nremove_stale_pagecache_files "{d}"\n'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.exists(other))
+            self.assertIn(stale, result.stderr)
+
     def test_system_pods_preflight_uses_fake_kubectl(self):
         with tempfile.TemporaryDirectory() as d:
             fakebin = os.path.join(d, "bin")
@@ -812,7 +1111,7 @@ class TestCollectScript(unittest.TestCase):
             function = subprocess.check_output(
                 ["sed", "-n", "/^preflight_refuse()/,/^}/p", COLLECT], text=True)
             script = (f'OUT="{out}"\n{function}\n'
-                      'preflight_refuse "$OUT" \'[]\' "kube-system pod refused" "agent missing"\n')
+                      'preflight_refuse "$OUT" \'[]\' null "kube-system pod refused" "agent missing"\n')
             env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"])
             result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode, 1)
