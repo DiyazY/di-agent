@@ -51,7 +51,7 @@ func stateFixtureWith(t *testing.T, j *statemap.Journal, withLog bool) (*statema
 		t.Fatalf("seed: %v", err)
 	}
 	mux := http.NewServeMux()
-	registerStateRoutes(mux, sm, nil, nil)
+	registerStateRoutes(mux, sm, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return sm, srv
@@ -204,7 +204,7 @@ func TestJournalRouteShowsRestoreFailedFirst(t *testing.T) {
 		t.Fatalf("Load = %+v, %v; want a cold start", r, err)
 	}
 	mux := http.NewServeMux()
-	registerStateRoutes(mux, sm, nil, nil)
+	registerStateRoutes(mux, sm, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	var journal struct {
@@ -242,7 +242,7 @@ func TestJournalEventsCarrySeqAcrossRestore(t *testing.T) {
 		}
 	}
 	mux := http.NewServeMux()
-	registerStateRoutes(mux, sm2, nil, nil)
+	registerStateRoutes(mux, sm2, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
@@ -706,7 +706,7 @@ func TestEstimate_RegimeCaveatIsServed(t *testing.T) {
 	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
 	sm.SetClock(func() time.Time { return now })
 	mux := http.NewServeMux()
-	registerStateRoutes(mux, sm, nil, nil)
+	registerStateRoutes(mux, sm, nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 

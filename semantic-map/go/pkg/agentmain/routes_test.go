@@ -1237,7 +1237,7 @@ func TestIngestSample_OldReadingIsCountedNotRecorded(t *testing.T) {
 	// The test agent mounts the ingest routes only; /state is read through the
 	// state routes over the same map.
 	mux := http.NewServeMux()
-	registerStateRoutes(mux, sm.State(), nil, nil)
+	registerStateRoutes(mux, sm.State(), nil, nil, nil)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	var view statemap.StateView

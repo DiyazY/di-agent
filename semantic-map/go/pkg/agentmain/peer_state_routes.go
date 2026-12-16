@@ -2,6 +2,7 @@ package agentmain
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"sync"
@@ -37,6 +38,18 @@ type peerStateFetcher struct {
 	state *statemap.Map
 	mu    sync.Mutex
 	down  map[string]bool // by URL: a failure yields only the URL
+}
+
+func newPeerStateFetcher(registry *peers.Registry, store *statemap.PeerStore, state *statemap.Map, identity *peers.Identity) *peerStateFetcher {
+	return &peerStateFetcher{registry: registry, client: peers.NewStateClient(5*time.Second, identity), store: store, state: state}
+}
+
+func (f *peerStateFetcher) refuse(d *peers.Descriptor, err error) {
+	log.Printf("peer state: refusing state from %s: %v", d.URL, err)
+	if f.state != nil {
+		f.state.RecordEvent(statemap.EventPeerStateRefused, d.ID, "agent",
+			map[string]any{"peer": d.ID, "url": d.URL, "error": err.Error()})
+	}
 }
 
 // note journals a change of reachability, never a repeat.
@@ -76,8 +89,12 @@ func (f *peerStateFetcher) fetchAll(ctx context.Context) (ok, failed int) {
 		}
 		st, err := f.client.State(ctx, d.URL)
 		if err != nil {
-			f.store.RecordFailure(d.URL, err)
-			f.note(d, err)
+			if errors.Is(err, peers.ErrUnverifiedState) {
+				f.refuse(d, err)
+			} else {
+				f.store.RecordFailure(d.URL, err)
+				f.note(d, err)
+			}
 			failed++
 			continue
 		}
@@ -85,8 +102,7 @@ func (f *peerStateFetcher) fetchAll(ctx context.Context) (ok, failed int) {
 			// A refusal is not a transport failure: the peer answered, and what it said
 			// could not be attributed. Recording it as unreachable would hide a
 			// configuration problem behind a network-shaped symptom.
-			log.Printf("peer state: refusing state from %s: %v", d.URL, err)
-			f.note(d, err)
+			f.refuse(d, err)
 			failed++
 			continue
 		}
