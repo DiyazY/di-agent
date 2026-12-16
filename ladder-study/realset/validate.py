@@ -26,6 +26,9 @@ A session is valid when all of these hold:
    cycle line); its cap being reached is a warning (later cycles have no snapshot);
 6. every planted pod was Running within 60 s of its apply and had no restart before its
    delete; every host-level unit was active when started.
+7. no kube-system pod restart count rose between the preflight and teardown snapshots; no
+   kube-system pod became unready or stopped after a failed container exit. Older sessions
+   without either snapshot receive a warning and retain their prior verdict.
 
 An invalid session is discarded whole and rerun with the same plan into a new directory;
 the discard and its reasons are logged (private log). Warnings (disk writes over the SD
@@ -49,6 +52,7 @@ Two checks narrow what is labelled without invalidating the session:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import glob
 import hashlib
 import json
@@ -82,6 +86,228 @@ def _json(path):
             return json.load(fh)
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _utc_timestamp(value, label):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} is invalid")
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"{label} is invalid")
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.astimezone(timezone.utc)
+
+
+def _system_pods(payload):
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise ValueError("k0s returned no kube-system pod list")
+    pods, names = [], set()
+    for pod in payload["items"]:
+        if not isinstance(pod, dict):
+            raise ValueError("kube-system pod entry is malformed")
+        metadata = pod.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            raise ValueError("kube-system pod metadata is malformed")
+        name = metadata.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("kube-system pod has no name")
+        if name in names:
+            raise ValueError(f"duplicate kube-system pod {name}")
+        names.add(name)
+        uid = metadata.get("uid")
+        if not isinstance(uid, str) or not uid:
+            raise ValueError(f"kube-system pod {name} has no uid")
+        pod_status = pod.get("status") or {}
+        if not isinstance(pod_status, dict):
+            raise ValueError(f"kube-system pod {name} has malformed status")
+        start_time = pod_status.get("startTime") or metadata.get("creationTimestamp")
+        if start_time:
+            _utc_timestamp(start_time, f"kube-system pod {name} start time")
+        statuses = []
+        for field in ("initContainerStatuses", "containerStatuses", "ephemeralContainerStatuses"):
+            values = pod_status.get(field) or []
+            if not isinstance(values, list):
+                raise ValueError(f"kube-system pod {name} has malformed {field}")
+            if any(not isinstance(value, dict) for value in values):
+                raise ValueError(f"kube-system pod {name} has malformed {field}")
+            statuses.extend(values)
+        restart_count, last_restart, unknown_time, containers = 0, None, False, []
+        for status in statuses:
+            container_name = status.get("name")
+            if not isinstance(container_name, str) or not container_name:
+                raise ValueError(f"kube-system pod {name} has a container without a name")
+            count = status.get("restartCount", 0)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise ValueError(f"kube-system pod {name} has an invalid restart count")
+            restart_count += count
+            state = status.get("state") or {}
+            if not isinstance(state, dict):
+                raise ValueError(f"kube-system pod {name} has malformed container state")
+            active_states = [key for key in ("running", "waiting", "terminated") if key in state]
+            if len(active_states) > 1:
+                raise ValueError(f"kube-system pod {name} has ambiguous container state")
+            state_name = active_states[0] if active_states else "unknown"
+            current_state = state.get(state_name) or {} if state_name != "unknown" else {}
+            if not isinstance(current_state, dict):
+                raise ValueError(f"kube-system pod {name} has malformed {state_name} state")
+            last_state = status.get("lastState") or {}
+            if not isinstance(last_state, dict):
+                raise ValueError(f"kube-system pod {name} has malformed last state")
+            last_states = [key for key in ("running", "waiting", "terminated") if key in last_state]
+            if len(last_states) > 1:
+                raise ValueError(f"kube-system pod {name} has ambiguous last state")
+            last_state_name = last_states[0] if last_states else None
+            last_terminated = last_state.get("terminated") or {}
+            if not isinstance(last_terminated, dict):
+                raise ValueError(f"kube-system pod {name} has malformed termination state")
+            exit_code = current_state.get("exitCode") if state_name == "terminated" else None
+            last_exit_code = last_terminated.get("exitCode")
+            if any(code is not None and (not isinstance(code, int) or isinstance(code, bool))
+                   for code in (exit_code, last_exit_code)):
+                raise ValueError(f"kube-system pod {name} has an invalid container exit code")
+            containers.append({
+                "name": container_name,
+                "state": state_name,
+                "reason": current_state.get("reason"),
+                "exit_code": exit_code,
+                "last_state": last_state_name,
+                "last_reason": last_terminated.get("reason"),
+                "last_exit_code": last_exit_code,
+            })
+            if count:
+                finished_at = last_terminated.get("finishedAt")
+                if not finished_at:
+                    unknown_time = True
+                    continue
+                at = _utc_timestamp(finished_at, f"kube-system pod {name} last restart time")
+                if last_restart is None or at > last_restart[0]:
+                    last_restart = (at, finished_at)
+        conditions = pod_status.get("conditions") or []
+        if not isinstance(conditions, list):
+            raise ValueError(f"kube-system pod {name} has malformed conditions")
+        ready = any(c.get("type") == "Ready" and c.get("status") == "True"
+                    for c in conditions if isinstance(c, dict))
+        row = {"name": name, "uid": uid, "phase": pod_status.get("phase"), "ready": ready,
+               "restart_count": restart_count, "start_time": start_time, "containers": containers}
+        if last_restart:
+            row["last_restart_at"] = last_restart[1]
+        if unknown_time:
+            row["restart_time_unknown"] = True
+        pods.append(row)
+    return pods
+
+
+def check_system_pods(payload, now=None):
+    """Snapshot kube-system pods and refuse unstable, recently created, or unmeasurable ones."""
+    pods = _system_pods(payload)
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    reasons = []
+    if not pods:
+        reasons.append("kube-system returned no pods")
+    for pod in pods:
+        name = pod["name"]
+        if pod["phase"] != "Succeeded" and not pod["ready"]:
+            reasons.append(f"kube-system pod {name} is not Ready")
+        start_time = pod.get("start_time")
+        recent_start = False
+        if not start_time:
+            reasons.append(f"kube-system pod {name} has no start time")
+        else:
+            age = (now - _utc_timestamp(start_time, f"kube-system pod {name} start time")).total_seconds()
+            if age < 0:
+                reasons.append(f"kube-system pod {name} has a future start time")
+            elif age <= 300:
+                recent_start = True
+                reasons.append(f"kube-system pod {name} started within the last 5 minutes")
+        if pod.get("restart_time_unknown") and recent_start:
+            reasons.append(f"kube-system pod {name} restart time is unknown for a recently started pod")
+        if "last_restart_at" in pod:
+            age = (now - _utc_timestamp(pod["last_restart_at"],
+                                        f"kube-system pod {name} last restart time")).total_seconds()
+            if age < 0:
+                reasons.append(f"kube-system pod {name} has a future last restart time")
+            elif age <= 300:
+                reasons.append(f"kube-system pod {name} restarted within the last 5 minutes")
+    return {"pods": pods, "reasons": reasons}
+
+
+def check_system_pod_restarts(start, end):
+    """(reasons, warnings) comparing preflight and teardown kube-system counts."""
+    if isinstance(start, dict) and start.get("error"):
+        return [f"kube-system preflight snapshot failed: {start['error']}"], []
+    if start is None and end is None:
+        return [], ["kube-system restart counts unavailable (legacy session); D-10 not checked"]
+    if start is not None and end is None:
+        return ["kube-system teardown restart count snapshot is missing"], []
+    if start is None:
+        return ["kube-system preflight restart count snapshot is missing"], []
+    if isinstance(end, dict) and end.get("error"):
+        return [f"kube-system teardown snapshot failed: {end['error']}"], []
+    if isinstance(start, dict):
+        start = start.get("pods")
+    if isinstance(end, dict):
+        end = end.get("pods")
+    if not isinstance(start, list) or not isinstance(end, list):
+        return ["kube-system restart count snapshots are malformed"], []
+
+    def by_name(rows, label):
+        result = {}
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                raise ValueError(f"{label} kube-system snapshot has a malformed pod")
+            if not isinstance(row.get("uid"), str) or not row["uid"]:
+                raise ValueError(f"{label} kube-system snapshot pod {row['name']} has no uid")
+            count = row.get("restart_count")
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise ValueError(f"{label} kube-system snapshot has an invalid restart count")
+            if not isinstance(row.get("ready"), bool) or not isinstance(row.get("containers"), list):
+                raise ValueError(f"{label} kube-system snapshot pod {row['name']} is incomplete")
+            if row["name"] in result:
+                raise ValueError(f"{label} kube-system snapshot repeats pod {row['name']}")
+            result[row["name"]] = row
+        return result
+
+    try:
+        before, after = by_name(start, "preflight"), by_name(end, "teardown")
+    except ValueError as exc:
+        return [str(exc)], []
+    if not before or not after:
+        return ["kube-system restart count snapshot has no pods"], []
+
+    reasons = []
+    for name, old in before.items():
+        new = after.get(name)
+        if new is None:
+            reasons.append(f"kube-system pod {name} is missing from teardown snapshot")
+            continue
+        if old["uid"] != new["uid"]:
+            reasons.append(f"kube-system pod {name} was replaced during the session")
+        elif new["restart_count"] > old["restart_count"]:
+            reasons.append(f"kube-system pod {name} restart count rose from "
+                           f"{old['restart_count']} to {new['restart_count']}")
+    for name, new in after.items():
+        if new.get("phase") != "Succeeded" and not new["ready"]:
+            reasons.append(f"kube-system pod {name} was not Ready at teardown")
+        for container in new["containers"]:
+            if not isinstance(container, dict):
+                reasons.append(f"kube-system pod {name} has a malformed container snapshot")
+                continue
+            state, exit_code, last_exit = (container.get("state"), container.get("exit_code"),
+                                           container.get("last_exit_code"))
+            if state == "terminated" and isinstance(exit_code, int) and exit_code != 0:
+                reasons.append(f"kube-system pod {name} container {container.get('name')} terminated "
+                               f"with exit code {exit_code} ({container.get('reason') or 'unknown reason'})")
+            elif state == "waiting" and isinstance(last_exit, int) and last_exit != 0:
+                reasons.append(f"kube-system pod {name} container {container.get('name')} is waiting after "
+                               f"exit code {last_exit} ({container.get('last_reason') or 'unknown reason'})")
+        if name not in before and new["restart_count"] > 0:
+            reasons.append(f"kube-system pod {name} appeared with restart count {new['restart_count']}")
+    return reasons, []
 
 
 def journal_files(d):
@@ -365,7 +591,21 @@ def validate(d) -> dict:
     warnings += fw + cw2
     stats.update({"follower_throttled_share": shares, "contention_delta": deltas})
 
-    pre = _json(os.path.join(d, "preflight.json")) or {}
+    pre_path = os.path.join(d, "preflight.json")
+    pre_loaded = _json(pre_path)
+    pre = pre_loaded if isinstance(pre_loaded, dict) else {}
+    system_end_path = os.path.join(d, "system_pods_end.json")
+    system_end = _json(system_end_path)
+    system_start = pre.get("system_pods")
+    if os.path.exists(pre_path) and not isinstance(pre_loaded, dict):
+        system_start = {"error": "preflight.json is malformed"}
+    elif "system_pods" in pre and not isinstance(system_start, list):
+        system_start = {"error": "preflight.json has a malformed system_pods snapshot"}
+    if os.path.exists(system_end_path) and system_end is None:
+        system_end = {"error": "system_pods_end.json is malformed"}
+    system_reasons, system_warnings = check_system_pod_restarts(system_start, system_end)
+    reasons += system_reasons
+    warnings += system_warnings
     endst = _jsonl(os.path.join(d, "storage_end.json"))
     try:
         s0 = pre["storage"]["/var/lib/k0s"]
@@ -384,6 +624,19 @@ def validate(d) -> dict:
 
 def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
+    if args and args[0] in ("--check-system-pods", "--system-pods-snapshot"):
+        try:
+            payload = json.load(sys.stdin)
+            if args[0] == "--check-system-pods":
+                result = check_system_pods(payload)
+                print(json.dumps(result))
+                return 0 if not result["reasons"] else 1
+            result = {"pods": _system_pods(payload)}
+            print(json.dumps(result))
+            return 0
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(json.dumps({"error": str(exc), "pods": []}))
+            return 2
     if args and args[0] == "--journal-files":
         files = journal_files(args[1])
         if not files or any("," in f for f in files):

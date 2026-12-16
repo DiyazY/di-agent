@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -476,6 +477,153 @@ class TestValidate(unittest.TestCase):
             self.assertFalse(r["valid"])
             self.assertIn("capture", r["reasons"][0])
 
+    def test_kube_system_preflight_requires_ready_and_quiet(self):
+        now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+        old_start = (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        def pod(name, ready=True, restarts=0, finished_at=None, start_time=old_start,
+                phase="Running"):
+            status = {"name": name + "-container", "restartCount": restarts, "ready": ready,
+                      "state": {"running": {}}}
+            if finished_at:
+                status["lastState"] = {"terminated": {"finishedAt": finished_at}}
+            if phase == "Succeeded":
+                status["state"] = {"terminated": {"exitCode": 0, "reason": "Completed"}}
+            return {"metadata": {"name": name, "uid": name + "-uid",
+                                 "creationTimestamp": start_time},
+                    "status": {"phase": phase, "startTime": start_time,
+                               "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+                               "containerStatuses": [status]}}
+
+        old_restart = (now - timedelta(minutes=6)).isoformat().replace("+00:00", "Z")
+        report = V.check_system_pods({"items": [pod("coredns", restarts=2, finished_at=old_restart)]}, now)
+        self.assertEqual(report["reasons"], [])
+        self.assertEqual(report["pods"][0]["restart_count"], 2)
+
+        recent_restart = (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        report = V.check_system_pods({"items": [
+            pod("coredns", ready=False),
+            pod("metrics-server", restarts=1, finished_at=recent_restart),
+        ]}, now)
+        self.assertIn("kube-system pod coredns is not Ready", report["reasons"])
+        self.assertIn("kube-system pod metrics-server restarted within the last 5 minutes", report["reasons"])
+
+        report = V.check_system_pods({"items": [pod("completed", ready=False, phase="Succeeded")]}, now)
+        self.assertEqual(report["reasons"], [])
+        self.assertEqual(report["pods"][0]["containers"][0]["state"], "terminated")
+        self.assertEqual(report["pods"][0]["containers"][0]["reason"], "Completed")
+
+        report = V.check_system_pods({"items": [pod("old-restart", restarts=1)]}, now)
+        self.assertEqual(report["reasons"], [])
+        recent_start = (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        status_started = pod("status-start", start_time=old_start)
+        status_started["status"]["startTime"] = recent_start
+        report = V.check_system_pods({"items": [status_started]}, now)
+        self.assertIn("started within the last 5 minutes", " ".join(report["reasons"]))
+        fallback_started = pod("creation-start", start_time=recent_start)
+        del fallback_started["status"]["startTime"]
+        report = V.check_system_pods({"items": [fallback_started]}, now)
+        self.assertIn("started within the last 5 minutes", " ".join(report["reasons"]))
+        report = V.check_system_pods(
+            {"items": [pod("unknown-restart", restarts=1, start_time=recent_start)]}, now)
+        self.assertIn("started within the last 5 minutes", " ".join(report["reasons"]))
+        self.assertIn("restart time is unknown", " ".join(report["reasons"]))
+
+        payload = {"items": [pod("coredns")]}
+        result = subprocess.run([sys.executable, os.path.join(HERE, "validate.py"), "--check-system-pods"],
+                                input=json.dumps(payload), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["pods"][0]["name"], "coredns")
+        result = subprocess.run([sys.executable, os.path.join(HERE, "validate.py"), "--system-pods-snapshot"],
+                                input=json.dumps(payload), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["pods"][0]["restart_count"], 0)
+        result = subprocess.run([sys.executable, os.path.join(HERE, "validate.py"), "--system-pods-snapshot"],
+                                input="{", capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("error", json.loads(result.stdout))
+
+    def test_kube_system_restart_counts_and_legacy_sessions(self):
+        def pod(name="coredns", uid="pod-1", restart_count=2, ready=True, containers=None):
+            return {"name": name, "uid": uid, "restart_count": restart_count, "ready": ready,
+                    "containers": containers or []}
+
+        start = [pod()]
+        end = {"pods": [pod()]}
+        reasons, warnings = V.check_system_pod_restarts(start, end)
+        self.assertEqual((reasons, warnings), ([], []))
+
+        increased = {"pods": [pod(restart_count=3)]}
+        reasons, warnings = V.check_system_pod_restarts(start, increased)
+        self.assertEqual(warnings, [])
+        self.assertEqual(reasons, ["kube-system pod coredns restart count rose from 2 to 3"])
+
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [pod(uid="pod-2")]})
+        self.assertIn("coredns was replaced", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(
+            [pod(), pod(name="metrics-server", uid="pod-2")], {"pods": [pod()]})
+        self.assertIn("metrics-server is missing", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [pod(ready=False)]})
+        self.assertIn("coredns was not Ready at teardown", reasons[0])
+        finished = dict(pod(name="helm-install", uid="job-1", restart_count=0, ready=False), phase="Succeeded")
+        reasons, _ = V.check_system_pod_restarts([pod(), finished], {"pods": [pod(), finished]})
+        self.assertEqual(reasons, [])  # a finished Job pod is never Ready; not a restart
+        terminated = {"name": "dns", "state": "terminated", "exit_code": 137, "reason": "OOMKilled"}
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [pod(containers=[terminated])]})
+        self.assertIn("terminated with exit code 137 (OOMKilled)", reasons[0])
+        waiting = {"name": "dns", "state": "waiting", "last_exit_code": 2, "last_reason": "Error"}
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [pod(containers=[waiting])]})
+        self.assertIn("waiting after exit code 2 (Error)", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": []})
+        self.assertIn("snapshot has no pods", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(start, {"error": "kubectl failed", "pods": []})
+        self.assertIn("snapshot failed", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(
+            [{"name": "coredns", "restart_count": 2}], end)
+        self.assertIn("has no uid", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [
+            {"name": "coredns", "restart_count": 2, "ready": True, "containers": []}]})
+        self.assertIn("has no uid", reasons[0])
+
+        reasons, warnings = V.check_system_pod_restarts(None, None)
+        self.assertEqual(reasons, [])
+        self.assertIn("legacy session", warnings[0])
+
+        with tempfile.TemporaryDirectory() as d:
+            self._session(d)
+            result = V.validate(d)
+            self.assertTrue(result["valid"], result["reasons"])
+            self.assertTrue(any("legacy session" in w for w in result["warnings"]))
+
+        with tempfile.TemporaryDirectory() as d:
+            self._session(d)
+            with open(os.path.join(d, "preflight.json"), "w") as fh:
+                json.dump({"system_pods": start}, fh)
+            with open(os.path.join(d, "system_pods_end.json"), "w") as fh:
+                json.dump(end, fh)
+            result = V.validate(d)
+            self.assertTrue(result["valid"], result["reasons"])
+
+        with tempfile.TemporaryDirectory() as d:
+            self._session(d)
+            with open(os.path.join(d, "preflight.json"), "w") as fh:
+                json.dump({"system_pods": start}, fh)
+            with open(os.path.join(d, "system_pods_end.json"), "w") as fh:
+                json.dump(increased, fh)
+            result = V.validate(d)
+            self.assertFalse(result["valid"])
+            self.assertIn("kube-system pod coredns restart count rose from 2 to 3", result["reasons"])
+
+        for end_payload, expected in (("{", "malformed"), ('{"pods":[]}', "has no pods")):
+            with tempfile.TemporaryDirectory() as d:
+                self._session(d)
+                with open(os.path.join(d, "preflight.json"), "w") as fh:
+                    json.dump({"system_pods": start}, fh)
+                with open(os.path.join(d, "system_pods_end.json"), "w") as fh:
+                    fh.write(end_payload)
+                result = V.validate(d)
+                self.assertFalse(result["valid"])
+                self.assertIn(expected, " ".join(result["reasons"]))
     def test_follower_throttle_and_contention_checks(self):
         plan = {"configs": [
             {"config": "h1", "host_unit": {"name": "realset-host-h1"},
@@ -543,6 +691,169 @@ class TestCollectScript(unittest.TestCase):
                   "'io-wave.yaml KEEP' 'hog.yaml OFF'; do reads_param $a && echo y || echo n; done") % (HERE, wl)
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout.split()
         self.assertEqual(out, ["y", "y", "y", "n", "n", "y"])
+
+    def test_check_binary_fails_clearly_when_lock_is_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = (
+                "die() { echo \"collect: $*\" >&2; exit 1; }; "
+                f"eval \"$(sed -n '/^check_binary()/,/^}}/p' {COLLECT})\"; "
+                'LOCK="$MISSING_LOCK"; check_binary'
+            )
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    env=dict(os.environ, MISSING_LOCK=os.path.join(d, "STUDY.lock")))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("study lock is missing or unreadable", result.stderr)
+
+    def test_system_pods_preflight_uses_fake_kubectl(self):
+        with tempfile.TemporaryDirectory() as d:
+            fakebin = os.path.join(d, "bin")
+            os.makedirs(fakebin)
+            fake_k0s = os.path.join(fakebin, "k0s")
+            with open(fake_k0s, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$*" >"$K0S_ARGS"\n'
+                          '[ "${K0S_FAIL:-0}" = 1 ] && exit 7\ncat\n')
+            os.chmod(fake_k0s, 0o755)
+            args_path = os.path.join(d, "k0s-args")
+            function = subprocess.check_output(
+                ["sed", "-n", "/^system_pods_preflight()/,/^}/p", COLLECT], text=True)
+            script = (f'HERE="{HERE}"\nPY="${{PY_OVERRIDE:-{sys.executable}}}"\nKUBECTL=(k0s kubectl)\n'
+                      f'{function}\nsystem_pods_preflight\n')
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"], K0S_ARGS=args_path)
+            start = "2026-12-16T19:50:00Z"
+            payload = {"items": [{"metadata": {"name": "coredns", "uid": "dns-1",
+                                               "creationTimestamp": start},
+                                  "status": {"phase": "Running", "startTime": start,
+                                             "conditions": [{"type": "Ready", "status": "True"}],
+                                             "containerStatuses": [{"name": "dns", "restartCount": 0,
+                                                                   "ready": True, "state": {"running": {}}}]}}]}
+            result = subprocess.run(["bash", "-c", script], input=json.dumps(payload),
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["pods"][0]["restart_count"], 0)
+            with open(args_path) as fh:
+                self.assertIn("--request-timeout=30s", fh.read())
+
+            payload["items"][0]["status"]["conditions"][0]["status"] = "False"
+            result = subprocess.run(["bash", "-c", script], input=json.dumps(payload),
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("coredns is not Ready", json.loads(result.stdout)["reasons"][0])
+
+            result = subprocess.run(["bash", "-c", script], input="{", capture_output=True,
+                                    text=True, env=env)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("error", json.loads(result.stdout))
+
+            result = subprocess.run(["bash", "-c", script], input="{}", capture_output=True,
+                                    text=True, env=dict(env, K0S_FAIL="1"))
+            self.assertEqual(result.returncode, 20)
+            result = subprocess.run(["bash", "-c", script], input="{}", capture_output=True,
+                                    text=True, env=dict(env, PY_OVERRIDE="/bin/false"))
+            self.assertEqual(result.returncode, 21)
+
+    def test_record_system_pods_end_captures_success_and_query_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            fakebin = os.path.join(d, "bin")
+            os.makedirs(fakebin)
+            fake_k0s = os.path.join(fakebin, "k0s")
+            with open(fake_k0s, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$*" >"$K0S_ARGS"\n'
+                          '[ "${K0S_FAIL:-0}" = 1 ] && exit 7\ncat "$K0S_JSON"\n')
+            os.chmod(fake_k0s, 0o755)
+            fake_jq = os.path.join(fakebin, "jq")
+            with open(fake_jq, "w") as fh:
+                fh.write('#!/bin/sh\nprintf \'{"error":"could not query kube-system pods at teardown","pods":[]}\\n\'\n')
+            os.chmod(fake_jq, 0o755)
+
+            out = os.path.join(d, "session")
+            os.makedirs(out)
+            args_path = os.path.join(d, "k0s-args")
+            payload_path = os.path.join(d, "pods.json")
+            start = "2026-12-16T19:50:00Z"
+            payload = {"items": [{"metadata": {"name": "coredns", "uid": "dns-1",
+                                               "creationTimestamp": start},
+                                  "status": {"phase": "Running", "startTime": start,
+                                             "conditions": [{"type": "Ready", "status": "True"}],
+                                             "containerStatuses": [{"name": "dns", "restartCount": 0,
+                                                                   "ready": True, "state": {"running": {}}}]}}]}
+            with open(payload_path, "w") as fh:
+                json.dump(payload, fh)
+            function = subprocess.check_output(
+                ["sed", "-n", "/^record_system_pods_end()/,/^}/p", COLLECT], text=True)
+            script = (f'OUT="{out}"\nHERE="{HERE}"\nPY="{sys.executable}"\n'
+                      'KUBECTL=(k0s kubectl)\n'
+                      f'{function}\nrecord_system_pods_end\n')
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"],
+                       K0S_ARGS=args_path, K0S_JSON=payload_path)
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(os.path.join(out, "system_pods_end.json")) as fh:
+                self.assertEqual(json.load(fh)["pods"][0]["uid"], "dns-1")
+            with open(args_path) as fh:
+                self.assertIn("--request-timeout=30s", fh.read())
+
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    env=dict(env, K0S_FAIL="1"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(os.path.join(out, "system_pods_end.json")) as fh:
+                self.assertIn("could not query", json.load(fh)["error"])
+            self.assertIn("could not query kube-system pods", result.stderr)
+
+    def test_preflight_refusal_prints_failures_when_jq_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            fakebin = os.path.join(d, "bin")
+            os.makedirs(fakebin)
+            fake_jq = os.path.join(fakebin, "jq")
+            with open(fake_jq, "w") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(fake_jq, 0o755)
+            out = os.path.join(d, "session")
+            os.makedirs(out)
+            function = subprocess.check_output(
+                ["sed", "-n", "/^preflight_refuse()/,/^}/p", COLLECT], text=True)
+            script = (f'OUT="{out}"\n{function}\n'
+                      'preflight_refuse "$OUT" \'[]\' "kube-system pod refused" "agent missing"\n')
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"])
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("kube-system pod refused", result.stderr)
+            self.assertIn("agent missing", result.stderr)
+            self.assertIn("jq failed to serialize preflight refusal details", result.stderr)
+
+    def test_stage_list_prints_hashes_for_node_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            here = os.path.join(root, "ladder-study", "realset")
+            required = (
+                "ladder-study/STUDY.lock",
+                "ladder-study/realset/agent-realset.yaml",
+                "ladder-study/realset/collect.sh",
+                "ladder-study/realset/sessions.json",
+                "ladder-study/realset/validate.py",
+                "poc/casestudy/agent",
+                "poc/casestudy/capture.sh",
+                "poc/casestudy/workloads/io-wave.yaml",
+            )
+            for rel in required:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as fh:
+                    fh.write(rel)
+            function = subprocess.check_output(
+                ["sed", "-n", "/^stage_list()/,/^)/p", COLLECT], text=True)
+            script = f'die() {{ echo "collect: $*" >&2; exit 1; }}\nHERE="{here}"\n{function}\nstage_list\n'
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            lines = result.stdout.splitlines()
+            self.assertEqual(len(lines), len(required))
+            self.assertTrue(all(re.match(r"^[0-9a-f]{64}  ", line) for line in lines), lines)
+            actual = {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in lines}
+            self.assertEqual(set(actual), set(required))
+            self.assertEqual(actual, {rel: hashlib.sha256(rel.encode()).hexdigest() for rel in required})
+
+            os.unlink(os.path.join(root, "ladder-study", "realset", "sessions.json"))
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("required file is missing: ladder-study/realset/sessions.json", result.stderr)
 
 
 def _exportlive_flags():

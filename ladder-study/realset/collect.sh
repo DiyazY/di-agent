@@ -6,6 +6,7 @@
 #        ./collect.sh validate <session-dir>                      the session-validity gate
 #        ./collect.sh export <dataset-dir> <session-dir>...       anywhere: label and assemble
 #        ./collect.sh export-args <session-dir> <out-dir>         dry run: export-live's arguments
+#        ./collect.sh stage-list                                  anywhere: files to stage, with SHA-256
 #
 # `run` reuses poc/casestudy: capture.sh records the agent's API, the workloads are
 # poc/casestudy/workloads/*.yaml rendered with the session's parameters as container
@@ -73,6 +74,45 @@ ram_dims_rising() { # ram_dims_rising <before-json> <after-json>: dims (not free
 
 psi_some_total() { awk '/^some/ { for (i = 1; i <= NF; i++) if ($i ~ /^total=/) { sub("total=", "", $i); print $i } }' /proc/pressure/cpu; }
 
+system_pods_preflight() {
+    local pod_json report status
+    pod_json=$("${KUBECTL[@]}" --request-timeout=30s get pods -n kube-system -o json 2>/dev/null) ||
+        return 20
+    if report=$(printf '%s\n' "$pod_json" | "$PY" "$HERE/validate.py" --check-system-pods); then
+        printf '%s\n' "$report"
+        return 0
+    else
+        status=$?
+    fi
+    if [ "$status" = 1 ] && [ -n "$report" ]; then
+        printf '%s\n' "$report"
+        return 1
+    fi
+    if [ "$status" = 2 ] && [ -n "$report" ]; then
+        printf '%s\n' "$report"
+        return 2
+    fi
+    return 21
+}
+
+preflight_refuse() {
+    local out="$1" system_pods="$2" fails_json
+    shift 2
+    local fails=("$@")
+    if command -v jq >/dev/null 2>&1; then
+        if fails_json=$(printf '%s\n' "${fails[@]}" | jq -R . | jq -s .); then
+            if ! jq -n --argjson pods "$system_pods" --argjson errors "$fails_json" \
+                '{system_pods: $pods, preflight_errors: $errors}' >"$out/preflight.json"; then
+                fails+=("jq failed to write preflight evidence")
+            fi
+        else
+            fails+=("jq failed to serialize preflight refusal details")
+        fi
+    fi
+    printf 'preflight: %s\n' "${fails[@]}" >&2
+    return 1
+}
+
 # Whether throttled time is root CPU stall on this kernel: a 2-thread busy loop held at
 # 20% by CPUQuota on an idle node, root "some" stall share over 8 s, against 8 s without.
 psi_probe() {
@@ -128,7 +168,7 @@ jetson_facts() { # nvpmodel mode and jetson_clocks state, pinned by REALSET_NVPM
 }
 
 preflight() {
-    local out="$1" fails=() before after dims model jet psi pc storage
+    local out="$1" fails=() before after dims model jet psi pc storage system_report system_pods='[]' system_rc
     mkdir -p "$out"
     [ "$(id -u)" -eq 0 ] || fails+=("not root")
     for c in k0s jq curl systemd-run findmnt lsblk; do command -v "$c" >/dev/null || fails+=("missing $c"); done
@@ -138,6 +178,35 @@ preflight() {
         cat "/proc/pressure/$r" >/dev/null 2>&1 || fails+=("/proc/pressure/$r unreadable (PSI off? boot with psi=1)")
     done
     "${KUBECTL[@]}" get nodes 2>/dev/null | grep -qw Ready || fails+=("k0s node not Ready")
+    if system_report=$(system_pods_preflight); then system_rc=0; else system_rc=$?; fi
+    case "$system_rc" in
+        0|1)
+            if system_pods=$(jq -ce '.pods | select(type == "array")' <<<"$system_report"); then
+                if [ "$system_rc" = 1 ]; then
+                    local system_error
+                    if system_error=$(jq -er 'if (.reasons // []) | length > 0 then (.reasons | join("; ")) else empty end' \
+                        <<<"$system_report"); then
+                        fails+=("$system_error")
+                    else
+                        fails+=("jq failed to parse kube-system pod refusal reasons")
+                    fi
+                fi
+            else
+                system_pods='[]'
+                fails+=("jq failed to parse kube-system pod check output")
+            fi
+            ;;
+        2)
+            local parse_error
+            if parse_error=$(jq -r '.error // "invalid kube-system pod JSON"' <<<"$system_report"); then
+                fails+=("kube-system pod JSON parse failed: $parse_error")
+            else
+                fails+=("kube-system pod JSON parse failed; jq could not read the error details")
+            fi
+            ;;
+        20) fails+=("k0s kubectl failed to list kube-system pods") ;;
+        *) fails+=("kube-system pod validator failed unexpectedly") ;;
+    esac
     curl -sf "$NETDATA/api/v1/info" >/dev/null || fails+=("Netdata not answering at $NETDATA")
     [ -x "$AGENT" ] || fails+=("no agent binary at $AGENT")
     pgrep -x agent >/dev/null && fails+=("an agent is already running (stop di-agent.service first)")
@@ -146,7 +215,10 @@ preflight() {
         fails+=("planted pods from an earlier session still exist (label check=realset)")
     systemctl list-units --no-legend 'realset-host-*' 2>/dev/null | grep -q . &&
         fails+=("host-level units from an earlier session still exist (realset-host-*)")
-    jet=$(jetson_facts)
+    if jet=$(jetson_facts); then :; else
+        jet=null
+        fails+=("jq failed to collect Jetson preflight facts")
+    fi
     if [ "$jet" != null ]; then
         [ -n "${REALSET_NVPMODEL:-}" ] || fails+=("Jetson: set REALSET_NVPMODEL to the pinned nvpmodel mode")
         [ -z "${REALSET_NVPMODEL:-}" ] || [ "$(jq -r .nvpmodel <<<"$jet")" = "$REALSET_NVPMODEL" ] ||
@@ -156,7 +228,9 @@ preflight() {
             *) fails+=("Jetson: set REALSET_JETSON_CLOCKS=on|off (pinned; run jetson_clocks / jetson_clocks --restore first)") ;;
         esac
     fi
-    if [ "${#fails[@]}" -gt 0 ]; then printf 'preflight: %s\n' "${fails[@]}" >&2; return 1; fi
+    if [ "${#fails[@]}" -gt 0 ]; then
+        preflight_refuse "$out" "$system_pods" "${fails[@]}" || return 1
+    fi
 
     # Which system.ram dimension carries tmpfs (mem-wave's memory-backed volume).
     before=$(netdata_ram); dd if=/dev/zero of=/dev/shm/realset-probe bs=1M count=256 status=none
@@ -173,11 +247,12 @@ preflight() {
         --arg gov "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" \
         --argjson dims "$dims" --argjson pc "$pc" --argjson psi "$psi" --argjson storage "$storage" \
         --argjson jetson "$jet" --argjson before "$before" --argjson after "$after" \
+        --argjson system_pods "$system_pods" \
         '{host: $host, model: $model, kernel: $kernel, cmdline: $cmdline, nproc: $nproc,
           memory_bytes: ($mem | tonumber), k0s: $k0s, netdata: $netdata, cpufreq_governor: $gov,
           ram_shmem_dims: $dims, ram_pagecache_dims: $pc, ram_probe: {before: $before, after: $after},
           psi_probe: $psi, psi_throttle_at_root: $psi.psi_throttle_at_root,
-          storage: $storage, jetson: $jetson}' >"$out/preflight.json"
+          storage: $storage, jetson: $jetson, system_pods: $system_pods}' >"$out/preflight.json"
     echo "preflight ok: $(jq -c '{model, nproc, ram_shmem_dims, ram_pagecache_dims, psi_throttle_at_root, disk: .storage["/var/lib/k0s"].kind}' "$out/preflight.json")"
 }
 
@@ -288,7 +363,13 @@ binary_commit() { grep -aoE 'agentmain\.BuildCommit=[0-9A-Za-z._-]*' "$AGENT" | 
 
 check_binary() {
     local want have dirty=0
-    want=$(sed -n 's/^di_agent_commit[:=] *//p' "$LOCK" 2>/dev/null | head -1 | tr -d '" ')
+    [ -f "$LOCK" ] && [ -r "$LOCK" ] || die "study lock is missing or unreadable: $LOCK"
+    want=$(awk '/^di_agent_commit[:=]/ {
+        sub(/^di_agent_commit[:=][[:space:]]*/, "")
+        gsub(/[" ]/, "")
+        print
+        exit
+    }' "$LOCK") || die "could not read study lock: $LOCK"
     have=$(binary_commit || true)
     grep -aq 'vcs.modified=true' "$AGENT" && dirty=1
     jq -cn --arg want "$want" --arg have "$have" --argjson dirty "$dirty" \
@@ -357,6 +438,18 @@ journal_loop() { # copy each rotated generation (journal.ndjson.1) as it appears
     done
 }
 
+record_system_pods_end() {
+    local pod_json
+    if pod_json=$("${KUBECTL[@]}" --request-timeout=30s get pods -n kube-system -o json 2>/dev/null); then
+        if ! printf '%s\n' "$pod_json" | "$PY" "$HERE/validate.py" --system-pods-snapshot >"$OUT/system_pods_end.json"; then
+            echo "collect: could not parse kube-system teardown pod snapshot" >&2
+        fi
+    else
+        jq -cn '{error: "could not query kube-system pods at teardown", pods: []}' >"$OUT/system_pods_end.json"
+        echo "collect: could not query kube-system pods at teardown" >&2
+    fi
+}
+
 teardown() {
     set +e
     mark teardown start
@@ -367,6 +460,7 @@ teardown() {
     "${KUBECTL[@]}" delete pod -l "realset/session=$SESSION" --wait=false >/dev/null 2>&1
     host_stop_all
     agent_stop
+    record_system_pods_end
     local f; for f in capture.pid liveness.pid journal.pid; do [ -f "$OUT/$f" ] && kill "$(cat "$OUT/$f")" 2>/dev/null; done
     local dir ino; dir=$(dirname "$STATE"); mkdir -p "$OUT/journal"
     ino=$(stat -c %i "$dir/journal.ndjson.1" 2>/dev/null)
@@ -428,7 +522,9 @@ run() {
     plan=$(jq -c --arg s "$SESSION" '(.sessions + (.rehearsal // []))[] | select(.session == $s)' "$plans")
     [ -n "$plan" ] || die "no session $SESSION in $plans"
     [ -n "$CAPTURE_DIR" ] || die "$CONFIG names no loops.review.decision.capture_dir (backend capture)"
-    preflight "$OUT"
+    if ! preflight "$OUT"; then
+        die "preflight refused; keep the evidence in $OUT and retry with a new directory"
+    fi
     jq . <<<"$plan" >"$OUT/plan.json"
     check_binary
     local base hold tail waves gap
@@ -534,6 +630,39 @@ export_sessions() {
     "$PY" "$HERE/labels.py" summary --dataset "$ds"
 }
 
+stage_list() (
+    local root path
+    root=$(cd "$HERE/../.." && pwd)
+    cd "$root" || exit 1
+    local files=(
+        ladder-study/STUDY.lock
+        ladder-study/realset/agent-realset.yaml
+        ladder-study/realset/collect.sh
+        ladder-study/realset/sessions.json
+        ladder-study/realset/validate.py
+        poc/casestudy/agent
+        poc/casestudy/capture.sh
+    )
+    shopt -s nullglob
+    local workloads=(poc/casestudy/workloads/*.yaml)
+    [ "${#workloads[@]}" -gt 0 ] || die "stage-list: no casestudy workload YAML files"
+    files+=("${workloads[@]}")
+    for path in "${files[@]}"; do
+        [ -f "$path" ] || die "stage-list: required file is missing: $path"
+    done
+    if command -v sha256sum >/dev/null 2>&1; then
+        for path in "${files[@]}"; do
+            sha256sum -- "$path"
+        done
+    elif command -v shasum >/dev/null 2>&1; then
+        for path in "${files[@]}"; do
+            shasum -a 256 "$path"
+        done
+    else
+        die "stage-list: sha256sum or shasum is required"
+    fi
+)
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
     preflight) OUT="$(realpath -m "${1:?out-dir}")"; preflight "$OUT" ;;
@@ -541,5 +670,6 @@ case "$cmd" in
     validate) "$PY" "$HERE/validate.py" "${1:?session-dir}" ;;
     export) export_sessions "${1:?dataset-dir}" "${@:2}" ;;
     export-args) export_live_args "${1:?session-dir}" "${2:?out-dir}" ;;   # dry run: what export passes
+    stage-list) stage_list ;;
     *) sed -n '2,9p' "$0"; exit 2 ;;
 esac
