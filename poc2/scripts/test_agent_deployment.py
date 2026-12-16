@@ -376,6 +376,17 @@ sys.exit(1 if count == 1 else 0)
         self.assertEqual(result.stdout.count("operator: DoesNotExist"), 2)
         self.assertIn("mountPath: /host/cgroup", result.stdout)
         self.assertIn("type: ClusterIP", result.stdout)
+        self.assertNotIn("name: di-agent-discovery", result.stdout)
+        discovery = subprocess.run(
+            ["helm", "template", "test", str(CHART), "--show-only", "templates/agent.yaml",
+             "--set", "agent.discovery=true"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertIn("name: di-agent-discovery", discovery)
+        self.assertIn("clusterIP: None", discovery)
+        self.assertIn('name: PEER_DISCOVERY\n              value: "true"', discovery)
+        self.assertIn("name: POD_NAMESPACE", discovery)
+        self.assertIn("app.kubernetes.io/instance: test", discovery)
         disabled = subprocess.run(
             ["helm", "template", "test", str(CHART), "--set", "agent.enabled=false"],
             capture_output=True, text=True, check=True,

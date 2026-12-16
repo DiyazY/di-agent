@@ -1353,6 +1353,7 @@ A snapshot replays its review moment. `labelgen tools -snapshot <snapshots>/<id>
 | `node.ingest_scope`          | `self`  | `self` ingests only this machine's samples. `any` aggregates every machine's telemetry into one map — correct for replaying a testbed into a single daemon, wrong for a deployment. |
 | `peers.state_poll`       | `30s`   | How often to fetch each peer's map. `0s` disables polling, leaving `GET /state/cluster` to report only what a manual refresh collected. |
 | `peers.state_stale`      | `90s`   | How old a peer's snapshot may be before the cluster view marks it history. Nothing is deleted at this age: during a partition the last snapshot is all this agent has about that node. |
+| `peers.discovery`        | `false` | Discover Kubernetes peers using the chart's headless Service. Requires `POD_NAMESPACE` and the same HTTP port on all agents. |
 
 **Explain layer** (all optional; `POST /explain` returns 501 unless `explain.provider` is set). Full walkthrough in [§8](#8-natural-language-explain-explain).
 
@@ -1590,6 +1591,29 @@ peers:
 ```
 
 Each URL is added to the in-memory peer registry with a default trust of `0.5`. The daemon logs `registered N peers: …` on startup. Additional peers can be added at runtime via `POST /peers`.
+
+The poc2 chart can opt into discovery with `agent.discovery: true`. It creates a
+headless Service alongside the existing ClusterIP Service and sets the agent's
+`peers.discovery` and `POD_NAMESPACE`. The agent resolves the Service every
+30 seconds and probes each new address's `/state`; it skips its own reported
+node ID and adds other reachable URLs to the same registry. Each node needs a
+unique ID, the same HTTP port, and network access to peer addresses. The initial
+discovery probe rejects state responses over 8 MiB; subsequent ordinary peer-state
+polls do not have this limit. It is Kubernetes-specific; standalone
+agents continue to use manual registration.
+
+After three successful DNS polls without an address, a discovery-only peer is
+removed. Manual registrations, including a `POST /peers` for an already
+discovered URL, are never removed by discovery. DNS errors and empty results
+retain the last peers. A discovery-only peer's trust and penalty time are retained
+when it expires, and restored if its URL returns.
+
+**Deleting a discovered peer is temporary:** `DELETE /peers/{id}` removes it
+now, but discovery can add the URL again on the next poll while DNS still
+returns it. `GET /peers` does not identify discovery-owned entries. A fresh
+URL starts at trust `0.5` unless saved trust for that URL exists. IDs and DNS
+answers are unauthenticated, and addresses can be reused: use an isolated,
+trusted network. Discovery does not authenticate peers or encrypt HTTP traffic.
 
 ### HTTP surface
 

@@ -72,6 +72,7 @@ peers:
     urls: []
     state_poll: 30s
     state_stale: 1m30s
+    discovery: false
 domain:
     path: ""
 explain:
