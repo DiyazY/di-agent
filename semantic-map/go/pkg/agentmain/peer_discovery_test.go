@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,50 +15,114 @@ import (
 )
 
 func TestDiscoveredPeersFeedPeerStatePoll(t *testing.T) {
-	first, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := first.Addr().(*net.TCPAddr).Port
-	second, err := net.Listen("tcp", net.JoinHostPort("127.0.0.2", strconv.Itoa(port)))
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"owner":"node-b"}`))
+	}))
+	server.Listener.Close()
+	server.Listener = listener
+	server.Start()
+	defer server.Close()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
 	if err != nil {
-		first.Close()
 		t.Fatal(err)
-	}
-	for i, listener := range []net.Listener{first, second} {
-		owner := []string{"node-a", "node-b"}[i]
-		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"owner":"` + owner + `"}`))
-		}))
-		server.Listener.Close()
-		server.Listener = listener
-		server.Start()
-		t.Cleanup(server.Close)
 	}
 	for _, owner := range []string{"node-a", "node-b"} {
 		registry := peers.NewRegistry()
-		d, err := newPeerDiscovery(registry, owner, "lab", net.JoinHostPort("", strconv.Itoa(port)))
+		d, err := newPeerDiscovery(registry, owner, "lab", net.JoinHostPort("", port))
 		if err != nil {
 			t.Fatal(err)
 		}
 		d.lookup = func(context.Context, string) ([]net.IPAddr, error) {
-			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("127.0.0.2")}}, nil
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
 		}
 		if err := d.poll(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		other := "node-a"
-		if owner == other {
-			other = "node-b"
+		if owner == "node-b" {
+			list, err := registry.List()
+			if err != nil || len(list) != 0 {
+				t.Fatalf("self was registered: %+v, %v", list, err)
+			}
+			continue
 		}
 		store := statemap.NewPeerStore(owner, time.Minute)
 		fetcher := &peerStateFetcher{registry: registry, store: store, client: peers.NewClient(time.Second)}
 		if ok, failed := fetcher.fetchAll(context.Background()); ok != 1 || failed != 0 {
 			t.Fatalf("%s: fetched %d, failed %d", owner, ok, failed)
 		}
-		if _, ok := store.Peer(other); !ok {
-			t.Fatalf("%s did not collect %s", owner, other)
+		if _, ok := store.Peer("node-b"); !ok {
+			t.Fatalf("%s did not collect node-b", owner)
 		}
+	}
+}
+
+func TestDiscoveryPreservesTrustAcrossExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		trust    float64
+		penalty  time.Time
+		operator bool
+	}{
+		{name: "penalty", trust: .45, penalty: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
+		{name: "operator override", trust: .2, operator: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := peers.NewRegistry()
+			d, err := newPeerDiscovery(registry, "self", "lab", ":8080")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addresses := []net.IPAddr{{IP: net.ParseIP("127.0.0.2")}}
+			d.lookup = func(context.Context, string) ([]net.IPAddr, error) { return addresses, nil }
+			d.probe = func(_ context.Context, address string) (string, error) { return address, nil }
+			ctx := context.Background()
+			if err := d.poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			peer, err := registry.GetByURL("http://127.0.0.2:8080")
+			if err != nil || peer == nil {
+				t.Fatalf("discovered peer: %+v, %v", peer, err)
+			}
+			if tc.operator {
+				err = registry.SetTrust(peer.ID, tc.trust)
+			} else {
+				err = registry.Penalise(peer.ID, tc.penalty)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			addresses = []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}
+			for range discoveryMisses {
+				if err := d.poll(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := registry.Get(peer.ID); err != nil || got != nil {
+				t.Fatalf("expired peer: %+v, %v", got, err)
+			}
+			saved := registry.Trusts()[peer.ID]
+			if saved.Trust != tc.trust || !saved.LastPenalised.Equal(tc.penalty) {
+				t.Fatalf("saved trust: %+v", saved)
+			}
+			restored := peers.NewRegistry()
+			restored.RestoreTrust(registry.Trusts())
+			restoredPeer, err := restored.AddDiscovered(peer.URL)
+			if err != nil || restoredPeer.Trust != tc.trust || !restoredPeer.LastPenalised.Equal(tc.penalty) {
+				t.Fatalf("trust after restart: %+v, %v", restoredPeer, err)
+			}
+			addresses = []net.IPAddr{{IP: net.ParseIP("127.0.0.2")}}
+			if err := d.poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, err := registry.Get(peer.ID)
+			if err != nil || got == nil || got.Trust != tc.trust || !got.LastPenalised.Equal(tc.penalty) {
+				t.Fatalf("rediscovered peer: %+v, %v", got, err)
+			}
+		})
 	}
 }
 
