@@ -1792,7 +1792,8 @@ Optional Kubernetes DNS discovery adds directly reachable addresses to this
 registry; it is not a separate registry or a membership protocol. A headless
 Service supplies addresses, and a bounded state probe excludes this node.
 Discovery-only URLs expire after consecutive successful DNS polls omit them;
-operator-owned URLs do not. DNS failure preserves the last set. Optional
+operator-owned URLs do not. An expired URL's trust and penalty time are kept
+for its return. DNS failure preserves the last set. Optional
 operator-pinned Ed25519 keys verify state responses on peer-state fetches and
 discovery probes. The signed message is `di-agent/state/v1\x00`, the 32-byte
 challenge, the method length (unsigned 64-bit big-endian), method bytes, request

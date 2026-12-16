@@ -92,8 +92,7 @@ type Registry struct {
 	byID    map[string]*Descriptor
 	urlToID map[string]string
 	manual  map[string]bool
-	// saved is restored trust for peers not registered yet (added later via
-	// POST /peers): applied when the peer is added, kept in Trusts until then.
+	// saved holds trust for peers not currently registered, until they are added again.
 	saved map[string]TrustState
 }
 
@@ -158,6 +157,11 @@ func (r *Registry) RemoveDiscovered(url string) {
 		return
 	}
 	if id, ok := r.urlToID[url]; ok {
+		d := r.byID[id]
+		if r.saved == nil {
+			r.saved = make(map[string]TrustState)
+		}
+		r.saved[id] = TrustState{Trust: d.Trust, LastPenalised: d.LastPenalised}
 		delete(r.byID, id)
 		delete(r.urlToID, url)
 	}
