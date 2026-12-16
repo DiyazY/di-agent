@@ -1792,7 +1792,8 @@ Optional Kubernetes DNS discovery adds directly reachable addresses to this
 registry; it is not a separate registry or a membership protocol. A headless
 Service supplies addresses, and a bounded state probe excludes this node.
 Discovery-only URLs expire after consecutive successful DNS polls omit them;
-operator-owned URLs do not. DNS failure preserves the last set. The claimed
+operator-owned URLs do not. An expired URL's trust and penalty time are kept
+for its return. DNS failure preserves the last set. The claimed
 node ID and network traffic are unauthenticated, so discovery is for trusted
 networks only; it does not relay or merge peer state.
 
