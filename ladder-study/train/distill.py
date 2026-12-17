@@ -52,9 +52,10 @@ only in ``reasoning`` fields; a ``<think>`` tag in any content is refused.
   ``reasoning_content``), thinking on; reasoning is required in the trace.
 
 For tier 1 the trace's ``decision_correct`` is cross-checked against the gold letter
-(``sft.action_letter`` / ``sft.orientation_letter``), the completion's letter read by
-``strict_letter`` when it has one, else by ``tier1_llm.parse_letter``; an inconsistent
-trace refuses the file.
+(``sft.action_letter`` / ``sft.orientation_letter``): an ``answer`` trace's letter as
+``strict_letter`` reads it when it has one, else by ``tier1_llm.parse_letter``; a
+``reasoning`` trace's by ``parse_letter`` (the sampled reader). An inconsistent trace
+refuses the file.
 """
 
 from __future__ import annotations
@@ -226,8 +227,13 @@ def check_tier1_correctness(t: dict, rec: dict, where: str) -> None:
         raise TraceError(f"{where}: an orientation trace for a directed candidate")
     gold = sft.action_letter(rec) if t["question"] == "action" else sft.orientation_letter(rec)
     n_opts = n_options(t["question"])
-    # the decider's first-token letter when there is one, else the sampled reader's parse
-    got = strict_letter(t["completion"], n_opts) or parse_letter(t["completion"], n_opts)
+    # the answer arm trains the decider's first-token letter, so it is read that way (else
+    # the sampled reader's parse); the reasoning arm trains the whole completion, read as a
+    # sampled answer is -- a completion opening with the article "a" is not the letter A
+    if t["variant"] == "answer":
+        got = strict_letter(t["completion"], n_opts) or parse_letter(t["completion"], n_opts)
+    else:
+        got = parse_letter(t["completion"], n_opts)
     if (got == gold) != t["decision_correct"]:
         raise TraceError(f"{where}: decision_correct={t['decision_correct']} but the answer letter is {got!r} "
                          f"and the gold letter {gold!r}")

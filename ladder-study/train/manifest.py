@@ -18,6 +18,7 @@ track's manifest-time hashes; a file changed since it was read is flagged, not h
 from __future__ import annotations
 
 import os
+import re
 import sys
 import warnings
 from pathlib import Path
@@ -45,7 +46,7 @@ def build_manifest(cfg: TrainConfig, *, run_id: str, budget: GpuBudget, started_
     if (teacher_version_id is not None) != (cfg.technique == "distill"):
         raise ValueError("teacher_version_id is recorded for distillation runs, and only for them")
     pin = cfg.student_pin
-    datasets = list(cfg.train_data) + ([cfg.teacher_traces] if cfg.teacher_traces else [])
+    datasets = dataset_paths(cfg)
     m = T.create_manifest(
         run_id=run_id, repo_dir=repo_dir, dataset_paths=datasets, config=cfg.to_dict(),
         seed=cfg.seed, technique=cfg.technique, tier=cfg.tier, model_id=pin.repo,
@@ -55,6 +56,7 @@ def build_manifest(cfg: TrainConfig, *, run_id: str, budget: GpuBudget, started_
         teacher_version_id=teacher_version_id,
     )
     if read_hashes is not None:
+        check_read_hashes(cfg, read_hashes)
         _record_read_hashes(m, read_hashes, run_id)
     m["budget"] = {"cap_gpu_hours": budget.cap_gpu_hours, "warm_start_gpu_hours": budget.warm_start_hours,
                    "run_cap_gpu_hours": budget.run_cap_gpu_hours, "overran": budget.overran}
@@ -63,6 +65,33 @@ def build_manifest(cfg: TrainConfig, *, run_id: str, budget: GpuBudget, started_
                       f"{budget.run_cap_gpu_hours:.4f}", RuntimeWarning, stacklevel=2)
     T.validate_heldout(m)
     return m
+
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def dataset_key(path: str | os.PathLike) -> str:
+    """How ``read_hashes`` is keyed: the resolved path, as track records datasets."""
+    return str(Path(path).expanduser().resolve())
+
+
+def dataset_paths(cfg: TrainConfig) -> list[str]:
+    """Every file a run of ``cfg`` reads: its train data and, for distillation, the traces."""
+    return list(cfg.train_data) + ([cfg.teacher_traces] if cfg.teacher_traces else [])
+
+
+def check_read_hashes(cfg: TrainConfig, read_hashes) -> None:
+    """``read_hashes`` must map exactly the config's dataset files (``dataset_key``) to
+    sha256 hex digests. Called before a run starts, so a bad map refuses the run before
+    any GPU time is spent rather than after training."""
+    if not isinstance(read_hashes, dict):
+        raise ValueError("read_hashes must be a dict {resolved path: sha256}")
+    want = {dataset_key(p) for p in dataset_paths(cfg)}
+    if set(read_hashes) != want:
+        raise ValueError(f"read hashes cover {sorted(read_hashes)}, the config's datasets are {sorted(want)}")
+    bad = [k for k, v in read_hashes.items() if not isinstance(v, str) or not _SHA256.fullmatch(v)]
+    if bad:
+        raise ValueError(f"read hashes for {bad} are not sha256 hex digests")
 
 
 def _record_read_hashes(m: dict, read_hashes: dict, run_id: str) -> None:

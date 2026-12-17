@@ -160,9 +160,7 @@ def hash_read(path: str | os.PathLike) -> tuple[bytes, str]:
     return raw, hashlib.sha256(raw).hexdigest()
 
 
-def hash_key(path: str | os.PathLike) -> str:
-    """How ``read_hashes`` is keyed: the resolved path, as track records datasets."""
-    return str(Path(path).expanduser().resolve())
+hash_key = MF.dataset_key  # how read_hashes is keyed: the resolved path, as track records datasets
 
 
 def batch_order(n: int, batch: int, seed: int):
@@ -290,6 +288,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
         raise ValueError(f"n_gpus={cfg.n_gpus}: this loop trains on one device; a multi-GPU launcher is not built")
     if not data:
         raise ValueError("no training data")
+    MF.check_read_hashes(cfg, read_hashes)  # before the out dir, the clock and any model work
     out = Path(out_dir)
     if (out / MF.MANIFEST_NAME).exists() or (out / ADAPTER_DIR).exists():
         raise FileExistsError(f"{out} holds a run already; a run is never overwritten")
@@ -301,6 +300,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     seed_everything(cfg.seed)
     losses: list[float] = []
     status, stopped_by = "failed", "error"
+    error: Optional[BaseException] = None
     try:
         if model is None:
             model, tokenizer = load_student(cfg)
@@ -319,17 +319,27 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
             raise RuntimeError(f"run_steps counted {done} steps, {len(losses)} were logged")
         model.save_pretrained(out / ADAPTER_DIR)
         status = "finished"
+    except BaseException as e:
+        error = e
+        raise
     finally:
         steps = len(losses)  # steps completed, as train_log.jsonl lists them, whether or not the run failed
-        budget.charge()
-        kw = {} if repo_dir is None else {"repo_dir": repo_dir}
-        m = MF.build_manifest(cfg, run_id=run_id, budget=budget, started_at=started, ended_at=_now_iso(),
-                              status=status, prompt_text=prompt_text, teacher_version_id=teacher_version_id,
-                              read_hashes=read_hashes, **kw)
-        m["training"] = {"steps": steps, "stopped_by": stopped_by, "final_loss": losses[-1] if losses else None,
-                         "lora_targets": LORA_TARGETS, "lora_dropout": LORA_DROPOUT, "optimizer": "AdamW",
-                         "lr_schedule": "constant", "n_examples": len(data)}
-        if data_report is not None:
-            m["data"] = data_report
-        path = MF.write_run_manifest(out, m)
+        try:
+            budget.charge()
+            kw = {} if repo_dir is None else {"repo_dir": repo_dir}
+            m = MF.build_manifest(cfg, run_id=run_id, budget=budget, started_at=started, ended_at=_now_iso(),
+                                  status=status, prompt_text=prompt_text, teacher_version_id=teacher_version_id,
+                                  read_hashes=read_hashes, **kw)
+            m["training"] = {"steps": steps, "stopped_by": stopped_by,
+                             "final_loss": losses[-1] if losses else None, "lora_targets": LORA_TARGETS,
+                             "lora_dropout": LORA_DROPOUT, "optimizer": "AdamW", "lr_schedule": "constant",
+                             "n_examples": len(data)}
+            if data_report is not None:
+                m["data"] = data_report
+            path = MF.write_run_manifest(out, m)
+        except Exception as merr:
+            if error is None:
+                raise
+            # The run's own error propagates; the manifest's failure rides along as a note.
+            error.add_note(f"the failed-run manifest could not be written: {merr!r}")
     return RunResult(steps, stopped_by, tuple(losses), out, path)

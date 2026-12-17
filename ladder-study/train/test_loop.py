@@ -247,10 +247,48 @@ class TestRun(unittest.TestCase):
 
     def test_read_hashes_must_cover_the_datasets(self):
         m, t = self.model()
-        with self.assertRaises(ValueError):
-            self.run_(self.cfg(), "run", model=m, tokenizer=t, read_hashes={})
+        sha = "0" * 64
+        for bad in ({}, {"/nope": sha}, {L.hash_key(self.data): "x"}, {L.hash_key(self.data): sha, "/extra": sha}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.run_(self.cfg(), "run", model=m, tokenizer=t, read_hashes=bad)
+            # refused before any work: no step, no adapter, no manifest, nothing in the out dir
+            self.assertFalse((self.root / "run").exists())
         with self.assertRaises(TypeError):  # required: a run always says what it read
             L.run(self.cfg(), self.root / "run2", self.convs, model=m, tokenizer=t)
+
+
+    def test_manifest_failure_never_masks_the_run_error(self):
+        def make_step(model, tok, data, cfg):
+            def step(n):
+                raise RuntimeError("out of memory at step 1")
+            return step
+
+        m, t = self.model()
+        real = L.MF.build_manifest
+
+        def broken(*a, **kw):
+            raise OSError("disk full")
+        L.MF.build_manifest = broken
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                self.run_(self.cfg(), "run", model=m, tokenizer=t, make_step=make_step)
+        finally:
+            L.MF.build_manifest = real
+        self.assertIn("out of memory", str(cm.exception))
+        self.assertTrue(any("disk full" in n for n in getattr(cm.exception, "__notes__", [])))
+
+    def test_a_manifest_failure_after_success_is_raised(self):
+        m, t = self.model()
+        real = L.MF.build_manifest
+
+        def broken(*a, **kw):
+            raise OSError("disk full")
+        L.MF.build_manifest = broken
+        try:
+            with self.assertRaises(OSError):
+                self.run_(self.cfg(), "run", model=m, tokenizer=t)
+        finally:
+            L.MF.build_manifest = real
 
 
 if __name__ == "__main__":

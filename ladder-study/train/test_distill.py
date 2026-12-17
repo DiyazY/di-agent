@@ -238,6 +238,18 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
             D.build(self.dcfg(rows, variant="answer"))
 
 
+    def test_reasoning_variant_checked_with_the_sampled_reader(self):
+        # "a careful look ..." opens with the article "a": the first-token reader would read A
+        # (the gold here); the reasoning arm is read like a sampled answer, which says B (wrong)
+        prose = "a careful look shows the answer is B"
+        rows = [tr1(R[0], "action", prose, False, variant="reasoning"), tr1(R[1], "action", "B", True, variant="reasoning")]
+        _, rep, _ = D.build(self.dcfg(rows, variant="reasoning"))
+        self.assertEqual((rep["wrong"], rep["kept"]), (1, 1))
+        # the answer arm still reads the first token: the same text claims A there
+        with self.assertRaises(D.TraceError):
+            D.build(self.dcfg([tr1(R[0], "action", prose, False), tr1(R[1], "action", "B", True)]))
+
+
 @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
 class TestRun(DistillFixture):
     def run_main(self, cfg_kw, rows, out):
