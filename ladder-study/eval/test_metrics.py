@@ -14,6 +14,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -694,6 +695,21 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         r3 = next(r for r in rows if r["item_id"] == "s2/c3")
         self.assertEqual((r3["scenario"], r3["scenario_seed"], r3["seed"]), ("s2", 1001, 1))
+
+    def test_cli_records_input_identity(self):
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        pr = self.write("p.jsonl", self.preds())
+        out = os.path.join(self.root, "out.json")
+        self.assertEqual(H.main(["--dataset", ds, "--predictions", pr, "--out", out]), 0)
+        with open(out) as f:
+            s = json.load(f)
+        sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()  # noqa: E731
+        ds_abs, pr_abs = str(Path(ds).resolve()), str(Path(pr).resolve())
+        self.assertEqual(s["dataset"], [ds])
+        self.assertEqual(s["dataset_resolved"], [ds_abs])
+        self.assertEqual(s["dataset_sha256"], {ds_abs: sha(ds)})
+        self.assertEqual((s["predictions_resolved"], s["predictions_sha256"]), (pr_abs, sha(pr)))
+        self.assertIs(s["allow_heldout"], False)
 
     def test_join_on_id_not_candidate_id(self):
         # the same candidate in two scenarios with different labels

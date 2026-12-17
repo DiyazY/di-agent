@@ -301,6 +301,55 @@ def validate_heldout(manifest: dict) -> None:
         raise TrackingError("held-out paths require --analysis-run and --selected-configs")
 
 
+def _is_sha256(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def bind_summary(manifest: dict, summary: dict, predictions: str | os.PathLike | None = None) -> None:
+    """Refuse a harness summary not scored on exactly the manifest's files.
+
+    The harness records ``dataset_resolved`` (absolute paths), ``dataset_sha256``
+    ({resolved path: sha256}), ``predictions_resolved``, ``predictions_sha256`` and
+    ``allow_heldout``. Content, not names, is compared: the summary's path->digest
+    map must equal the manifest's, and the predictions file must be the one scored.
+    """
+    if not isinstance(summary, dict):
+        raise TrackingError("harness summary must be a JSON object")
+    allow = summary.get("allow_heldout")
+    if not isinstance(allow, bool):
+        raise TrackingError("harness summary must record allow_heldout as a boolean; "
+                            "refusing a hand-edited or foreign summary")
+    hashes = summary.get("dataset_sha256")
+    if (not isinstance(hashes, dict) or not hashes
+            or any(not isinstance(p, str) or not Path(p).is_absolute() or not _is_sha256(h)
+                   for p, h in hashes.items())):
+        raise TrackingError("summary has no dataset hashes; rerun the harness")
+    resolved = summary.get("dataset_resolved")
+    if (not isinstance(resolved, list) or any(not isinstance(p, str) for p in resolved)
+            or set(resolved) != set(hashes)):
+        raise TrackingError("harness summary dataset_resolved does not match its dataset_sha256 keys")
+    expected = {str(Path(row["path"]).expanduser().resolve()): row["sha256"] for row in manifest["datasets"]}
+    if hashes != expected:
+        differ = sorted(p for p in set(hashes) | set(expected) if hashes.get(p) != expected.get(p))
+        raise TrackingError(f"harness summary datasets do not match the manifest: {differ}")
+    heldout = sorted(p for p in resolved if is_heldout_path(p))
+    if (heldout or allow) and not (manifest["analysis_run"] and manifest["selected_configs"]):
+        reason = f"held-out dataset paths {heldout}" if heldout else "allow_heldout: true"
+        raise TrackingError(f"harness summary with {reason} refused: requires an analysis run "
+                            "with non-empty selected configs")
+    if predictions is not None:
+        scored = (summary.get("predictions_resolved"), summary.get("predictions_sha256"))
+        if not isinstance(scored[0], str) or not _is_sha256(scored[1]):
+            raise TrackingError("summary has no predictions hash; rerun the harness")
+        predictions = Path(predictions).expanduser().resolve()
+        if not predictions.is_file():
+            raise TrackingError(f"predictions file does not exist, cannot bind the summary: {predictions}")
+        actual = (str(predictions), _sha256(predictions))
+        if scored != actual:
+            raise TrackingError(f"harness summary predictions do not match the logged predictions: "
+                                f"summary {scored}, given {actual}")
+
+
 def validate_tracking_uri(uri: str) -> str:
     parsed = urlsplit(uri)
     if parsed.scheme not in ("file", "sqlite"):
@@ -446,12 +495,7 @@ def log_run(
     if not mlflow_enabled:
         return manifest_file
 
-    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
-    try:
-        import mlflow
-    except ImportError as e:
-        raise TrackingError("MLflow is not installed; install mlflow-skinny or pass --no-mlflow") from e
-
+    # Bind the summary to the manifest before anything reaches MLflow.
     if summary is None:
         metrics, skipped = {}, []
     else:
@@ -459,8 +503,16 @@ def log_run(
             summary_data = json.loads(summary.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
             raise TrackingError(f"harness summary must be readable JSON: {e}") from e
+        bind_summary(manifest, summary_data, predictions)
         metrics, skipped = summary_metrics(summary_data)
     params, extra_tags = _manifest_log_fields(manifest)
+
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+    try:
+        import mlflow
+    except ImportError as e:
+        raise TrackingError("MLflow is not installed; install mlflow-skinny or pass --no-mlflow") from e
+
     if urlsplit(uri).scheme == "file":
         os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
     mlflow.set_tracking_uri(uri)
