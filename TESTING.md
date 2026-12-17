@@ -23,6 +23,27 @@ go build ./... && go vet ./... && go test ./...
 
 Every package should report `ok` or `[no test files]`. A failure here is worth reporting on its own: include `go version`, your OS and architecture, and the failing test's output.
 
+### Peer coordination validation
+
+From `semantic-map/go`, run the in-process recovery scenarios and the
+near-capacity offer measurement:
+
+```bash
+go test -race -v -count=3 ./pkg/agentmain \
+  -run 'TestDiscoveredPeerRecoversAfter|TestMeasureConcurrentOffersNearCapacity'
+```
+
+The recovery tests inject DNS failures, drop HTTP connections, advance a test
+clock for staleness, and restart an HTTP server at the same address. They do
+not replace multi-node Kubernetes testing.
+
+The offer scenario sends two differently named 1.5-core, 64 MiB offers to a
+4-core node reporting 1.6 cores in use. The provisional capacity criterion is
+that observed use plus accepted declared CPU demand must not exceed 4 cores.
+The test logs accepted offers and projected demand rather than failing on an
+overcommit: `PASS` means the measurement ran, not that the criterion was met.
+It does not start workloads or measure actual resource use.
+
 ## 2. The guided demo (3 minutes)
 
 ```bash
