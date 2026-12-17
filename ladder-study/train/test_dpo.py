@@ -325,7 +325,10 @@ class TestPairs(DpoFixture):
                "a subset of the registry": [dict(g, tools=TOOLS[:1]) for g in good],
                "the explain registry on a review item": [dict(g, tools=[tool("get_graph")]) for g in good],
                "same names, other schema on one side": [good[0], dict(good[1], tools=[dict(TOOLS[0], extra=1)]
-                                                                     + TOOLS[1:])]}
+                                                                     + TOOLS[1:])],
+               "a malformed tool entry": [dict(g, tools=[{"type": "function", "function": "get_state"}] + TOOLS[1:])
+                                          for g in good],
+               "a tool entry that is not an object": [dict(g, tools=["get_state"] + TOOLS[1:]) for g in good]}
         for name, rows in bad.items():
             with self.subTest(name), self.assertRaises(D.SampleError):
                 self.tier2_select(rows)

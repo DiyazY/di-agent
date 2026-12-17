@@ -208,7 +208,9 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
         raise SampleError(f"{where}: tools must be the non-empty list of tool schemas offered")
     if rec.get("task") == "explain" and s["outcome"] == UNDECIDED:
         raise SampleError(f"{where}: an Explain answer has no undecided outcome")
-    names = [t.get("function", {}).get("name") if isinstance(t, dict) else None for t in s["tools"]]
+    if not all(isinstance(t, dict) and isinstance(t.get("function"), dict) for t in s["tools"]):
+        raise SampleError(f"{where}: every offered tool must be a schema object with a 'function' object")
+    names = [t["function"].get("name") for t in s["tools"]]
     want = registry_tool_names(rec.get("registry") or "review")  # as pilot/tier2_llm.py defaults it
     if sorted(map(str, names)) != sorted(want):
         raise SampleError(f"{where}: offered tools {names}, the record's registry {rec.get('registry')!r} offers "
