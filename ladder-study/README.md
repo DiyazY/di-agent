@@ -47,5 +47,6 @@ The build is deterministic: an independent rebuild gives byte-identical `split/t
 `split/tier1/*.jsonl`, `tier2/*.jsonl` and snapshot set (`find labelgen/snapshots -type f | LC_ALL=C sort | xargs
 shasum -a 256 | shasum -a 256`). The two reports, `split/split.json` and `tier2/tier2.json`, each record the absolute
 input path in `source` (and `split/snapshots` is a symlink to an absolute path), so their hashes match only for the
-same `D`; with `source` removed they are identical. Test files are the held-out evaluation set —
+same `D`; with `source` removed they are identical. `labelgen/summary.json` likewise records the absolute path of the
+domain spec in `domain.path` (next to its SHA-256), so it depends on where the repository is checked out. Test files are the held-out evaluation set —
 nothing is fitted or tuned on them, and `eval/harness.py` refuses held-out families without `--allow-heldout`.
