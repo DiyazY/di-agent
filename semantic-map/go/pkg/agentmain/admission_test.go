@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -508,6 +509,59 @@ func TestConcurrentSubmitSameName(t *testing.T) {
 	if ans := listTasks(t, a).Answered; ans["accept"] != 1 || ans["decline"] != 1 {
 		t.Fatalf("answered %v; want one accept and one decline", ans)
 	}
+}
+
+func TestMeasureConcurrentOffersNearCapacity(t *testing.T) {
+	const capacity, used, demand = 4.0, 1.6, 1.5
+	a := newAdmitNode(t, "A", 0.02)
+	start := make(chan struct{})
+	hops := make([]admission.Hop, 2)
+	var wg, ready sync.WaitGroup
+	for i := range hops {
+		offer := smallOffer(fmt.Sprintf("workload-%d", i))
+		offer.Demand["cpu"] = admission.Demand{Value: demand, Source: "declared"}
+		body, err := json.Marshal(offer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		ready.Add(1)
+		go func() {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			resp, err := http.Post(a.srv.URL+"/offers", "application/json", bytes.NewReader(body))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("offer %d: HTTP %d", i, resp.StatusCode)
+				return
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&hops[i]); err != nil {
+				t.Errorf("offer %d: %v", i, err)
+			}
+		}()
+	}
+	ready.Wait()
+	close(start)
+	wg.Wait()
+
+	accepted := 0
+	for _, hop := range hops {
+		switch hop.Verdict {
+		case admission.Accept:
+			accepted++
+		case admission.Decline:
+		default:
+			t.Fatalf("unexpected offer result: %+v", hop)
+		}
+	}
+	projected := used + float64(accepted)*demand
+	t.Logf("capacity=%.1f cores, observed=%.1f, demand=%.1f per offer, accepted=%d, projected=%.1f, overcommitted=%t",
+		capacity, used, demand, accepted, projected, projected > capacity)
 }
 
 func TestOffloadGone(t *testing.T) {
