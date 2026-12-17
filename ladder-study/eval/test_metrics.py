@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 
 import numpy as np
 
@@ -540,6 +541,124 @@ class TestKendallHolm(unittest.TestCase):
     def test_holm(self):
         np.testing.assert_allclose(S.holm([0.01, 0.04, 0.03, 0.005]), [0.03, 0.06, 0.06, 0.02])
         np.testing.assert_allclose(S.holm([0.5, 0.9]), [1.0, 1.0])
+
+
+def _brute_force_exact(x, y):
+    """(#perms with S* >= S_obs, n!) over every labelled permutation of y."""
+    import itertools
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    i, j = np.triu_indices(x.size, k=1)
+    sx = np.sign(x[i] - x[j]).astype(np.int64)
+    perms = y[np.array(list(itertools.permutations(range(y.size))))]
+    s = (np.sign(perms[:, i] - perms[:, j]).astype(np.int64) * sx).sum(axis=1)
+    s_obs = int((np.sign(y[i] - y[j]).astype(np.int64) * sx).sum())
+    return int((s >= s_obs).sum()), len(perms)
+
+
+class TestKendallExact(unittest.TestCase):
+    def test_hand_untied(self):
+        # x = [1,2,3,4], y = [1,3,2,4]: one discordant pair, S_obs = 5 - 1 = 4.
+        # S = 6 - 2 * inversions, so S >= 4 iff inversions <= 1: the identity and
+        # the 3 adjacent swaps of the 24 permutations -> p = 4/24.
+        r = S.kendall_exact_test([1, 2, 3, 4], [1, 3, 2, 4])
+        self.assertEqual((r.s_observed, r.n_at_least, r.n_permutations_total, r.n), (4, 4, 24, 4))
+        self.assertEqual(r.p_exact, Fraction(4, 24))
+        self.assertEqual(r.p_value, 4 / 24)
+        self.assertAlmostEqual(r.tau, 4 / 6)
+        # y identical to x: only the identity reaches S = 6 -> p = 1/24.
+        r = S.kendall_exact_test([1, 2, 3, 4], [1, 2, 3, 4])
+        self.assertEqual((r.s_observed, r.n_at_least, r.p_exact), (6, 1, Fraction(1, 24)))
+
+    def test_hand_ties_both(self):
+        # x = [1,1,2,3], y = [1,2,2,3]: S_obs = 4 (pairs (0,1) tied in x and (1,2)
+        # tied in y add 0; the other four are concordant). Labelled y items
+        # {1, 2a, 2b, 3}; positions: block {p0,p1} (x=1), p2 (x=2), p3 (x=3).
+        # S counts block-p2 (2 pairs), block-p3 (2), p2-p3 (1); max 5 would need
+        # both block values < y(p2) < y(p3), impossible with the two 2s.
+        # S = 4 only for block = {1, one 2}, p2 = the other 2, p3 = 3:
+        # 2 (which 2) x 2 (order in block) = 4 permutations -> p = 4/24.
+        r = S.kendall_exact_test([1, 1, 2, 3], [1, 2, 2, 3])
+        self.assertEqual((r.s_observed, r.n_at_least, r.n_permutations_total), (4, 4, 24))
+        self.assertEqual(r.p_exact, Fraction(1, 6))
+        self.assertAlmostEqual(r.tau, 0.8)
+
+    def test_brute_force(self):
+        rng = np.random.default_rng(20261217)
+        kinds = {"none": 0, "x": 0, "y": 0, "both": 0}
+        for case in range(80):
+            n = int(rng.integers(2, 9))
+            kind = list(kinds)[case % 4]
+            x = rng.permutation(n).astype(float)
+            y = rng.permutation(n).astype(float)
+            if kind in ("x", "both"):
+                x = rng.integers(0, max(2, n // 2), n).astype(float)
+            if kind in ("y", "both"):
+                y = rng.integers(0, max(2, n // 2), n).astype(float)
+            if len(set(x)) < 2 or len(set(y)) < 2:
+                continue
+            ge, total = _brute_force_exact(x, y)
+            r = S.kendall_exact_test(x, y)
+            self.assertEqual((r.n_at_least, r.n_permutations_total), (ge, total), (x, y))
+            self.assertEqual(r.p_exact, Fraction(ge, total))
+            kinds[kind] += 1
+        self.assertTrue(all(v >= 12 for v in kinds.values()), kinds)
+        self.assertGreaterEqual(sum(kinds.values()), 50)
+
+    def test_dp_matches_closed_form(self):
+        # one side untied takes the q-multinomial path; the general DP must agree
+        for blocks in ([1] * 12, [2, 1, 3, 1, 1], [4, 4], [1, 2, 3, 4, 2]):
+            n = sum(blocks)
+            self.assertEqual(S._s_distribution_dp(blocks, [1] * n), S._s_distribution_one_side_untied(blocks))
+            self.assertEqual(S._s_distribution_dp([1] * n, blocks), S._s_distribution_one_side_untied(blocks))
+
+    def test_scipy_untied(self):
+        try:
+            from scipy.stats import kendalltau
+        except ImportError:
+            self.skipTest("scipy not installed")
+        rng = np.random.default_rng(7)
+        for n in range(3, 11):
+            for _ in range(5):
+                x, y = rng.permutation(n), rng.permutation(n)
+                ref = kendalltau(x, y, alternative="greater", method="exact").pvalue
+                self.assertTrue(math.isclose(S.kendall_exact_test(x, y).p_value, ref, rel_tol=1e-12, abs_tol=0),
+                                (x, y))
+
+    def test_timing(self):
+        import time
+        rng = np.random.default_rng(11)
+        cases = {
+            "n12 untied": (np.arange(12), rng.permutation(12)),
+            "n12 ties": (np.arange(12) // 2, rng.permutation(12) // 3),
+            "n16 untied": (np.arange(16), rng.permutation(16)),
+            "n16 ties": (np.arange(16) // 2, rng.permutation(16) // 3),
+            # near the DP's worst case: one tie pair on each side, ~3 * 2^14 states
+            "n16 one tie pair each": (list(range(15)) + [14], list(rng.permutation(15)) + [3]),
+        }
+        for name, (x, y) in cases.items():
+            t0 = time.perf_counter()
+            r = S.kendall_exact_test(x, y)
+            self.assertLess(time.perf_counter() - t0, 60, name)
+            self.assertEqual(r.n_permutations_total, math.factorial(len(x)))
+            self.assertTrue(0 < r.p_value <= 1)
+        # identity at n = 12 and n = 16: only the identity reaches S = max -> 1/n!
+        self.assertEqual(S.kendall_exact_test(range(12), range(12)).p_exact, Fraction(1, math.factorial(12)))
+        self.assertEqual(S.kendall_exact_test(range(16), range(16)).p_exact, Fraction(1, math.factorial(16)))
+
+    def test_refusals(self):
+        bad = [
+            ([1, 2, 3], [1, 2]),                     # unequal lengths
+            ([1], [1]),                              # n < 2
+            ([], []),
+            ([1, float("nan"), 3], [1, 2, 3]),       # NaN
+            ([1, 2, 3], [1, float("inf"), 3]),       # inf
+            ([2, 2, 2], [1, 2, 3]),                  # constant x
+            ([1, 2, 3], [5, 5, 5]),                  # constant y
+            (list(range(S.KENDALL_EXACT_MAX_N + 1)), list(range(S.KENDALL_EXACT_MAX_N + 1))),  # above the cap
+        ]
+        for x, y in bad:
+            with self.assertRaises(ValueError, msg=(x, y)):
+                S.kendall_exact_test(x, y)
 
 
 class TestGate(unittest.TestCase):
