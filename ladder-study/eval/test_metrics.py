@@ -191,6 +191,110 @@ class TestTier1(unittest.TestCase):
         self.assertAlmostEqual(M.brier([0.8, 0.3], [1, 0]), (0.04 + 0.09) / 2)
 
 
+class TestCalibration(unittest.TestCase):
+    """Temperature scaling and bias-corrected ECE, on synthetic data only."""
+
+    @staticmethod
+    def calibrated(n=20000, n_clusters=200, seed=7):
+        rng = np.random.default_rng(seed)
+        p = rng.random(n)
+        y = (rng.random(n) < p).astype(int)  # y ~ Bernoulli(p): perfectly calibrated
+        cluster = [f"scn-{i % n_clusters}" for i in range(n)]
+        return p, y, cluster
+
+    def test_bias_corrected_ece_near_zero_when_calibrated(self):
+        p, y, cl = self.calibrated()
+        r = M.ece_bias_corrected(p, y, cl, n_boot=200, seed=3)
+        self.assertAlmostEqual(r.ece, M.ece(p, y))  # raw ECE is the existing ece
+        self.assertGreater(r.bias, 0)
+        self.assertLess(r.value, r.ece)
+        self.assertLess(abs(r.value), 0.01)
+        self.assertAlmostEqual(r.value, 2 * r.ece - (r.bias + r.ece))
+
+    def test_bias_corrected_ece_deterministic(self):
+        p, y, cl = self.calibrated(n=2000, n_clusters=40)
+        a = M.ece_bias_corrected(p, y, cl, n_boot=50, seed=11)
+        self.assertEqual(a, M.ece_bias_corrected(p, y, cl, n_boot=50, seed=11))
+        perm = np.random.default_rng(0).permutation(p.size)  # item order does not matter
+        b = M.ece_bias_corrected(p[perm], y[perm], [cl[i] for i in perm], n_boot=50, seed=11)
+        self.assertAlmostEqual(a.value, b.value, places=12)
+        self.assertNotEqual(a.value, M.ece_bias_corrected(p, y, cl, n_boot=50, seed=12).value)
+        with self.assertRaises(ValueError):
+            M.ece_bias_corrected(p, y, cl[:-1])
+
+    def test_fit_temperature_direction(self):
+        p, y, _ = self.calibrated()
+        self.assertAlmostEqual(M.fit_temperature(p, y), 1.0, delta=0.1)
+        over = M.apply_temperature(p, 0.5)   # logits doubled: overconfident
+        under = M.apply_temperature(p, 2.0)  # logits halved: underconfident
+        t_over, t_under = M.fit_temperature(over, y), M.fit_temperature(under, y)
+        self.assertGreater(t_over, 1.0)
+        self.assertLess(t_under, 1.0)
+        self.assertAlmostEqual(t_over, 2.0, delta=0.3)
+        self.assertAlmostEqual(t_under, 0.5, delta=0.1)
+        self.assertLess(M.brier(M.apply_temperature(over, t_over), y), M.brier(over, y))
+        self.assertEqual(M.fit_temperature(over, y), M.fit_temperature(over, y))  # deterministic
+        # exact 0/1 probabilities are clipped (logit +-13.8), not fatal
+        self.assertTrue(math.isfinite(M.fit_temperature([0.0, 1.0, 0.3, 0.8], [0, 1, 1, 0])))
+
+    def test_fit_temperature_refuses_degenerate_input(self):
+        with self.assertRaisesRegex(ValueError, "single class"):
+            M.fit_temperature([0.2, 0.7, 0.9], [1, 1, 1])
+        with self.assertRaisesRegex(ValueError, "optimiser bound.*perfectly separated"):
+            M.fit_temperature([0.1, 0.3, 0.6, 0.8], [0, 0, 1, 1])  # separated: loss falls as T -> 0
+        with self.assertRaisesRegex(ValueError, "optimiser bound"):
+            M.fit_temperature([0.9, 0.8, 0.2, 0.1], [0, 0, 1, 1])  # anti-separated: T -> inf
+        with self.assertRaisesRegex(ValueError, "0.5"):
+            M.fit_temperature([0.5] * 6, [0, 1, 0, 1, 1, 0])
+
+    def test_crossfit_propagates_fold_failure(self):
+        sc = ["a", "a", "b", "b", "c", "c", "d", "d"]  # folds: a, c -> 0; b, d -> 1
+        p = [0.2, 0.7, 0.3, 0.6, 0.4, 0.9, 0.8, 0.1]
+        with self.assertRaisesRegex(ValueError, "fold 1: .*single class"):
+            M.crossfit_temperature(p, [0, 1, 1, 1, 1, 1, 1, 1], sc)  # fold 1 one-class, fold 0 fits
+        with self.assertRaisesRegex(ValueError, "fold 0: .*optimiser bound"):
+            M.crossfit_temperature(p, [0, 1, 1, 0, 0, 1, 1, 0], sc)  # fold 0 perfectly separated
+        with self.assertRaisesRegex(ValueError, "fold 0: .*0.5"):
+            M.crossfit_temperature([0.5, 0.5, 0.3, 0.6, 0.5, 0.5, 0.8, 0.1],
+                                   [0, 1, 1, 0, 0, 1, 1, 0], sc)  # fold 0 all 0.5
+
+    def test_scenario_folds_sorted_alternating(self):
+        self.assertEqual(M.scenario_folds(["c", "a", "b", "a"]), {"a": 0, "b": 1, "c": 0})
+        folds = M.scenario_folds([f"scn-{i}" for i in range(7)])
+        self.assertLessEqual(abs(sum(folds.values()) - (len(folds) - sum(folds.values()))), 1)  # balanced
+
+    def test_crossfit_never_uses_own_fold(self):
+        p, y, cl = self.calibrated(n=6000, n_clusters=60)
+        over = M.apply_temperature(p, 0.5)
+        r = M.crossfit_temperature(over, y, cl)
+        folds = M.scenario_folds(cl)
+        np.testing.assert_array_equal(r.fold, [folds[str(s)] for s in cl])
+        f0, f1 = r.fold == 0, r.fold == 1
+        self.assertTrue(f0.any() and f1.any())
+        np.testing.assert_allclose(r.q[f1], M.apply_temperature(over[f1], r.temperatures[0]))
+        np.testing.assert_allclose(r.q[f0], M.apply_temperature(over[f0], r.temperatures[1]))
+        self.assertGreater(min(r.temperatures), 1.0)
+        # flipping labels in fold 0 (a random 30%; flipping all would push T to the
+        # bound) changes T fitted on fold 0, so only fold 1's scaled probabilities
+        # move; fold 0's are untouched by its own labels
+        y2 = y.copy()
+        flip = f0 & (np.random.default_rng(5).random(y.size) < 0.3)
+        y2[flip] = 1 - y2[flip]
+        r2 = M.crossfit_temperature(over, y2, cl)
+        self.assertNotAlmostEqual(r2.temperatures[0], r.temperatures[0], places=3)
+        self.assertEqual(r2.temperatures[1], r.temperatures[1])
+        np.testing.assert_array_equal(r2.q[f0], r.q[f0])
+        self.assertFalse(np.allclose(r2.q[f1], r.q[f1]))
+        # deterministic
+        r3 = M.crossfit_temperature(over, y, cl)
+        np.testing.assert_array_equal(r3.q, r.q)
+        self.assertEqual(r3.temperatures, r.temperatures)
+
+    def test_crossfit_empty_fold_raises(self):
+        with self.assertRaisesRegex(ValueError, "fold 1 is empty"):
+            M.crossfit_temperature([0.2, 0.7], [0, 1], ["one", "one"])
+
+
 class TestTier2(unittest.TestCase):
     def test_grounded_correct(self):
         self.assertTrue(M.grounded_correct(True, True))

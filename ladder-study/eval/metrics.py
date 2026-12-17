@@ -356,6 +356,196 @@ def brier(p: Sequence[float], y: Sequence[int]) -> float:
     return float(np.mean((pa - ya) ** 2))
 
 
+# --- calibration: temperature scaling and bias-corrected ECE -------------------
+# Plan, *Primary metrics*: the Brier score of P(causal) after 2-fold scenario-disjoint
+# temperature scaling on validation is H1's calibration criterion; ECE with
+# cluster-bootstrap bias correction is reported as secondary.
+
+# Fixed analysis constants. p is clipped to [P_CLIP, 1 - P_CLIP] before the logit, so
+# an exact 0 or 1 enters temperature scaling as logit -13.8 or +13.8.
+P_CLIP = 1e-6
+LOG_T_BOUNDS = (-5.0, 5.0)  # T is searched on log scale: T in [e^-5, e^5]
+BOUND_TOL = 1e-3            # an optimum within this of a bound (in log T) is refused
+
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    pc = np.clip(p, P_CLIP, 1 - P_CLIP)
+    return np.log(pc) - np.log1p(-pc)
+
+
+def _check_py(p: Sequence[float], y: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
+    pa, ya = np.asarray(p, dtype=float), np.asarray(y, dtype=float)
+    if pa.ndim != 1 or pa.shape != ya.shape or pa.size == 0:
+        raise ValueError("p and y must be non-empty 1-D sequences of the same length")
+    if not np.isfinite(pa).all() or np.any((pa < 0) | (pa > 1)):
+        raise ValueError("p must be probabilities in [0, 1]")
+    if not np.isin(ya, (0.0, 1.0)).all():
+        raise ValueError("y must be 0/1")
+    return pa, ya
+
+
+def apply_temperature(p: Sequence[float], t: float) -> np.ndarray:
+    """sigmoid(logit(p) / t), with p clipped to [1e-6, 1 - 1e-6] first."""
+    if not (t > 0 and math.isfinite(t)):
+        raise ValueError("temperature must be finite and > 0")
+    z = _logit(np.asarray(p, dtype=float)) / t
+    return 1.0 / (1.0 + np.exp(-z))
+
+
+def fit_temperature(p: Sequence[float], y: Sequence[int]) -> float:
+    """The single temperature T > 0 minimising the mean log-loss of
+    sigmoid(logit(p) / T) against ``y``.
+
+    p is clipped to [P_CLIP, 1 - P_CLIP] = [1e-6, 1 - 1e-6] before the logit (a
+    fixed analysis constant: exact 0/1 probabilities get logit -13.8/+13.8). The
+    search is a bounded scalar minimisation (scipy ``minimize_scalar``, method
+    ``bounded``) over log T in [-5, 5], so the result is deterministic. T > 1
+    softens overconfident probabilities toward 0.5; T < 1 sharpens underconfident
+    ones.
+
+    Raises ``ValueError`` rather than return a meaningless T when: ``y`` holds a
+    single class; every clipped p is 0.5 (logit 0, so the loss does not depend on
+    T); or the optimum lies within ``BOUND_TOL`` = 1e-3 of either bound in log T,
+    which happens when the data are one-class or perfectly separated in effect
+    (the loss keeps falling as T -> 0 or T -> inf).
+
+    This function transforms whatever arrays it is given. Fitted on all validation
+    predictions it gives "one T on all validation"; which temperature is applied to
+    test or real predictions is a study decision this module does not make (see
+    README, *Calibration*).
+    """
+    from scipy.optimize import minimize_scalar  # scipy is pinned in requirements.txt
+
+    pa, ya = _check_py(p, y)
+    if np.unique(ya).size < 2:
+        raise ValueError("fit_temperature: y holds a single class; the temperature is undefined")
+    z = _logit(pa)
+    if not np.any(z):
+        raise ValueError("fit_temperature: every p is 0.5 (logit 0); the loss does not depend on T")
+
+    def nll(log_t: float) -> float:
+        s = z / math.exp(log_t)
+        # -[y log sigmoid(s) + (1-y) log sigmoid(-s)], numerically stable
+        return float(np.mean(ya * np.logaddexp(0.0, -s) + (1 - ya) * np.logaddexp(0.0, s)))
+
+    res = minimize_scalar(nll, bounds=LOG_T_BOUNDS, method="bounded",
+                          options={"xatol": 1e-8, "maxiter": 500})
+    lo, hi = LOG_T_BOUNDS
+    if res.x - lo < BOUND_TOL or hi - res.x < BOUND_TOL:
+        raise ValueError(
+            f"fit_temperature: temperature at the optimiser bound (log T = {res.x:.4f}, bounds "
+            f"{LOG_T_BOUNDS}) (fold is one-class or perfectly separated)")
+    return float(math.exp(res.x))
+
+
+def scenario_folds(scenarios: Sequence[str]) -> dict:
+    """Fold (0 or 1) of each distinct scenario id: sorted by ``str(id)``, then
+    alternating 0, 1, 0, … — the rule of the pilot that informed the pre-registered
+    calibration criterion. Deterministic, scenario-disjoint, and balanced (fold sizes
+    differ by at most one scenario), so both folds are non-empty whenever there are
+    at least two scenarios."""
+    return {s: k % 2 for k, s in enumerate(sorted({str(x) for x in scenarios}))}
+
+
+@dataclass(frozen=True)
+class CrossfitTemperature:
+    """Result of ``crossfit_temperature``. ``q[i]`` is item i's probability
+    scaled by the temperature fitted on the *other* fold; ``fold[i]`` is its fold;
+    ``temperatures[k]`` was fitted on fold k and applied to fold 1 - k."""
+    q: np.ndarray
+    fold: np.ndarray
+    temperatures: tuple[float, float]
+
+
+def crossfit_temperature(p: Sequence[float], y: Sequence[int],
+                         scenario: Sequence[str]) -> CrossfitTemperature:
+    """2-fold scenario-disjoint temperature scaling.
+
+    Each scenario goes to fold ``scenario_folds(scenarios)[scenario]``, so all items of a
+    scenario share a fold. T_0 is fitted on fold 0 and applied to fold 1; T_1 is
+    fitted on fold 1 and applied to fold 0. Every item is therefore rescaled by a
+    temperature fitted without its own fold, hence without its own scenario.
+    Raises ``ValueError`` when either fold is empty (fewer than two scenarios), or
+    when ``fit_temperature`` refuses a fold (one class, all p = 0.5, optimum at a
+    bound); the message names the fold.
+
+    Pass validation predictions: the pre-registration fits the scaling "on
+    validation". How a validation temperature is then applied to test or real
+    predictions is not decided here.
+    """
+    pa, ya = _check_py(p, y)
+    sc = list(scenario)
+    if len(sc) != pa.size:
+        raise ValueError("scenario must have one entry per item")
+    folds = scenario_folds(sc)
+    fold = np.fromiter((folds[str(s)] for s in sc), dtype=int, count=pa.size)
+    masks = (fold == 0, fold == 1)
+    for k, m in enumerate(masks):
+        if not m.any():
+            raise ValueError(
+                f"crossfit_temperature: fold {k} is empty -- {len(folds)} scenario(s); "
+                f"2-fold scenario-disjoint scaling needs at least two scenarios")
+    temps = []
+    for k, m in enumerate(masks):
+        try:
+            temps.append(fit_temperature(pa[m], ya[m]))
+        except ValueError as e:
+            raise ValueError(f"crossfit_temperature: fold {k}: {e}") from e
+    temps = (temps[0], temps[1])
+    q = np.empty_like(pa)
+    q[masks[1]] = apply_temperature(pa[masks[1]], temps[0])
+    q[masks[0]] = apply_temperature(pa[masks[0]], temps[1])
+    return CrossfitTemperature(q=q, fold=fold, temperatures=temps)
+
+
+@dataclass(frozen=True)
+class BiasCorrectedECE:
+    """``value`` = ``ece`` - ``bias``, with ``bias`` = mean(bootstrap ECE) - ``ece``."""
+    value: float
+    ece: float
+    bias: float
+    n_boot: int
+
+
+def ece_bias_corrected(p: Sequence[float], y: Sequence[int], cluster: Sequence[str],
+                       n_boot: int = 2000, seed: int = 0, n_bins: int = 15) -> BiasCorrectedECE:
+    """ECE with cluster-bootstrap bias correction. Pass scenario ids as ``cluster``
+    (items of one scenario are not independent).
+
+    Estimator: let E = ``ece(p, y, n_bins)``. Draw ``n_boot`` resamples, each
+    taking as many clusters as there are distinct clusters, uniformly with
+    replacement (a cluster drawn twice contributes all its items twice), and let
+    E*_b be the ECE of resample b, with the bins recomputed on it. The bias
+    estimate is mean(E*) - E, and the corrected value is E - (mean(E*) - E) =
+    2E - mean(E*). ECE is biased upward because the absolute value of a noisy bin
+    gap is positive on average even under perfect calibration; the correction
+    removes that bias to first order. It is not clipped and can be slightly
+    negative.
+
+    The distinct clusters are sorted (as strings) and drawn with
+    ``numpy.random.default_rng(seed)``, so the result depends only on the inputs
+    and ``seed``.
+    """
+    pa, ya = _check_py(p, y)
+    cl = [str(c) for c in cluster]
+    if len(cl) != pa.size:
+        raise ValueError("cluster must have one entry per item")
+    if n_boot < 1:
+        raise ValueError("n_boot must be >= 1")
+    raw = ece(pa, ya, n_bins)
+    members: dict[str, list[int]] = {}
+    for i, c in enumerate(cl):
+        members.setdefault(c, []).append(i)
+    groups = [np.asarray(members[c], dtype=int) for c in sorted(members)]
+    rng = np.random.default_rng(seed)
+    boot = np.empty(n_boot)
+    for b in range(n_boot):
+        ix = np.concatenate([groups[j] for j in rng.integers(0, len(groups), len(groups))])
+        boot[b] = ece(pa[ix], ya[ix], n_bins)
+    bias = float(boot.mean() - raw)
+    return BiasCorrectedECE(value=raw - bias, ece=raw, bias=bias, n_boot=n_boot)
+
+
 # --- reweighting ---------------------------------------------------------------
 # Metrics under item weights, for headline numbers reweighted to a target stratum mix
 # (harness --reweight). With equal weights each equals its unweighted counterpart.
