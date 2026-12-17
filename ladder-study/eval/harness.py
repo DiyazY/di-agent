@@ -762,9 +762,12 @@ def load_reweight(arg: str) -> dict:
 
 def _file_sha256(path: str) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(chunk)
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as e:
+        raise DataError(f"cannot read {path}: {e}") from e
     return digest.hexdigest()
 
 
@@ -801,13 +804,14 @@ def main(argv=None) -> int:
                 cells = NC.load(a.name_cells)
             except (OSError, ValueError) as e:
                 raise DataError(f"--name-cells: {e}") from e
+        # Content identity for the tracker: hash the inputs before they are read and again after scoring;
+        # any change in between (before, during or after parsing) shows up as a mismatch and is refused.
+        digests = {str(Path(p).resolve()): _file_sha256(p) for p in [*a.dataset, a.predictions]}
         ds = load_dataset(a.dataset, a.allow_heldout, a.real_candidates)
         if is_real_file(a.predictions):
             guard_real_predictions(a.predictions, [], a.allow_heldout, a.real_candidates)
         predictions = read_jsonl(a.predictions)
         guard_real_predictions(a.predictions, predictions, a.allow_heldout, a.real_candidates)
-        # Content identity for the tracker: digests of the inputs just read, re-checked before writing.
-        digests = {str(Path(p).resolve()): _file_sha256(p) for p in [*a.dataset, a.predictions]}
         summary, items = evaluate(ds, predictions, LabelgenGate(a.gate_bin), a.snapshots,
                                   a.level, a.allow_heldout, reweight, a.require_transcript, a.redact,
                                   a.reweight_by, cells)
