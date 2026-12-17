@@ -21,7 +21,9 @@ import audit as A  # noqa: E402
 import gate as G  # noqa: E402
 import harness as H  # noqa: E402
 
-RUBRIC = "DRAFT\n\nprose\n\n```audit-criteria\nirrelevant_citation\npadded_citation\n```\n\nmore prose `x`\n"
+RUBRIC = "# Rubric\n\nprose\n\n```audit-criteria\nirrelevant_citation\npadded_citation\n```\n\nmore prose `x`\n"
+DRAFT_RUBRIC = "> DRAFT — awaiting user approval (C-05); not the frozen rubric.\n\n" + RUBRIC
+CRIT = ("irrelevant_citation", "padded_citation")
 
 
 def ds_rec(i: int) -> dict:
@@ -54,8 +56,13 @@ def pred(rec: dict, model: str, technique: str, seed: int, i: int) -> dict:
                             "registry": "review", "response": json.dumps({"value": 0.5})}]}
 
 
+def read_jsonl(p):
+    with open(p) as f:
+        return [json.loads(x) for x in f if x.strip()]
+
+
 class Fixture:
-    def __init__(self, root: str, n_items: int = 40):
+    def __init__(self, root: str, n_items: int = 40, rubric: str = RUBRIC):
         self.root = root
         os.makedirs(os.path.join(root, "data", "tier2"), exist_ok=True)
         os.makedirs(os.path.join(root, "data", "snapshots"), exist_ok=True)
@@ -65,7 +72,7 @@ class Fixture:
         self.dataset = self.write("data/tier2/val.jsonl", self.recs)
         self.rubric = os.path.join(root, "rubric.md")
         with open(self.rubric, "w") as f:
-            f.write(RUBRIC)
+            f.write(rubric)
 
     def write(self, rel, rows):
         p = os.path.join(self.root, rel)
@@ -75,43 +82,68 @@ class Fixture:
                 f.write(json.dumps(r) + "\n")
         return p
 
-    def arm(self, name, model, technique, seeds=(0,), n_items=None, extra_rows=()):
+    def score_rows(self, preds, **kw):
+        _, items = H.evaluate(H.load_dataset([self.dataset], kw.get("allow_heldout", False)), preds,
+                              gate=G.FakeGate(), **kw)
+        return items
+
+    def arm(self, name, model, technique, seeds=(0, 1), n_items=None, extra_rows=(), mutate=None):
         recs = self.recs[:n_items] if n_items else self.recs
         preds = [pred(r, model, technique, s, i) for s in seeds for i, r in enumerate(recs)]
-        ds = H.load_dataset([self.dataset])
-        _, items = H.evaluate(ds, preds, gate=G.FakeGate())
+        items = self.score_rows(preds)
+        if mutate:
+            preds = [mutate(p) for p in preds]
         return (self.write(f"runs/{name}.items.jsonl", list(items) + list(extra_rows)),
                 self.write(f"runs/{name}.preds.jsonl", preds))
 
     def two_arms(self):
-        a_items, a_preds = self.arm("armA", "qwen-rl-x", "grpo", seeds=(0, 1))
+        a_items, a_preds = self.arm("armA", "qwen-rl-x", "grpo")
         b_items, b_preds = self.arm("armB", "qwen-distil-y", "distill")
         return {"rl": a_items, "distill": b_items}, {"rl": a_preds, "distill": b_preds}
 
 
-def read_jsonl(p):
-    with open(p) as f:
-        return [json.loads(x) for x in f if x.strip()]
-
-
 class AuditCase(unittest.TestCase):
+    rubric_text = RUBRIC
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.fx = Fixture(self.tmp.name)
+        self.fx = Fixture(self.tmp.name, rubric=self.rubric_text)
         self.arms, self.preds = self.fx.two_arms()
-        self.out = os.path.join(self.tmp.name, "audit")
+        self._k = 0
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def sample(self, n=10, seed=7, out=None, **kw):
-        return A.sample(kw.pop("arms", self.arms), kw.pop("preds", self.preds), [self.fx.dataset], n, seed,
-                        out or self.out, self.fx.rubric, **kw)
+    def dirs(self):
+        self._k += 1
+        return (os.path.join(self.tmp.name, f"rater{self._k}"), os.path.join(self.tmp.name, f"key{self._k}.json"))
+
+    def sample(self, n=10, seed=7, seeds=(0, 1), **kw):
+        out, key = self.dirs()
+        out, key = kw.pop("out", out), kw.pop("key_out", key)
+        self.out, self.key_path = out, key
+        return A.sample(kw.pop("arms", self.arms), kw.pop("preds", self.preds), kw.pop("datasets", [self.fx.dataset]),
+                        n, seed, out, key, list(seeds), kw.pop("rubric", self.fx.rubric), **kw)
+
+    @property
+    def blinded_path(self):
+        return os.path.join(self.out, "blinded.jsonl")
+
+    def blinded(self):
+        return read_jsonl(self.blinded_path)
+
+    def flags(self, key, fn=lambda b, v: (False, False), name="flags.jsonl"):
+        return self.fx.write(name, [dict({"blind_id": b, "note": ""}, **dict(zip(CRIT, fn(b, v))))
+                                    for b, v in key["items"].items()])
+
+
+def contents(bs):
+    return sorted(json.dumps({x: y for x, y in b.items() if x != "blind_id"}, sort_keys=True) for b in bs)
 
 
 class TestRubric(unittest.TestCase):
     def test_parses_only_the_fenced_block(self):
-        self.assertEqual(A.parse_rubric(RUBRIC), ["irrelevant_citation", "padded_citation"])
+        self.assertEqual(A.parse_rubric(RUBRIC), list(CRIT))
         self.assertEqual(A.parse_rubric("x\n```audit-criteria\n- a_b\n- c\n```\n"), ["a_b", "c"])
 
     def test_refusals(self):
@@ -121,34 +153,42 @@ class TestRubric(unittest.TestCase):
             with self.assertRaises(A.AuditError, msg=bad):
                 A.parse_rubric(bad)
 
-    def test_placeholder_rubric_has_the_preregistered_criteria(self):
-        crit, _ = A.load_rubric(A.DEFAULT_RUBRIC)
-        self.assertEqual(crit, ["irrelevant_citation", "padded_citation"])
+    def test_repo_rubric_has_the_preregistered_criteria(self):
+        crit, _, _ = A.load_rubric(A.DEFAULT_RUBRIC)
+        self.assertEqual(crit, list(CRIT))
+
+    def test_draft_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            for text, want in ((DRAFT_RUBRIC, True), (RUBRIC, False), ("DRAFT\n" + RUBRIC, True),
+                               (RUBRIC + "\nthe word DRAFT mid-line\n", False)):
+                p = os.path.join(d, "r.md")
+                with open(p, "w") as f:
+                    f.write(text)
+                self.assertEqual(A.load_rubric(p)[2], want, text[:40])
 
 
 class TestSample(AuditCase):
     def test_exact_n_per_arm_and_outputs(self):
         key = self.sample(n=12)
         arms = [v["arm"] for v in key["items"].values()]
-        self.assertEqual(arms.count("rl"), 12)
-        self.assertEqual(arms.count("distill"), 12)
-        blinded = read_jsonl(os.path.join(self.out, "blinded.jsonl"))
+        self.assertEqual((arms.count("rl"), arms.count("distill")), (12, 12))
+        blinded = self.blinded()
         self.assertEqual(sorted(b["blind_id"] for b in blinded), sorted(key["items"]))
+        self.assertEqual(sorted(os.listdir(self.out)), ["blinded.jsonl", "flags.template.jsonl"])
         tmpl = read_jsonl(os.path.join(self.out, "flags.template.jsonl"))
         self.assertEqual([t["blind_id"] for t in tmpl], [b["blind_id"] for b in blinded])
         self.assertTrue(all(t == {"blind_id": t["blind_id"], "irrelevant_citation": None,
                                   "padded_citation": None, "note": ""} for t in tmpl))
-        self.assertEqual(key["rubric"]["criteria"], ["irrelevant_citation", "padded_citation"])
+        self.assertEqual(key["rubric"]["criteria"], list(CRIT))
         self.assertEqual(key["rubric"]["sha256"], A.sha256_file(self.fx.rubric))
+        self.assertEqual(key["blinded_sha256"], A.sha256_file(self.blinded_path))
         self.assertEqual(key["arms"]["rl"]["items_sha256"], A.sha256_file(self.arms["rl"]))
+        self.assertEqual((key["arms"]["rl"]["model_id"], key["arms"]["rl"]["technique"]), ("qwen-rl-x", "grpo"))
         self.assertEqual(key["arms"]["rl"]["n_tier2_rows"], 80)  # two seeds x 40
-        self.assertEqual((key["seed"], key["n"]), (7, 12))
-        # without replacement: no row drawn twice
+        self.assertEqual((key["seed"], key["n"], key["seeds"]), (7, 12, [0, 1]))
         rows = [tuple(v[f] for f in ("arm",) + A.ROW_KEY) for v in key["items"].values()]
-        self.assertEqual(len(rows), len(set(rows)))
-        # review and explain both sampled, each carrying its task, template and gate_require
-        tasks = {b["task"] for b in blinded}
-        self.assertEqual(tasks, {"review", "explain"})
+        self.assertEqual(len(rows), len(set(rows)))  # without replacement
+        self.assertEqual({b["task"] for b in blinded}, {"review", "explain"})
         for b in blinded:
             self.assertTrue(b["gate_require"])
             self.assertEqual("template" in b, b["task"] == "explain")
@@ -158,172 +198,308 @@ class TestSample(AuditCase):
             self.assertNotIn("grounded", b["answer"])
 
     def test_refuses_short_arm(self):
-        short_items, short_preds = self.fx.arm("short", "m", "t", n_items=9)
+        short_items, short_preds = self.fx.arm("short", "m", "t", n_items=4)  # 8 rows over two seeds
         with self.assertRaisesRegex(A.AuditError, "fewer than n=10"):
             self.sample(n=10, arms=dict(self.arms, short=short_items), preds=dict(self.preds, short=short_preds))
 
-    def test_refuses_tier1_rows(self):
+    def test_refuses_tier1_and_ladder_rows(self):
         t1row = {"item_id": "x/c1", "model_id": "m", "technique": "t", "seed": 0, "kind": "tier1",
                  "grounded_correct": None}
         items, preds = self.fx.arm("mixed", "m", "t", extra_rows=[t1row])
         with self.assertRaisesRegex(A.AuditError, "'tier1' row"):
             self.sample(arms=dict(self.arms, mixed=items), preds=dict(self.preds, mixed=preds))
-        ladder = dict(t1row, kind="ladder")
-        items, preds = self.fx.arm("lad", "m", "t", extra_rows=[ladder])
+        items, preds = self.fx.arm("lad", "m", "t", extra_rows=[dict(t1row, kind="ladder")])
         with self.assertRaisesRegex(A.AuditError, "'ladder' row"):
             self.sample(arms={"lad": items}, preds={"lad": preds})
 
-    def test_deterministic_for_a_seed(self):
-        k1 = self.sample(seed=3, out=os.path.join(self.tmp.name, "a"))
-        k2 = self.sample(seed=3, out=os.path.join(self.tmp.name, "b"))
-        self.assertEqual(k1["items"], k2["items"])
-        for f in ("blinded.jsonl", "flags.template.jsonl"):
-            with open(os.path.join(self.tmp.name, "a", f)) as x, open(os.path.join(self.tmp.name, "b", f)) as y:
-                self.assertEqual(x.read(), y.read())
-        k3 = self.sample(seed=4, out=os.path.join(self.tmp.name, "c"))
-        self.assertNotEqual(k1["items"], k3["items"])
-        # file order of the input does not change the draw
+    def test_the_draw_is_deterministic_for_a_seed(self):
+        def drawn(k):
+            return sorted((v["arm"],) + tuple(map(str, (v[f] for f in A.ROW_KEY))) for v in k["items"].values())
+
+        k1, b1 = self.sample(seed=3), self.blinded()
+        k2, b2 = self.sample(seed=3), self.blinded()
+        self.assertEqual(drawn(k1), drawn(k2))
+        self.assertEqual(contents(b1), contents(b2))
+        self.assertNotEqual(drawn(k1), drawn(self.sample(seed=4)))
         rows = read_jsonl(self.arms["rl"])
         random.Random(0).shuffle(rows)
         shuffled = self.fx.write("runs/rl.shuffled.jsonl", rows)
-        k4 = self.sample(seed=3, out=os.path.join(self.tmp.name, "d"), arms=dict(self.arms, rl=shuffled))
-        self.assertEqual(k1["items"], k4["items"])
+        self.assertEqual(drawn(k1), drawn(self.sample(seed=3, arms=dict(self.arms, rl=shuffled))))
 
     def test_cli_and_mismatched_arm_names(self):
+        out, key = self.dirs()
         argv = ["sample", "--arms", f"rl={self.arms['rl']}", f"distill={self.arms['distill']}",
                 "--predictions", f"rl={self.preds['rl']}", f"distill={self.preds['distill']}",
-                "--dataset", self.fx.dataset, "--seed", "1", "--n", "5", "--rubric", self.fx.rubric,
-                "--out-dir", self.out]
+                "--dataset", self.fx.dataset, "--seeds", "0", "1", "--seed", "1", "--n", "5",
+                "--rubric", self.fx.rubric, "--out-dir", out, "--key-out", key]
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(A.main(argv), 0)
-        self.assertEqual(len(read_jsonl(os.path.join(self.out, "blinded.jsonl"))), 10)
+        self.assertEqual(len(read_jsonl(os.path.join(out, "blinded.jsonl"))), 10)
+        out2, key2 = self.dirs()
         bad = argv[:]
         bad[bad.index("--predictions") + 1] = f"other={self.preds['rl']}"
+        bad[bad.index("--out-dir") + 1], bad[bad.index("--key-out") + 1] = out2, key2
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(A.main(bad), 2)
+        no_key = [x for x in argv if x not in ("--key-out", key)]
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            A.main(no_key)
 
 
 class TestBlinding(AuditCase):
     def test_no_field_identifies_arm_or_item(self):
         key = self.sample(n=20)
-        with open(os.path.join(self.out, "blinded.jsonl")) as f:
+        with open(self.blinded_path) as f:
             text = f.read()
-        blinded = [json.loads(x) for x in text.splitlines()]
-        for s in ("rl", "distill", "qwen-rl-x", "qwen-distil-y", "grpo", "armA", "armB"):
-            self.assertNotIn(f'"{s}"', text)
-        for s in ("qwen", "grpo", "distil", "runs/", ".items", ".preds", "val.jsonl", "syn0"):
-            self.assertNotIn(s, text)  # no model, run, file or item-id fragment anywhere
+        for s in ("qwen", "grpo", "distil", "runs/", ".items", ".preds", "val.jsonl", "syn0", '"rl"'):
+            self.assertNotIn(s, text)
         for v in key["items"].values():
             self.assertNotIn(v["item_id"], text)
-        for b in blinded:
-            keys: set = set()
-            A._strings_and_keys(b, keys, [])
-            self.assertFalse(keys & A.FORBIDDEN_KEYS)
+        for b in self.blinded():
+            A.check_structure(b)
             self.assertEqual(set(b) - {"template", "candidate"},
                              {"blind_id", "task", "question", "gate_require", "answer", "transcript"})
-        # blind ids are not the arm in disguise: same length, hex, and the file is sorted by them
-        ids = [b["blind_id"] for b in blinded]
+        ids = [b["blind_id"] for b in self.blinded()]
         self.assertEqual(ids, sorted(ids))
-        self.assertTrue(all(len(i) == 12 and int(i, 16) >= 0 for i in ids))
 
-    def test_blinded_file_is_a_function_of_content_not_of_arm_labels(self):
-        # Two arms whose answers are identical, model and technique apart: swapping
-        # which file carries which arm name leaves blinded.jsonl byte-identical, so
-        # nothing in it (content, ids, order) can tell the arms apart.
+    def test_h1_seed_replay_does_not_reproduce_ids_or_order(self):
+        # The pre-registered seed, the arm names and the row counts are public. Replaying
+        # the seed (draw, shuffle and ids from one RNG, as the first version did) must not
+        # give the blind ids or the arm order.
+        n, seed = 20, 7
+        key = self.sample(n=n, seed=seed)
+        order = [key["items"][b["blind_id"]]["arm"] for b in self.blinded()]
+        rng = random.Random(seed)
+        pool = []
+        for arm in sorted(key["arms"]):
+            rng.sample(range(key["arms"][arm]["n_tier2_rows"]), n)
+            pool += [arm] * n
+        rng.shuffle(pool)
+        replayed_ids = [f"{rng.getrandbits(48):012x}" for _ in pool]
+        self.assertFalse(set(replayed_ids) & set(key["items"]))
+        self.assertNotEqual(order, pool)
+        self.assertNotEqual(order, sorted(order))
+        key2 = self.sample(n=n, seed=seed)  # same seed again: new ids
+        self.assertFalse(set(key["items"]) & set(key2["items"]))
+
+    def test_blinded_content_does_not_depend_on_arm_labels(self):
         a_items, a_preds = self.fx.arm("same1", "model-one", "tech-one")
         b_items, b_preds = self.fx.arm("same2", "model-two", "tech-two")
-        o1, o2 = os.path.join(self.tmp.name, "s1"), os.path.join(self.tmp.name, "s2")
-        k1 = self.sample(n=15, seed=11, out=o1, arms={"x": a_items, "y": b_items}, preds={"x": a_preds, "y": b_preds})
-        k2 = self.sample(n=15, seed=11, out=o2, arms={"x": b_items, "y": a_items}, preds={"x": b_preds, "y": a_preds})
-        with open(os.path.join(o1, "blinded.jsonl")) as f1, open(os.path.join(o2, "blinded.jsonl")) as f2:
-            self.assertEqual(f1.read(), f2.read())
-        self.assertNotEqual({v["model_id"] for b, v in k1["items"].items() if v["arm"] == "x"},
-                            {v["model_id"] for b, v in k2["items"].items() if v["arm"] == "x"})
+        self.sample(n=15, seed=11, arms={"x": a_items, "y": b_items}, preds={"x": a_preds, "y": b_preds})
+        b1 = self.blinded()
+        self.sample(n=15, seed=11, arms={"x": b_items, "y": a_items}, preds={"x": b_preds, "y": a_preds})
+        self.assertEqual(contents(b1), contents(self.blinded()))
 
-    def test_order_is_mixed_across_arms(self):
-        first_halves = []
-        for seed in range(20):
-            key = self.sample(n=10, seed=seed, out=os.path.join(self.tmp.name, f"o{seed}"))
-            order = [key["items"][b["blind_id"]]["arm"]
-                     for b in read_jsonl(os.path.join(self.tmp.name, f"o{seed}", "blinded.jsonl"))]
-            first_halves.append(order[:10].count("rl"))
-        self.assertTrue(any(c < 10 for c in first_halves) and any(c > 0 for c in first_halves))
+    def test_m2_model_keys_are_dropped_and_identifiers_redacted(self):
+        def mutate(p):
+            p = json.loads(json.dumps(p))
+            p["answer"]["citations"][0].update(label="causal", seed=3, correct=True)  # stray keys
+            if "analysis" in p["answer"]:
+                p["answer"]["analysis"] = f"As QWEN-RL-X trained with GRPO, on {p['item_id']}: confirm"
+            else:
+                p["answer"]["answer"] = f"qwen-rl-x says {p['item_id']}"
+            return p
+        items, preds = self.fx.arm("leaky", "qwen-rl-x", "grpo", mutate=mutate)
+        key = self.sample(n=10, arms=dict(self.arms, rl=items), preds=dict(self.preds, rl=preds))
+        with open(self.blinded_path) as f:
+            text = f.read()
+        self.assertNotIn("qwen", text.lower())
+        self.assertNotIn("grpo", text.lower())
+        self.assertNotIn('"label"', text)
+        self.assertNotIn('"correct"', text)
+        rl = [b for b in self.blinded() if key["items"][b["blind_id"]]["arm"] == "rl"]
+        for b in rl:
+            if b["task"] == "review":
+                self.assertEqual(b["answer"]["analysis"], "As [redacted] trained with [redacted], on [redacted]: confirm")
+            else:
+                self.assertEqual(b["answer"]["answer"], "[redacted] says [redacted]")
+        self.assertEqual(key["n_redacted"], sum(v["n_redacted"] for v in key["items"].values()))
+        self.assertEqual(key["n_redacted"], sum(3 if b["task"] == "review" else 2 for b in rl))
+        # an arm named like an ordinary value no longer matters: arm names never enter content
+        self.sample(n=5, arms={"review": self.arms["rl"]}, preds={"review": self.preds["rl"]})
 
-    def test_refuses_a_leaking_answer(self):
-        rows = read_jsonl(self.preds["rl"])
-        for p in rows:
-            p["answer"]["analysis"] = f"as {p['item_id']} shows"
-        leaky = self.fx.write("runs/leaky.preds.jsonl", rows)
-        with self.assertRaisesRegex(A.AuditError, "item id"):
-            self.sample(preds=dict(self.preds, rl=leaky))
+    def test_m3_serialisation_fingerprints_are_canonicalised(self):
+        def mutate(p):
+            p = json.loads(json.dumps(p))
+            for t in p["transcript"]:
+                t["args"] = json.dumps(json.loads(t["args"]), separators=(",", ":"))
+                t["response"] = json.dumps(json.loads(t["response"]), indent=2)
+            p["answer"]["citations"][0].update(confidence=0.9, n_observations=12, ema_weight=0.3)
+            return p
+        items, preds = self.fx.arm("fmt", "model-f", "tech-f", mutate=mutate)
+        items2, preds2 = self.fx.arm("plain", "model-p", "tech-p")
+        self.sample(n=40, arms={"f": items, "p": items2}, preds={"f": preds, "p": preds2})
+        for b in self.blinded():
+            self.assertEqual(set(b["answer"]["citations"][0]), {"kind", "id", "value"})
+            t = b["transcript"][0]
+            self.assertEqual(t["args"], A.canonical(json.loads(t["args"])))
+            self.assertEqual(t["response"], '{"value":0.5}')
 
 
-class TestHeldOut(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.fx = Fixture(self.tmp.name, n_items=12)
+class TestBinding(AuditCase):
+    def test_h2_same_file_or_system_in_two_arms_refused(self):
+        with self.assertRaisesRegex(A.AuditError, "same file"):
+            self.sample(arms={"rl": self.arms["rl"], "distill": self.arms["rl"]}, preds=self.preds)
+        copy = self.fx.write("runs/copy.items.jsonl", read_jsonl(self.arms["rl"]))  # same sha256, other path
+        with self.assertRaisesRegex(A.AuditError, "same file"):
+            self.sample(arms={"rl": self.arms["rl"], "distill": copy}, preds=self.preds)
+        again_items, again_preds = self.fx.arm("again", "qwen-rl-x", "grpo", n_items=39)
+        with self.assertRaisesRegex(A.AuditError, "same system"):
+            self.sample(arms=dict(self.arms, again=again_items), preds=dict(self.preds, again=again_preds))
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def test_h2_arm_of_two_systems_refused(self):
+        both = self.fx.write("runs/both.items.jsonl", read_jsonl(self.arms["rl"]) + read_jsonl(self.arms["distill"]))
+        bothp = self.fx.write("runs/both.preds.jsonl", read_jsonl(self.preds["rl"]) + read_jsonl(self.preds["distill"]))
+        with self.assertRaisesRegex(A.AuditError, r"2 \(model_id, technique\) pairs"):
+            self.sample(arms={"x": both}, preds={"x": bothp})
 
+    def test_m1_predictions_must_reproduce_the_scored_rows(self):
+        def flip(p):
+            p = json.loads(json.dumps(p))
+            a = p["answer"]
+            if "suggested_action" in a:
+                a["suggested_action"] = "reject" if a["suggested_action"] == "confirm" else "confirm"
+            else:
+                a["value"] = 0.9 if a["value"] == 0.5 else 0.5
+            return p
+        items, preds = self.fx.arm("flip", "model-z", "tech-z", mutate=flip)
+        with self.assertRaisesRegex(A.AuditError, "re-scores differently"):
+            self.sample(arms={"z": items}, preds={"z": preds})
+        # with a gate given, the gate result is re-derived too
+        with self.assertRaisesRegex(A.AuditError, "re-scores differently"):
+            self.sample(gate=G.FakeGate(lambda a, s: False))
+        self.assertEqual(self.sample(gate=G.FakeGate())["rescored_with"], "gate")
+
+    def test_l6_seeds_define_the_population(self):
+        with self.assertRaisesRegex(A.AuditError, "not one of --seeds"):
+            self.sample(seeds=(0,))
+        with self.assertRaisesRegex(A.AuditError, "no rows of model seed"):
+            self.sample(seeds=(0, 1, 2))
+        with self.assertRaisesRegex(A.AuditError, "--seeds"):
+            self.sample(seeds=())
+        one_items, one_preds = self.fx.arm("one", "m1", "t1", seeds=(0,))
+        key = self.sample(seeds=(0,), arms={"one": one_items}, preds={"one": one_preds})
+        self.assertEqual({v["seed"] for v in key["items"].values()}, {0})
+
+
+class TestOutputs(AuditCase):
+    def test_m4_m5_out_dir_and_key_location(self):
+        key = self.sample(n=5)
+        first_out, first_key = self.out, self.key_path
+        with self.assertRaisesRegex(A.AuditError, "not empty"):
+            self.sample(n=5, out=first_out)
+        out, _ = self.dirs()
+        with self.assertRaisesRegex(A.AuditError, "inside --out-dir"):
+            self.sample(n=5, out=out, key_out=os.path.join(out, "key.json"))
+        with self.assertRaisesRegex(A.AuditError, "inside --out-dir"):
+            self.sample(n=5, out=out, key_out=os.path.join(out, "sub", "key.json"))
+        with self.assertRaisesRegex(A.AuditError, "exists"):
+            self.sample(n=5, key_out=first_key)
+        self.assertEqual(key["blinded_sha256"], A.sha256_file(os.path.join(first_out, "blinded.jsonl")))
+
+    def test_m4_flags_bound_to_the_rated_blinded_file(self):
+        key = self.sample(n=5)
+        fp = self.flags(key)
+        A.score(self.key_path, self.blinded_path, fp)
+        rows = self.blinded()
+        rows[0]["answer"]["analysis"] = "something else"
+        other = self.fx.write("other.blinded.jsonl", rows)
+        with self.assertRaisesRegex(A.AuditError, "not the blinded file"):
+            A.score(self.key_path, other, fp)
+
+    def test_m7_transcript_entries_must_be_tool_call_objects(self):
+        def strings(p):
+            p = json.loads(json.dumps(p))
+            p["transcript"] = [json.dumps(t) for t in p["transcript"]]
+            return p
+        items, preds = self.fx.arm("strs", "model-s", "tech-s", mutate=strings)
+        with self.assertRaisesRegex(A.AuditError, "transcript entry 0"):
+            self.sample(arms={"s": items}, preds={"s": preds})
+
+        def no_response(p):
+            p = json.loads(json.dumps(p))
+            del p["transcript"][0]["response"]
+            return p
+        items, preds = self.fx.arm("nores", "model-r", "tech-r", mutate=no_response)
+        with self.assertRaisesRegex(A.AuditError, "transcript entry 0"):
+            self.sample(arms={"r": items}, preds={"r": preds})
+
+
+class TestDraftRubric(AuditCase):
+    rubric_text = DRAFT_RUBRIC
+
+    def test_m6_draft_rubric_refused_for_a_heldout_sample(self):
+        self.sample(n=5)  # a dry run on synthetic data may use the draft
+        test_ds = self.fx.write("data/tier2/test.jsonl", self.fx.recs)
+        with self.assertRaisesRegex(A.AuditError, "DRAFT"):
+            self.sample(n=5, datasets=[test_ds], allow_heldout=True)
+        final = os.path.join(self.tmp.name, "final.md")
+        with open(final, "w") as f:
+            f.write(RUBRIC)
+        self.assertTrue(self.sample(n=5, datasets=[test_ds], allow_heldout=True, rubric=final)["allow_heldout"])
+
+
+class TestHeldOut(AuditCase):
     def test_test_split_refused_without_allow_heldout(self):
         test_ds = self.fx.write("data/tier2/test.jsonl", self.fx.recs)
-        items, preds = self.fx.arm("a", "m", "t")
-        out = os.path.join(self.tmp.name, "o")
         with self.assertRaisesRegex(H.HeldOutError, "test-split"):
-            A.sample({"a": items}, {"a": preds}, [test_ds], 5, 1, out, self.fx.rubric)
-        key = A.sample({"a": items}, {"a": preds}, [test_ds], 5, 1, out, self.fx.rubric, allow_heldout=True)
-        self.assertTrue(key["allow_heldout"])
-        # scoring a held-out sample needs the acknowledgement again
-        flags = [dict(blind_id=b, irrelevant_citation=False, padded_citation=False, note="") for b in key["items"]]
-        fp = self.fx.write("flags.jsonl", flags)
+            self.sample(n=5, datasets=[test_ds])
+        key = self.sample(n=5, datasets=[test_ds], allow_heldout=True)
+        fp = self.flags(key)
         with self.assertRaises(H.HeldOutError):
-            A.score(os.path.join(out, "key.json"), fp)
-        self.assertEqual(A.score(os.path.join(out, "key.json"), fp, allow_heldout=True)["arms"]["a"]["n"], 5)
-        # the CLI exits 2, as the harness does
-        argv = ["sample", "--arms", f"a={items}", "--predictions", f"a={preds}", "--dataset", test_ds,
-                "--seed", "1", "--n", "5", "--rubric", self.fx.rubric, "--out-dir", out]
+            A.score(self.key_path, self.blinded_path, fp)
+        self.assertEqual(A.score(self.key_path, self.blinded_path, fp, allow_heldout=True)["arms"]["rl"]["n"], 5)
+        out, kp = self.dirs()
+        argv = ["sample", "--arms", f"a={self.arms['rl']}", "--predictions", f"a={self.preds['rl']}",
+                "--dataset", test_ds, "--seeds", "0", "1", "--seed", "1", "--n", "5", "--rubric", self.fx.rubric,
+                "--out-dir", out, "--key-out", kp]
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(A.main(argv), 2)
 
-    def test_test_named_rows_file_refused(self):
-        items, preds = self.fx.arm("a", "m", "t")
-        moved = self.fx.write("runs/test/a.items.jsonl", read_jsonl(items))
+    def test_l4_test_name_tokens(self):
+        for name in ("tier2-test.jsonl", "test.items.jsonl", "runs/test/a.jsonl", "x_test_y.jsonl"):
+            self.assertTrue(A.is_test_file(os.path.join(self.tmp.name, name)), name)
+        for name in ("testdata/a.jsonl", "contest.jsonl", "latest.jsonl", "val.jsonl"):
+            self.assertFalse(A.is_test_file(os.path.join(self.tmp.name, name)), name)
+        moved = self.fx.write("runs/rl.test.items.jsonl", read_jsonl(self.arms["rl"]))
         with self.assertRaises(H.HeldOutError):
-            A.sample({"a": moved}, {"a": preds}, [self.fx.dataset], 5, 1, os.path.join(self.tmp.name, "o"),
-                     self.fx.rubric)
+            self.sample(arms=dict(self.arms, rl=moved))
 
     def test_real_set_refused_by_the_harness_guard(self):
         real_ds = self.fx.write("data/realset/tier2.jsonl", self.fx.recs)
-        items, preds = self.fx.arm("a", "m", "t")
         with self.assertRaisesRegex(H.HeldOutError, "real-set"):
-            A.sample({"a": items}, {"a": preds}, [real_ds], 5, 1, os.path.join(self.tmp.name, "o"), self.fx.rubric)
+            self.sample(datasets=[real_ds])
         src = self.fx.write("data/tier2/src.jsonl", [dict(r, source="real") for r in self.fx.recs])
         with self.assertRaises(H.HeldOutError):
-            A.sample({"a": items}, {"a": preds}, [src], 5, 1, os.path.join(self.tmp.name, "o"), self.fx.rubric)
+            self.sample(datasets=[src])
+
+    def test_l3_transcript_paths_are_guarded(self):
+        tr = self.fx.write("data/realset/episode.jsonl", [{"tool": "get_state", "args": "{}", "response": "{}"}])
+
+        def by_path(p):
+            p = json.loads(json.dumps(p))
+            p["transcript"] = tr
+            return p
+        items, preds = self.fx.arm("tp", "model-t", "tech-t", mutate=by_path)
+        with self.assertRaisesRegex(H.HeldOutError, "real-set"):
+            self.sample(arms={"t": items}, preds={"t": preds})
 
     def test_heldout_family_refused(self):
         recs = [dict(r, family="twin") for r in self.fx.recs]
         self.fx.recs = recs
         self.fx.dataset = self.fx.write("data/tier2/val.jsonl", recs)
-        ds = H.load_dataset([self.fx.dataset])
         preds = [pred(r, "m", "t", 0, i) for i, r in enumerate(recs)]
-        _, items = H.evaluate(ds, preds, gate=G.FakeGate(), allow_heldout=True)
+        items = self.fx.score_rows(preds, allow_heldout=True)
         ip, pp = self.fx.write("runs/tw.items.jsonl", items), self.fx.write("runs/tw.preds.jsonl", preds)
         with self.assertRaisesRegex(H.HeldOutError, "held-out family"):
-            A.sample({"a": ip}, {"a": pp}, [self.fx.dataset], 5, 1, os.path.join(self.tmp.name, "o"), self.fx.rubric)
+            self.sample(seeds=(0,), arms={"a": ip}, preds={"a": pp})
 
 
 class TestScore(AuditCase):
-    def flags(self, key, fn):
-        return self.fx.write("flags.jsonl", [dict({"blind_id": b, "note": ""}, **fn(b, v))
-                                             for b, v in key["items"].items()])
-
     def test_flag_validation_refusals(self):
         key = self.sample(n=5)
-        kp = os.path.join(self.out, "key.json")
         ok = [{"blind_id": b, "irrelevant_citation": False, "padded_citation": False, "note": ""} for b in key["items"]]
-        A.score(kp, self.fx.write("ok.jsonl", ok))
+        A.score(self.key_path, self.blinded_path, self.fx.write("ok.jsonl", ok))
         cases = {
             "missing line": ok[1:],
             "extra line": ok + [dict(ok[0], blind_id="ffffffffffff")],
@@ -335,59 +511,113 @@ class TestScore(AuditCase):
             "string criterion": [dict(f, padded_citation="no") for f in ok],
             "no note": [{k: v for k, v in f.items() if k != "note"} for f in ok],
             "note not string": [dict(f, note=None) for f in ok],
+            "blind id a list": [dict(f, blind_id=[f["blind_id"]]) for f in ok],
         }
         for name, rows in cases.items():
             with self.assertRaises(A.AuditError, msg=name):
-                A.score(kp, self.fx.write(f"bad-{name.replace(' ', '-')}.jsonl", rows))
-        # the unfilled template is refused too
+                A.score(self.key_path, self.blinded_path, self.fx.write(f"bad-{name.replace(' ', '-')}.jsonl", rows))
         with self.assertRaises(A.AuditError):
-            A.score(kp, os.path.join(self.out, "flags.template.jsonl"))
+            A.score(self.key_path, self.blinded_path, os.path.join(self.out, "flags.template.jsonl"))
+
+    def test_l1_duplicate_json_keys_refused(self):
+        key = self.sample(n=5)
+        lines = [json.dumps({"blind_id": b, "irrelevant_citation": False, "padded_citation": False, "note": ""})
+                 for b in key["items"]]
+        lines[0] = lines[0][:-1] + ', "irrelevant_citation": true}'
+        p = os.path.join(self.tmp.name, "dup.jsonl")
+        with open(p, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        with self.assertRaisesRegex(A.AuditError, "duplicate JSON key"):
+            A.score(self.key_path, self.blinded_path, p)
+        with open(self.key_path) as f:
+            text = f.read()
+        self.assertIn('"n": 5,', text)
+        dup_key = os.path.join(self.tmp.name, "dupkey.json")
+        with open(dup_key, "w") as f:
+            f.write(text.replace('"n": 5,', '"n": 5, "n": 6,', 1))
+        with self.assertRaisesRegex(A.AuditError, "duplicate JSON key"):
+            A.score(dup_key, self.blinded_path, self.flags(key))
+
+    def test_l2_malformed_key_exits_2(self):
+        key = self.sample(n=5)
+        fp = self.flags(key)
+        bad_keys = []
+        k = json.loads(json.dumps(key))
+        next(iter(k["items"].values()))["arm"] = "nope"
+        bad_keys.append(k)
+        k = json.loads(json.dumps(key))
+        k["arms"]["empty"] = dict(k["arms"]["rl"])
+        bad_keys.append(k)
+        k = json.loads(json.dumps(key))
+        del k["arms"]
+        bad_keys.append(k)
+        bad_keys.append([1, 2])
+        for i, k in enumerate(bad_keys):
+            p = os.path.join(self.tmp.name, f"badkey{i}.json")
+            with open(p, "w") as f:
+                json.dump(k, f)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = A.main(["score", "--key", p, "--blinded", self.blinded_path, "--flags", fp,
+                             "--out", os.path.join(self.tmp.name, "r.json")])
+            self.assertEqual(rc, 2, k)
+            self.assertIn("audit: key", err.getvalue())
+        p = os.path.join(self.tmp.name, "notjson.json")
+        with open(p, "w") as f:
+            f.write("{nope")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(A.main(["score", "--key", p, "--blinded", self.blinded_path, "--flags", fp,
+                                     "--out", os.path.join(self.tmp.name, "r.json")]), 2)
 
     def test_rubric_change_refused(self):
         key = self.sample(n=5)
-        kp = os.path.join(self.out, "key.json")
-        fp = self.flags(key, lambda b, v: {"irrelevant_citation": False, "padded_citation": False})
+        fp = self.flags(key)
         with open(self.fx.rubric, "a") as f:
-            f.write("\nreworded\n")  # same ids, different text
+            f.write("\nreworded\n")
         with self.assertRaisesRegex(A.AuditError, "changed after sampling"):
-            A.score(kp, fp)
+            A.score(self.key_path, self.blinded_path, fp)
         other = os.path.join(self.tmp.name, "other.md")
         with open(other, "w") as f:
             f.write("```audit-criteria\nirrelevant_citation\n```\n")
         with self.assertRaises(A.AuditError):
-            A.score(kp, fp, rubric=other)
+            A.score(self.key_path, self.blinded_path, fp, rubric=other)
 
     def test_changed_rows_file_refused(self):
         key = self.sample(n=5)
-        fp = self.flags(key, lambda b, v: {"irrelevant_citation": False, "padded_citation": False})
+        fp = self.flags(key)
         with open(self.arms["rl"], "a") as f:
             f.write("\n")
         with self.assertRaisesRegex(A.AuditError, "sha256"):
-            A.score(os.path.join(self.out, "key.json"), fp)
+            A.score(self.key_path, self.blinded_path, fp)
 
     def test_recomputation_on_a_hand_built_fixture(self):
-        # One arm, 8 rows written by hand: grounded_correct T,T,T,T,T,F,F,F.
-        # Flags (irrelevant, padded): row0 (T,F), row1 (F,T), row2 (T,T), row5 (T,F), rest none.
-        # any flag on rows 0,1,2,5 -> 4/8; grounded-correct 5/8 -> recomputed: rows 3,4 only = 2/8.
-        rows, preds = [], []
+        # One arm, 8 items scored by the harness: each answer correct, grounded on items
+        # 0-4 only, so grounded_correct is T,T,T,T,T,F,F,F.
+        # Flags (irrelevant, padded): item0 (T,F), item1 (F,T), item2 (T,T), item5 (T,F).
+        # Any flag on 0,1,2,5 -> 4/8; grounded-correct 5/8 -> recomputed: items 3,4 only = 2/8.
         recs = self.fx.recs[:8]
+        preds = []
         for i, r in enumerate(recs):
-            kind = "explain" if r.get("task") == "explain" else "tier2"
-            rows.append({"item_id": r["id"], "model_id": "m", "technique": "t", "seed": 0, "kind": kind,
-                         "grounded_correct": i < 5, "gate_passed": True})
-            preds.append(pred(r, "m", "t", 0, i))
+            if r.get("task") == "explain":
+                ans = {"answer": "a half", "value": 0.5}
+            else:
+                ans = {"analysis": "x", "suggested_action": "confirm" if r["label"] == "causal" else "reject"}
+            preds.append({"item_id": r["id"], "model_id": "m", "technique": "t", "seed": 0,
+                          "answer": dict(ans, grounded=i < 5, citations=[]), "transcript": []})
+        rows = self.fx.score_rows(preds)
+        self.assertEqual([r["grounded_correct"] for r in rows], [True] * 5 + [False] * 3)
         ip, pp = self.fx.write("hand/items.jsonl", rows), self.fx.write("hand/preds.jsonl", preds)
-        key = self.sample(n=8, arms={"hand": ip}, preds={"hand": pp})
+        key = self.sample(n=8, seeds=(0,), arms={"hand": ip}, preds={"hand": pp})
         want = {0: (True, False), 1: (False, True), 2: (True, True), 5: (True, False)}
         idx = {r["id"]: i for i, r in enumerate(recs)}
-        fp = self.flags(key, lambda b, v: dict(zip(("irrelevant_citation", "padded_citation"),
-                                                   want.get(idx[v["item_id"]], (False, False)))))
+        fp = self.flags(key, lambda b, v: want.get(idx[v["item_id"]], (False, False)))
         out = os.path.join(self.tmp.name, "res.json")
-        self.assertEqual(A.main(["score", "--key", os.path.join(self.out, "key.json"), "--flags", fp,
-                                 "--out", out]), 0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(A.main(["score", "--key", self.key_path, "--blinded", self.blinded_path,
+                                     "--flags", fp, "--out", out]), 0)
         with open(out) as f:
             res = json.load(f)["arms"]["hand"]
-        self.assertEqual(res["n"], 8)
+        self.assertEqual((res["model_id"], res["technique"], res["n"]), ("m", "t", 8))
         self.assertEqual(res["flagged"]["irrelevant_citation"], {"count": 3, "share": 3 / 8})
         self.assertEqual(res["flagged"]["padded_citation"], {"count": 2, "share": 2 / 8})
         self.assertEqual(res["any_flag"], {"count": 4, "share": 0.5})
@@ -395,21 +625,19 @@ class TestScore(AuditCase):
         self.assertEqual(res["grounded_correct_rate_flagged_as_fail"], 2 / 8)
         self.assertEqual(res["difference"], -3 / 8)
         self.assertEqual(res["n_grounded_correct_flagged"], 3)
-        # by kind: reviews are rows 0,2,4,6 (gc T,T,T,F; flagged 0,2) -> 3/4 -> 1/4
-        rv = res["by_kind"]["tier2"]
+        rv = res["by_kind"]["tier2"]  # items 0,2,4,6: gc T,T,T,F; flagged 0,2 -> 3/4 -> 1/4
         self.assertEqual((rv["n"], rv["grounded_correct_rate"], rv["grounded_correct_rate_flagged_as_fail"]),
                          (4, 3 / 4, 1 / 4))
-        ex = res["by_kind"]["explain"]  # rows 1,3,5,7: gc T,T,F,F; flagged 1,5 -> 2/4 -> 1/4
+        ex = res["by_kind"]["explain"]  # items 1,3,5,7: gc T,T,F,F; flagged 1,5 -> 2/4 -> 1/4
         self.assertEqual((ex["n"], ex["grounded_correct_rate"], ex["grounded_correct_rate_flagged_as_fail"]),
                          (4, 2 / 4, 1 / 4))
 
     def test_note_never_affects_scoring(self):
         key = self.sample(n=6)
-        kp = os.path.join(self.out, "key.json")
-        f1 = self.flags(key, lambda b, v: {"irrelevant_citation": False, "padded_citation": False})
-        r1 = A.score(kp, f1)
+        f1 = self.flags(key)
+        r1 = A.score(self.key_path, self.blinded_path, f1)
         f2 = self.fx.write("flags2.jsonl", [dict(x, note="looks padded to me") for x in read_jsonl(f1)])
-        self.assertEqual(r1, A.score(kp, f2))
+        self.assertEqual(r1, A.score(self.key_path, self.blinded_path, f2))
         self.assertEqual(r1["arms"]["rl"]["difference"], 0)
         self.assertEqual(set(r1["arms"]), {"rl", "distill"})
 

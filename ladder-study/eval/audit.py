@@ -3,33 +3,39 @@
 "100 random test answers per tier-2 arm (RL and distillation), blinded to arm, scored
 against a written rubric for irrelevant or padded citations; grounded-correct recomputed
 with flagged items as fails, reported next to H2." The gate and the reward are unchanged:
-this kit only reads the harness's scored rows and a rater's flags.
+this kit only reads the harness's scored rows, re-scores the drawn predictions with the
+harness's own ``score_item``, and reads a rater's flags.
 
     python ladder-study/eval/audit.py rubric [--rubric eval/audit_rubric.md]
     python ladder-study/eval/audit.py sample --arms rl=rl.items.jsonl distill=d.items.jsonl \\
         --predictions rl=rl.preds.jsonl distill=d.preds.jsonl --dataset data/tier2/test.jsonl \\
-        --seed 7 [--n 100] [--rubric eval/audit_rubric.md] --out-dir audit/ [--allow-heldout]
-    python ladder-study/eval/audit.py score --key audit/key.json --flags audit/flags.jsonl \\
-        --out audit/result.json [--rubric ...] [--arms rl=... ] [--allow-heldout]
+        --seeds 0 1 2 --seed 7 [--n 100] [--rubric eval/audit_rubric.md] \\
+        --out-dir audit/rater/ --key-out audit/key.json [--gate-bin labelgen --snapshots dir] [--allow-heldout]
+    python ladder-study/eval/audit.py score --key audit/key.json --blinded audit/rater/blinded.jsonl \\
+        --flags audit/rater/flags.jsonl --out audit/result.json [--rubric ...] [--arms rl=... ] [--allow-heldout]
 
 Inputs per arm (the caller names the arms; the kit does not decide which is RL or
-distillation): the harness's ``--items-out`` rows (``kind``, ``grounded_correct``, the
-row key ``item_id model_id technique seed``), that run's predictions file (the answer
-and its ``transcript``), and the tier-2 dataset files (the question the rater judges
-relevance against). Only tier-2 rows (``kind`` ``tier2`` or ``explain``) are sampled; an
-arm file holding any other row is refused.
+distillation): the harness's ``--items-out`` rows of one ``(model_id, technique)``, that
+run's predictions file (the answer and its ``transcript``), and the tier-2 dataset files
+(the question the rater judges relevance against). The population is every tier-2 row
+(``kind`` ``tier2`` or ``explain``) of the model seeds named by ``--seeds``: the draw is
+uniform over (item, model seed) rows. An arm file holding any other row is refused.
 
-Outputs of ``sample``: ``blinded.jsonl`` (what the rater sees: no arm, model, run, item
-id, gate result, correctness or reward), ``key.json`` (blind id -> arm and row key, seed,
-n, sha256 of every input and of the rubric), ``flags.template.jsonl`` (one line per
-blind id, every criterion null, ``note`` empty). ``score`` joins the filled flags back
-through the key and recomputes grounded-correct with flagged items as fails.
+Outputs of ``sample``: in ``--out-dir`` (what the rater gets) ``blinded.jsonl`` (no arm,
+model, run, item id, gate result, correctness or reward) and ``flags.template.jsonl``;
+at ``--key-out`` (outside the rater's directory) ``key.json`` (blind id -> arm and row
+key, seed, n, sha256 of every input, of the rubric and of blinded.jsonl). ``--seed``
+drives only the per-arm draw, so the draw is reproducible; the presentation order and
+the blind ids come from ``secrets``, so the seed does not reveal which arm an id is.
+``score`` joins the filled flags back through the key and recomputes grounded-correct
+with flagged items as fails.
 
-Held-out rule: the audit reads test answers, so ``sample`` and ``score`` refuse test-split
-files (a path component whose stem is ``test``), real-set files and records
-(``harness.is_real_file``, ``source: real``, via ``harness.load_dataset``) and held-out
-families unless ``--allow-heldout`` is passed -- the harness's acknowledgement, after the
-freeze.
+Held-out rule: the audit reads test answers. Without ``--allow-heldout`` (the harness's
+acknowledgement, after the freeze) ``sample`` and ``score`` refuse real-set files and
+records (``harness.is_real_file``, ``source: real``, ``harness.load_dataset``), rows of a
+held-out family (the families only the test split holds), and -- as an extra, path-based
+check -- any input path with a ``test`` name token. With ``--allow-heldout`` ``sample``
+refuses a rubric still marked DRAFT.
 """
 
 from __future__ import annotations
@@ -40,34 +46,78 @@ import json
 import os
 import random
 import re
+import secrets
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import harness as H  # noqa: E402
-import metrics as M  # noqa: E402
+from gate import GateResult, GateUnavailable, LabelgenGate  # noqa: E402
 
 DEFAULT_RUBRIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audit_rubric.md")
 TIER2_KINDS = ("tier2", "explain")
 NOTE = "note"
 BLIND_ID = "blind_id"
 ROW_KEY = ("item_id", "model_id", "technique", "seed")
-# The answer fields the rater sees; anything else a model put in its answer is dropped.
+REDACTED = "[redacted]"
+MIN_NAME_LEN = 4  # model / technique names shorter than this are not redacted from free text
+# The fields the rater sees, by level of the kit-built record; anything else is dropped.
 ANSWER_FIELDS = ("analysis", "suggested_action", "from", "answer", "value", "citations")
+CITATION_FIELDS = ("kind", "id", "from", "to", "value")
 TRANSCRIPT_FIELDS = ("tool", "args", "response")
-# Fields that must never appear in a blinded record, at any depth.
+RECORD_FIELDS = frozenset({BLIND_ID, "task", "template", "question", "candidate", "gate_require", "answer",
+                           "transcript"})
+# Never a field of the kit-built record, at any level the kit builds.
 FORBIDDEN_KEYS = frozenset({"arm", "model_id", "technique", "seed", "run_id", "item_id", "tier1_id",
                             "anchor_id", "candidate_id", "scenario", "family", "snapshot_id", "gate_passed",
                             "violations", "correct", "grounded_correct", "reward", "outcome", "label",
                             "label_reverse", "explain_truth", "stratum", "h1_stratum"})
+# Row fields re-derived from the prediction by harness.score_item; any difference is refused.
+RESCORE_FIELDS = {"tier2": ("kind", "action", "end", "outcome", "correct", "grounded_correct"),
+                  "explain": ("kind", "template", "answer_key", "correct", "grounded_correct")}
 _ARM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _CRITERION = re.compile(r"^[a-z][a-z0-9_]*$")
+_DRAFT = re.compile(r"^[\s>*_#-]*DRAFT\b", re.M)
 
 
 class AuditError(ValueError):
     pass
+
+
+# --- strict JSON ------------------------------------------------------------------
+
+def _no_dup_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise AuditError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
+def strict_loads(s: str, where: str):
+    try:
+        return json.loads(s, object_pairs_hook=_no_dup_keys)
+    except json.JSONDecodeError as e:
+        raise AuditError(f"{where}: not JSON: {e}") from e
+    except AuditError as e:
+        raise AuditError(f"{where}: {e}") from e
+
+
+def strict_jsonl(path: str) -> list:
+    with open(path, encoding="utf-8") as f:
+        return [strict_loads(line, f"{path}:{n}") for n, line in enumerate(f, 1) if line.strip()]
+
+
+def strict_json(path: str):
+    with open(path, encoding="utf-8") as f:
+        return strict_loads(f.read(), path)
+
+
+def canonical(x) -> str:
+    return json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 # --- rubric ----------------------------------------------------------------------
@@ -104,16 +154,21 @@ def parse_rubric(text: str) -> list[str]:
     return ids
 
 
-def load_rubric(path: str) -> tuple[list[str], str]:
+def load_rubric(path: str) -> tuple[list[str], str, bool]:
+    """(criteria, sha256, is_draft): is_draft when a line starts with the DRAFT marker."""
     with open(path, encoding="utf-8") as f:
-        return parse_rubric(f.read()), sha256_file(path)
+        text = f.read()
+    return parse_rubric(text), sha256_file(path), bool(_DRAFT.search(text))
 
 
 # --- held-out guard ------------------------------------------------------------------
 
 def is_test_file(path: str) -> bool:
+    """A path with ``test`` as a name token of any component (``test.jsonl``,
+    ``tier2-test.jsonl``, ``test.items.jsonl``, ``runs/test/``). A heuristic on top of the
+    family and real-set guards, not the test-split guard itself."""
     parts = list(Path(path).parts) + list(Path(path).resolve().parts)
-    return any(Path(p).stem.lower() == "test" for p in parts)
+    return any("test" in re.split(r"[._\-\s]+", p.lower()) for p in parts)
 
 
 def guard_paths(paths: list[str], allow_heldout: bool) -> None:
@@ -124,8 +179,8 @@ def guard_paths(paths: list[str], allow_heldout: bool) -> None:
             raise H.HeldOutError(f"{p} is a real-set file; refused before pre-registration (plan Task 0.11). "
                                  "Pass --allow-heldout only after the freeze.")
         if is_test_file(p):
-            raise H.HeldOutError(f"{p} is a test-split file; the audit reads test answers only after the "
-                                 "freeze. Pass --allow-heldout then.")
+            raise H.HeldOutError(f"{p} looks like a test-split file (a 'test' name token); the audit reads test "
+                                 "answers only after the freeze. Pass --allow-heldout then.")
 
 
 def guard_rows(rows: list[dict], path: str, allow_heldout: bool) -> None:
@@ -164,36 +219,75 @@ def _skey(k: tuple) -> tuple:
     return tuple(json.dumps(x, sort_keys=True) for x in k)
 
 
-def load_arm_rows(arm: str, path: str, allow_heldout: bool) -> dict[tuple, dict]:
-    """An arm's harness items-out rows, keyed by row key. Refuses a file holding any
-    row that is not tier 2 (tier 1, ladder): the audit is of tier-2 answers only."""
+def load_arm_rows(arm: str, path: str, allow_heldout: bool, seeds: Optional[list] = None) -> dict[tuple, dict]:
+    """An arm's harness items-out rows, keyed by row key. Refuses a file holding any row
+    that is not tier 2 (tier 1, ladder), rows of more than one (model_id, technique), and
+    -- with ``seeds`` -- rows of another model seed or a named seed with no rows."""
     rows = H.read_jsonl(path)
     guard_rows(rows, path, allow_heldout)
     out: dict[tuple, dict] = {}
     for r in rows:
+        if not isinstance(r, dict):
+            raise AuditError(f"arm {arm}: {path} holds a line that is not an object")
         if r.get("kind") not in TIER2_KINDS:
             raise AuditError(f"arm {arm}: {path} holds a {r.get('kind')!r} row ({r.get('item_id')!r}); "
                              f"only tier-2 rows ({', '.join(TIER2_KINDS)}) are audited")
         if not isinstance(r.get("grounded_correct"), bool):
             raise AuditError(f"arm {arm}: row {r.get('item_id')!r} has no boolean grounded_correct")
+        if seeds is not None and r.get("seed") not in seeds:
+            raise AuditError(f"arm {arm}: row {r.get('item_id')!r} has model seed {r.get('seed')!r}, not one of "
+                             f"--seeds {seeds}")
         k = row_key(r)
         if k in out:
             raise AuditError(f"arm {arm}: duplicate row {k}")
         out[k] = r
+    if not out:
+        raise AuditError(f"arm {arm}: {path} holds no rows")
+    systems = {(r["model_id"], r["technique"]) for r in out.values()}
+    if len(systems) != 1:
+        raise AuditError(f"arm {arm}: {path} holds rows of {len(systems)} (model_id, technique) pairs "
+                         f"{sorted(map(str, systems))}; an arm is one system")
+    if seeds is not None:
+        absent = [s for s in seeds if not any(r["seed"] == s for r in out.values())]
+        if absent:
+            raise AuditError(f"arm {arm}: no rows of model seed(s) {absent} named by --seeds")
     return out
 
 
-def _transcript(t) -> list:
+def _transcript(t, where: str, allow_heldout: bool) -> list:
     if t is None:
         return []
     if isinstance(t, str):  # a path, as labelgen tools -transcript writes it; the path itself is never shown
-        t = H.read_jsonl(t)
+        guard_paths([t], allow_heldout)
+        t = strict_jsonl(t)
     if not isinstance(t, list):
-        raise AuditError("transcript is neither a list nor a file path")
-    return [{f: c.get(f) for f in TRANSCRIPT_FIELDS} for c in t if isinstance(c, dict)]
+        raise AuditError(f"{where}: transcript is neither a list nor a file path")
+    out = []
+    for i, c in enumerate(t):
+        if not isinstance(c, dict) or "tool" not in c or "response" not in c:
+            raise AuditError(f"{where}: transcript entry {i} is not a tool-call object with tool and response")
+        out.append({f: _canonical_text(c.get(f)) if f != "tool" else c.get(f) for f in TRANSCRIPT_FIELDS})
+    return out
 
 
-def blinded_item(rec: dict, pred: dict) -> dict:
+def _canonical_text(x):
+    """Tool-call arguments and responses, re-serialised so an arm's serialiser leaves no
+    trace: JSON text or objects become canonical JSON text; other text is kept as is."""
+    if isinstance(x, str):
+        try:
+            return canonical(json.loads(x))
+        except json.JSONDecodeError:
+            return x
+    return None if x is None else canonical(x)
+
+
+def _citations(cs) -> list:
+    if not isinstance(cs, list):
+        return cs
+    return [{f: c[f] for f in CITATION_FIELDS if f in c} if isinstance(c, dict) else c for c in cs]
+
+
+def blinded_item(rec: dict, pred: dict, allow_heldout: bool) -> dict:
     """What the rater sees of one answer: the question, the requirements the gate set
     from the question, the answer and the episode's tool calls. Nothing about the arm,
     the run, the item's identity, the gate result or correctness."""
@@ -214,67 +308,173 @@ def blinded_item(rec: dict, pred: dict) -> dict:
         out["answer"] = {"raw": pred.get("answer") if isinstance(pred.get("answer"), str) else None}
     else:
         out["answer"] = {f: ans[f] for f in ANSWER_FIELDS if f in ans}
-    out["transcript"] = _transcript(pred.get("transcript"))
+        if "citations" in out["answer"]:
+            out["answer"]["citations"] = _citations(out["answer"]["citations"])
+    out["transcript"] = _transcript(pred.get("transcript"), f"item {rec['id']!r}", allow_heldout)
     return out
 
 
-def _strings_and_keys(x, keys: set, strs: list):
-    if isinstance(x, dict):
-        for k, v in x.items():
-            keys.add(k)
-            _strings_and_keys(v, keys, strs)
-    elif isinstance(x, list):
-        for v in x:
-            _strings_and_keys(v, keys, strs)
-    elif isinstance(x, str):
-        strs.append(x)
+def check_structure(item: dict) -> None:
+    """The kit-built levels of a blinded record carry only whitelisted, non-identifying
+    field names (model content below them is whitelisted and redacted, not checked)."""
+    levels = [set(item)]
+    if isinstance(item.get("candidate"), dict):
+        levels.append(set(item["candidate"]))
+    if isinstance(item.get("answer"), dict):
+        levels.append(set(item["answer"]))
+        for c in item["answer"].get("citations") or []:
+            if isinstance(c, dict):
+                levels.append(set(c))
+    for c in item.get("transcript") or []:
+        levels.append(set(c))
+    for keys in levels:
+        bad = keys & FORBIDDEN_KEYS
+        if bad:
+            raise AuditError(f"blinded record would carry {sorted(bad)}")
+    if not set(item) <= RECORD_FIELDS:
+        raise AuditError(f"blinded record has unexpected fields {sorted(set(item) - RECORD_FIELDS)}")
 
 
-def check_blind(item: dict, exact: set, substrings: set) -> None:
-    """Refuses a blinded record that carries a forbidden key, a string equal to an arm,
-    model, technique or run name, or any item id inside any string."""
-    keys: set = set()
-    strs: list = []
-    _strings_and_keys({k: v for k, v in item.items() if k != BLIND_ID}, keys, strs)
-    bad = keys & FORBIDDEN_KEYS
-    if bad:
-        raise AuditError(f"blinded record would carry {sorted(bad)}")
-    for s in strs:
-        if s in exact:
-            raise AuditError(f"blinded record would carry the identifying string {s!r}")
-        for sub in substrings:
-            if sub in s:
-                raise AuditError(f"blinded record would carry item id {sub!r}")
+class Redactor:
+    """Replaces identifying substrings in every string of a record: item ids (exact
+    case) and model / technique names of at least MIN_NAME_LEN characters (any case)."""
+
+    def __init__(self, item_ids, names):
+        pats = sorted({str(i) for i in item_ids if i}, key=len, reverse=True)
+        nms = sorted({str(n) for n in names if n and len(str(n)) >= MIN_NAME_LEN}, key=len, reverse=True)
+        alts = [re.escape(p) for p in pats] + [f"(?i:{re.escape(n)})" for n in nms]
+        self.rx = re.compile("|".join(alts)) if alts else None
+
+    def __call__(self, x):
+        """(redacted copy, count)."""
+        if self.rx is None:
+            return x, 0
+        if isinstance(x, str):
+            return self.rx.subn(REDACTED, x)
+        if isinstance(x, list):
+            outs = [self(v) for v in x]
+            return [o for o, _ in outs], sum(c for _, c in outs)
+        if isinstance(x, dict):
+            n, out = 0, {}
+            for k, v in x.items():
+                out[k], c = self(v)
+                n += c
+            return out, n
+        return x, 0
+
+
+FREE_TEXT_ANSWER_FIELDS = ("analysis", "answer", "raw")
+
+
+def redact_free_text(item: dict, redact: Redactor) -> int:
+    """Redacts the model's free text in place -- the answer's analysis, answer text or
+    raw text, and the tool-call arguments -- and returns the count. Structured fields
+    (action, citations, values) and tool responses (replayed from the snapshot) are left
+    as they are: a wrong id there fails the gate anyway."""
+    n = 0
+    ans = item.get("answer") or {}
+    for f in FREE_TEXT_ANSWER_FIELDS:
+        if isinstance(ans.get(f), str):
+            ans[f], c = redact(ans[f])
+            n += c
+    for t in item.get("transcript") or []:
+        if isinstance(t.get("args"), str):
+            t["args"], c = redact(t["args"])
+            n += c
+    return n
+
+
+def _row_gate(row: dict) -> Callable:
+    """Echoes the row's recorded gate result, so score_item re-derives everything else
+    from the prediction without calling the gate."""
+    if not isinstance(row.get("gate_passed"), bool):
+        raise AuditError(f"row {row.get('item_id')!r} has no boolean gate_passed")
+    return lambda *_a, **_k: GateResult(row["gate_passed"], [])
+
+
+def rescore_check(arm: str, row: dict, pred: dict, rec: dict, gate: Optional[Callable],
+                  snapshots: Optional[str]) -> None:
+    """Binds the answer the rater sees to the row whose grounded-correct is recomputed:
+    the prediction re-scored by harness.score_item must reproduce the row. With a real
+    gate, the gate result is re-derived too."""
+    g = gate if gate is not None else _row_gate(row)
+    try:
+        got = H.score_item(pred, rec, g, snapshots, "full")
+    except (H.DataError, KeyError, TypeError, ValueError) as e:
+        raise AuditError(f"arm {arm}: row {row.get('item_id')!r}: the prediction does not re-score: {e}") from e
+    fields = RESCORE_FIELDS.get(row["kind"], ()) + (("gate_passed",) if gate is not None else ())
+    diff = [f for f in fields if got.get(f) != row.get(f)]
+    if diff:
+        raise AuditError(f"arm {arm}: row {row.get('item_id')!r}: the prediction re-scores differently from the "
+                         f"scored row in {diff}; the predictions file is not the one these rows were scored from")
 
 
 # --- sample -------------------------------------------------------------------------
 
+def _inside(path: str, directory: str) -> bool:
+    p, d = Path(path).resolve(), Path(directory).resolve()
+    return p == d or d in p.parents
+
+
 def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str], n: int, seed: int,
-           out_dir: str, rubric: str = DEFAULT_RUBRIC, allow_heldout: bool = False) -> dict:
+           out_dir: str, key_out: str, seeds: list, rubric: str = DEFAULT_RUBRIC, allow_heldout: bool = False,
+           gate: Optional[Callable] = None, snapshots: Optional[str] = None) -> dict:
     if set(arms) != set(predictions):
         raise AuditError(f"--arms {sorted(arms)} and --predictions {sorted(predictions)} name different arms")
     if not arms:
         raise AuditError("no arms")
     if isinstance(n, bool) or not isinstance(n, int) or n < 1:
         raise AuditError(f"--n must be a positive integer, got {n!r}")
+    if not seeds or len(set(map(canonical, seeds))) != len(seeds):
+        raise AuditError(f"--seeds must name the model seeds of the population, each once; got {seeds!r}")
+    if not key_out:
+        raise AuditError("--key-out is required")
+    if _inside(key_out, out_dir):
+        raise AuditError(f"--key-out {key_out} is inside --out-dir {out_dir}: the rater's directory must not hold "
+                         "the unblinding key")
+    if os.path.exists(key_out):
+        raise AuditError(f"--key-out {key_out} exists; refusing to overwrite a key")
+    if os.path.isdir(out_dir) and os.listdir(out_dir):
+        raise AuditError(f"--out-dir {out_dir} is not empty; refusing to overwrite a sample")
     guard_paths(list(arms.values()) + list(predictions.values()) + list(datasets), allow_heldout)
-    criteria, rubric_sha = load_rubric(rubric)
+    criteria, rubric_sha, draft = load_rubric(rubric)
+    if draft and allow_heldout:
+        raise AuditError(f"rubric {rubric} is marked DRAFT; a held-out sample locks the rubric's sha256, so it "
+                         "needs the approved rubric")
+    for what, files in (("--arms", arms), ("--predictions", predictions)):
+        seen: dict = {}
+        for a, p in sorted(files.items()):
+            for ident in (str(Path(p).resolve()), sha256_file(p)):
+                if ident in seen:
+                    raise AuditError(f"{what}: arms {seen[ident]} and {a} are given the same file ({p})")
+                seen[ident] = a
     ds = H.load_dataset(datasets, allow_heldout)  # the harness's real-set guard, unchanged
     guard_rows(list(ds.values()), "dataset", allow_heldout)
 
-    rng = random.Random(seed)
+    rows_by_arm = {a: load_arm_rows(a, arms[a], allow_heldout, seeds) for a in sorted(arms)}
+    systems: dict = {}
+    for a, rows in rows_by_arm.items():
+        r0 = next(iter(rows.values()))
+        sysk = (r0["model_id"], r0["technique"])
+        if sysk in systems:
+            raise AuditError(f"arms {systems[sysk]} and {a} hold the same system {sysk}")
+        systems[sysk] = a
+
+    rng = random.Random(seed)  # the draw only: reproducible from the pre-registered seed
     drawn: list[tuple[str, dict]] = []
     arm_meta = {}
-    for arm in sorted(arms):
-        rows = load_arm_rows(arm, arms[arm], allow_heldout)
+    for arm, rows in rows_by_arm.items():
         if len(rows) < n:
-            raise AuditError(f"arm {arm}: {len(rows)} tier-2 rows, fewer than n={n}")
+            raise AuditError(f"arm {arm}: {len(rows)} tier-2 rows of seeds {seeds}, fewer than n={n}")
         ordered = [rows[k] for k in sorted(rows, key=_skey)]  # independent of file order
         drawn += [(arm, r) for r in rng.sample(ordered, n)]
-        arm_meta[arm] = {"items": arms[arm], "items_sha256": sha256_file(arms[arm]),
+        r0 = ordered[0]
+        arm_meta[arm] = {"model_id": r0["model_id"], "technique": r0["technique"],
+                         "items": arms[arm], "items_sha256": sha256_file(arms[arm]),
                          "predictions": predictions[arm], "predictions_sha256": sha256_file(predictions[arm]),
                          "n_tier2_rows": len(rows), "n": n}
-    rng.shuffle(drawn)
+    # Presentation order and blind ids: secret, independent of the seed and the arms.
+    secrets.SystemRandom().shuffle(drawn)
 
     preds_by_arm: dict[str, dict] = {}
     for arm in sorted(arms):
@@ -288,68 +488,101 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
             idx[k] = p
         preds_by_arm[arm] = idx
 
-    exact = set(arms)
-    substrings = set()
-    for arm, r in drawn:
-        exact.update(str(x) for x in (r.get("model_id"), r.get("technique")) if x not in (None, ""))
-        exact.update(str(r[f]) for f in ("run_id",) if r.get(f))
-        substrings.add(str(r["item_id"]))
+    ids = {str(k[0]) for rows in rows_by_arm.values() for k in rows}
+    for _, r in drawn:
+        rec = ds.get(str(r["item_id"]))
+        if rec is not None:
+            ids.update(str(rec[f]) for f in ("tier1_id", "anchor_id") if rec.get(f))
+    redact = Redactor(ids, [x for s in systems for x in s])
 
     blind_ids: set = set()
     blinded, key_items = [], {}
+    n_redacted = 0
     for arm, r in drawn:
         k = row_key(r)
         rec = ds.get(str(r["item_id"]))
         if rec is None:
             raise AuditError(f"arm {arm}: item {r['item_id']!r} is in no --dataset file")
-        if (rec.get("task", "review") == "explain") != (r["kind"] == "explain"):
-            raise AuditError(f"arm {arm}: row {r['item_id']!r} is kind {r['kind']!r}, the dataset says task "
-                             f"{rec.get('task', 'review')!r}")
         pred = preds_by_arm[arm].get(k)
         if pred is None:
             raise AuditError(f"arm {arm}: no prediction for row {k}")
-        bid = f"{rng.getrandbits(48):012x}"
+        rescore_check(arm, r, pred, rec, gate, snapshots)
+        bid = secrets.token_hex(8)
         while bid in blind_ids:
-            bid = f"{rng.getrandbits(48):012x}"
+            bid = secrets.token_hex(8)
         blind_ids.add(bid)
-        item = {BLIND_ID: bid, **blinded_item(rec, pred)}
-        check_blind(item, exact, substrings)
+        item = {BLIND_ID: bid, **blinded_item(rec, pred, allow_heldout)}
+        c = redact_free_text(item, redact)
+        check_structure(item)
         blinded.append(item)
-        key_items[bid] = {"arm": arm, **dict(zip(ROW_KEY, k))}
-    blinded.sort(key=lambda x: x[BLIND_ID])  # file order carries nothing either
+        n_redacted += c
+        key_items[bid] = {"arm": arm, **dict(zip(ROW_KEY, k)), "n_redacted": c}
+    blinded.sort(key=lambda x: x[BLIND_ID])
 
-    key = {"seed": seed, "n": n, "allow_heldout": allow_heldout,
-           "rubric": {"path": rubric, "sha256": rubric_sha, "criteria": criteria},
-           "arms": arm_meta,
-           "datasets": [{"path": p, "sha256": sha256_file(p)} for p in datasets],
-           "items": dict(sorted(key_items.items()))}
     os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, "blinded.jsonl"), "w", encoding="utf-8") as f:
+    bpath = os.path.join(out_dir, "blinded.jsonl")
+    with open(bpath, "w", encoding="utf-8") as f:
         for item in blinded:
             f.write(json.dumps(item, sort_keys=True) + "\n")
-    with open(os.path.join(out_dir, "key.json"), "w", encoding="utf-8") as f:
-        json.dump(key, f, indent=2, sort_keys=True)
     with open(os.path.join(out_dir, "flags.template.jsonl"), "w", encoding="utf-8") as f:
         for item in blinded:
             f.write(json.dumps({BLIND_ID: item[BLIND_ID], **{c: None for c in criteria}, NOTE: ""}) + "\n")
+    key = {"seed": seed, "n": n, "seeds": list(seeds), "allow_heldout": allow_heldout,
+           "rubric": {"path": rubric, "sha256": rubric_sha, "criteria": criteria, "draft": draft},
+           "arms": arm_meta, "blinded_sha256": sha256_file(bpath), "n_redacted": n_redacted,
+           "rescored_with": "gate" if gate is not None else "recorded gate result",
+           "datasets": [{"path": p, "sha256": sha256_file(p)} for p in datasets],
+           "items": dict(sorted(key_items.items()))}
+    Path(key_out).parent.mkdir(parents=True, exist_ok=True)
+    with open(key_out, "x", encoding="utf-8") as f:
+        json.dump(key, f, indent=2, sort_keys=True)
     return key
 
 
 # --- score --------------------------------------------------------------------------
 
+def check_key(key) -> None:
+    """The key's shape: every item names a known arm and its row key, every arm has
+    exactly n items."""
+    if not isinstance(key, dict):
+        raise AuditError("key: not an object")
+    for f in ("seed", "n", "allow_heldout", "rubric", "arms", "items", "blinded_sha256"):
+        if f not in key:
+            raise AuditError(f"key: no {f!r}")
+    n, arms, items = key["n"], key["arms"], key["items"]
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise AuditError(f"key: n {n!r} is not a positive integer")
+    if not isinstance(arms, dict) or not arms or not isinstance(items, dict):
+        raise AuditError("key: arms and items must be non-empty objects")
+    rub = key["rubric"]
+    if not isinstance(rub, dict) or not isinstance(rub.get("sha256"), str) or not isinstance(rub.get("criteria"), list):
+        raise AuditError("key: rubric must give sha256 and criteria")
+    for a, m in arms.items():
+        if not isinstance(m, dict) or not isinstance(m.get("items"), str) or not isinstance(m.get("items_sha256"), str):
+            raise AuditError(f"key: arm {a!r} must give items and items_sha256")
+    counts = {a: 0 for a in arms}
+    for bid, it in items.items():
+        if not isinstance(it, dict) or it.get("arm") not in arms or any(f not in it for f in ROW_KEY):
+            raise AuditError(f"key: item {bid!r} must name a known arm and {list(ROW_KEY)}")
+        counts[it["arm"]] += 1
+    bad = {a: c for a, c in counts.items() if c != n}
+    if bad:
+        raise AuditError(f"key: arms {bad} do not hold exactly n={n} items")
+
+
 def load_flags(path: str, criteria: list[str], blind_ids: set) -> dict[str, dict]:
     """The rater's flags: exactly one line per blinded id, each with every criterion as
-    a boolean and a string ``note``, and nothing else."""
+    a boolean and a string ``note``, and nothing else (a repeated key is refused)."""
     want = {BLIND_ID, NOTE, *criteria}
     out: dict[str, dict] = {}
-    for n, f in enumerate(H.read_jsonl(path), 1):
+    for n, f in enumerate(strict_jsonl(path), 1):
         if not isinstance(f, dict):
             raise AuditError(f"{path}:{n}: not an object")
         if set(f) != want:
             raise AuditError(f"{path}:{n}: fields {sorted(f)}; want exactly {sorted(want)} "
                              f"(missing {sorted(want - set(f))}, extra {sorted(set(f) - want)})")
         bid = f[BLIND_ID]
-        if bid not in blind_ids:
+        if not isinstance(bid, str) or bid not in blind_ids:
             raise AuditError(f"{path}:{n}: blind id {bid!r} is not in the sample")
         if bid in out:
             raise AuditError(f"{path}:{n}: blind id {bid!r} flagged twice")
@@ -370,8 +603,8 @@ def _block(rows: list[tuple[dict, dict]], criteria: list[str]) -> dict:
     per = {c: sum(f[c] for _, f in rows) for c in criteria}
     anyf = [any(f[c] for c in criteria) for _, f in rows]
     gc = [r["grounded_correct"] for r, _ in rows]
-    # flagged => grounded-correct false; the gate's own result is untouched
-    gc_flag = [M.grounded_correct(r["grounded_correct"], not a) for (r, _), a in zip(rows, anyf)]
+    # flagged => not grounded-correct; the gate's own result is untouched
+    gc_flag = [g and not a for g, a in zip(gc, anyf)]
     rate, rate_f = sum(gc) / n, sum(gc_flag) / n
     return {"n": n,
             "flagged": {c: {"count": per[c], "share": per[c] / n} for c in criteria},
@@ -382,15 +615,18 @@ def _block(rows: list[tuple[dict, dict]], criteria: list[str]) -> dict:
             "n_grounded_correct_flagged": sum(g and a for g, a in zip(gc, anyf))}
 
 
-def score(key_path: str, flags_path: str, rubric: Optional[str] = None, arms: Optional[dict[str, str]] = None,
-          allow_heldout: bool = False) -> dict:
-    with open(key_path, encoding="utf-8") as f:
-        key = json.load(f)
-    if key.get("allow_heldout") and not allow_heldout:
+def score(key_path: str, blinded_path: str, flags_path: str, rubric: Optional[str] = None,
+          arms: Optional[dict[str, str]] = None, allow_heldout: bool = False) -> dict:
+    key = strict_json(key_path)
+    check_key(key)
+    if key["allow_heldout"] and not allow_heldout:
         raise H.HeldOutError("the sample was drawn with --allow-heldout; scoring it reads the same held-out "
                              "rows, so pass --allow-heldout again")
+    if sha256_file(blinded_path) != key["blinded_sha256"]:
+        raise AuditError(f"{blinded_path} is not the blinded file this key was written with (sha256 differs): "
+                         "the flags would be joined to answers the rater did not see")
     rubric = rubric or key["rubric"]["path"]
-    criteria, sha = load_rubric(rubric)
+    criteria, sha, _ = load_rubric(rubric)
     if sha != key["rubric"]["sha256"]:
         raise AuditError(f"rubric {rubric} changed after sampling (sha256 {sha} != {key['rubric']['sha256']})")
     if criteria != key["rubric"]["criteria"]:
@@ -413,10 +649,12 @@ def score(key_path: str, flags_path: str, rubric: Optional[str] = None, arms: Op
         if r is None:
             raise AuditError(f"key item {bid}: row {k} is not in arm {k['arm']}'s file")
         by_arm[k["arm"]].append((r, flags[bid]))
-    out = {"seed": key["seed"], "n": key["n"], "criteria": criteria, "rubric_sha256": sha, "arms": {}}
+    out = {"seed": key["seed"], "n": key["n"], "seeds": key.get("seeds"), "criteria": criteria,
+           "rubric_sha256": sha, "blinded_sha256": key["blinded_sha256"], "arms": {}}
     for a in sorted(by_arm):
         rs = by_arm[a]
-        block = _block(rs, criteria)
+        block = {"model_id": key["arms"][a].get("model_id"), "technique": key["arms"][a].get("technique"),
+                 **_block(rs, criteria)}
         block["by_kind"] = {kind: _block([x for x in rs if x[0]["kind"] == kind], criteria)
                             for kind in TIER2_KINDS if any(x[0]["kind"] == kind for x in rs)}
         out["arms"][a] = block
@@ -424,6 +662,13 @@ def score(key_path: str, flags_path: str, rubric: Optional[str] = None, arms: Op
 
 
 # --- CLI ----------------------------------------------------------------------------
+
+def _seed_arg(s: str):
+    try:
+        return int(s)
+    except ValueError:
+        return s
+
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -434,14 +679,21 @@ def main(argv=None) -> int:
     s.add_argument("--arms", nargs="+", required=True, metavar="NAME=ITEMS", help="harness --items-out rows per arm")
     s.add_argument("--predictions", nargs="+", required=True, metavar="NAME=PREDS", help="predictions per arm")
     s.add_argument("--dataset", action="append", required=True, help="tier-2 dataset JSONL (repeatable)")
+    s.add_argument("--seeds", nargs="+", required=True, type=_seed_arg,
+                   help="the model seeds whose rows form the population (rows of other seeds are refused)")
     s.add_argument("--n", type=int, default=100)
-    s.add_argument("--seed", type=int, required=True)
+    s.add_argument("--seed", type=int, required=True, help="the draw's seed (drives the per-arm draw only)")
     s.add_argument("--rubric", default=DEFAULT_RUBRIC)
-    s.add_argument("--out-dir", required=True)
+    s.add_argument("--out-dir", required=True, help="the rater's directory: blinded.jsonl, flags.template.jsonl")
+    s.add_argument("--key-out", required=True, help="key.json, outside --out-dir; never given to the rater")
+    s.add_argument("--gate-bin", help="re-gate every drawn prediction with this labelgen (default: re-score "
+                                      "against the rows' recorded gate result)")
+    s.add_argument("--snapshots", help="snapshot directory for --gate-bin (default: <dataset dir>/../snapshots)")
     s.add_argument("--allow-heldout", action="store_true",
                    help="permit test-split, real-set and held-out-family files (only after pre-registration)")
     c = sub.add_parser("score", help="join flags back through the key and recompute grounded-correct")
     c.add_argument("--key", required=True)
+    c.add_argument("--blinded", required=True, help="the blinded.jsonl the rater rated")
     c.add_argument("--flags", required=True)
     c.add_argument("--rubric", help="default: the path recorded in the key")
     c.add_argument("--arms", nargs="+", metavar="NAME=ITEMS", help="default: the paths recorded in the key")
@@ -450,19 +702,25 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "rubric":
-            crit, sha = load_rubric(a.rubric)
-            print(json.dumps({"rubric": a.rubric, "sha256": sha, "criteria": crit}, indent=2))
+            crit, sha, draft = load_rubric(a.rubric)
+            print(json.dumps({"rubric": a.rubric, "sha256": sha, "criteria": crit, "draft": draft}, indent=2))
         elif a.cmd == "sample":
             key = sample(parse_arms(a.arms, "--arms"), parse_arms(a.predictions, "--predictions"), a.dataset,
-                         a.n, a.seed, a.out_dir, a.rubric, a.allow_heldout)
-            print(f"audit: {len(key['items'])} blinded items from {len(key['arms'])} arm(s) in {a.out_dir}")
+                         a.n, a.seed, a.out_dir, a.key_out, a.seeds, a.rubric, a.allow_heldout,
+                         LabelgenGate(a.gate_bin) if a.gate_bin else None, a.snapshots)
+            print(f"audit: {len(key['items'])} blinded items from {len(key['arms'])} arm(s) in {a.out_dir}; "
+                  f"key at {a.key_out}; {key['n_redacted']} redaction(s)")
         else:
-            res = score(a.key, a.flags, a.rubric, parse_arms(a.arms, "--arms") if a.arms else None,
+            res = score(a.key, a.blinded, a.flags, a.rubric, parse_arms(a.arms, "--arms") if a.arms else None,
                         a.allow_heldout)
             Path(a.out).parent.mkdir(parents=True, exist_ok=True)
             with open(a.out, "w", encoding="utf-8") as f:
                 json.dump(res, f, indent=2, sort_keys=True)
-    except (H.HeldOutError, H.DataError, AuditError, OSError) as e:
+            for arm, b in res["arms"].items():
+                print(f"audit: arm {arm} = ({b['model_id']}, {b['technique']}): n={b['n']} "
+                      f"flagged={b['any_flag']['count']} gc {b['grounded_correct_rate']:.3f} -> "
+                      f"{b['grounded_correct_rate_flagged_as_fail']:.3f}")
+    except (H.HeldOutError, H.DataError, AuditError, GateUnavailable, OSError) as e:
         print(f"audit: {e}", file=sys.stderr)
         return 2
     return 0

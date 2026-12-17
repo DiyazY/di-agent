@@ -34,7 +34,7 @@ Metrics are reported per `(model_id, technique, seed)`, overall, per structural 
 | `SCHEMA.md` | dataset, prediction and items-out record schemas |
 | `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
 | `name_cells.py` | metric-name cells and the mixed-name-cell file, from the training split only (`--name-cells`) |
-| `audit.py`, `audit_rubric.md` | the gate-gaming audit: `sample` (blinded draw per arm), `score` (flags → grounded-correct with flagged items as fails), `rubric` (criteria ids). The rubric is a DRAFT until approved |
+| `audit.py`, `audit_rubric.md` | the gate-gaming audit: `sample` (blinded draw per arm, re-scored against the rows), `score` (flags → grounded-correct with flagged items as fails), `rubric` (criteria ids). The rubric is a DRAFT until approved |
 | `testdata/labelgen/` | real labelgen records and snapshots for the integration tests |
 
 ## Definitions
@@ -118,25 +118,40 @@ The record schemas are in [`SCHEMA.md`](SCHEMA.md): dataset record, prediction r
 
 ## Gate-gaming audit (`audit.py`)
 
-The pre-registered secondary analysis (prereg D15): n = 100 tier-2 answers per named arm, blinded to arm, flagged against the written rubric `audit_rubric.md`, and grounded-correct recomputed with flagged items as fails, reported next to H2. The gate and the reward are unchanged; the kit only reads scored rows and a rater's flags.
+The pre-registered secondary analysis (prereg D15): n = 100 tier-2 answers per named arm, blinded to arm, flagged against the written rubric `audit_rubric.md`, and grounded-correct recomputed with flagged items as fails, reported next to H2. The gate and the reward are unchanged. The kit reads scored rows, re-scores the drawn predictions with `harness.score_item`, and reads a rater's flags.
 
 ```sh
 ladder-study/.venv/bin/python ladder-study/eval/audit.py sample \
   --arms rl=results/rl.items.jsonl distill=results/distill.items.jsonl \
   --predictions rl=runs/rl.jsonl distill=runs/distill.jsonl \
-  --dataset ladder-study/data/split/tier2/test.jsonl --seed <seed> [--n 100] --out-dir audit/ --allow-heldout
-ladder-study/.venv/bin/python ladder-study/eval/audit.py score --key audit/key.json --flags audit/flags.jsonl \
-  --out audit/result.json --allow-heldout
-ladder-study/.venv/bin/python ladder-study/eval/audit.py rubric      # criteria ids + sha256
+  --dataset ladder-study/data/split/tier2/test.jsonl --seeds 0 1 2 --seed <seed> [--n 100] \
+  --out-dir audit/rater/ --key-out audit/key.json [--gate-bin labelgen --snapshots <dir>] --allow-heldout
+ladder-study/.venv/bin/python ladder-study/eval/audit.py score --key audit/key.json \
+  --blinded audit/rater/blinded.jsonl --flags audit/rater/flags.jsonl --out audit/result.json --allow-heldout
+ladder-study/.venv/bin/python ladder-study/eval/audit.py rubric      # criteria ids, sha256, draft or not
 ```
 
-- **Inputs per arm:** the harness's `--items-out` rows (they hold `kind` and `grounded_correct`), that run's predictions (the answer and its `transcript`), and the tier-2 dataset (the `rendering` or `question` the rater judges relevance against). The caller names the arms; the kit does not decide which is RL or distillation. An arm file holding any row that is not tier 2 (`kind` other than `tier2` or `explain`) is refused, and so is an arm with fewer than n tier-2 rows.
-- **Draw:** each arm's rows are sorted by `(item_id, model_id, technique, seed)`, n are drawn uniformly without replacement with `random.Random(seed)` (arms in name order), and the pool is shuffled. Blind ids are 48-bit draws from the same RNG, and `blinded.jsonl` is sorted by blind id. The output is a function of the rows' content and the seed: swapping which file carries which arm name leaves it byte-identical.
-- **`blinded.jsonl`:** `blind_id`, `task`, `template` (Explain), `question`, `candidate` (review: `from`, `to`, `undirected`), `gate_require`, the answer's `analysis`/`suggested_action`/`from`/`answer`/`value`/`citations`, and the transcript's `tool`/`args`/`response`. It has no arm, model, technique, run, item id, scenario, gate result, label, truth, correctness or reward. Each record is checked before it is written: no forbidden key, no string equal to an arm, model or technique name, and no item id inside any string. Otherwise the sample is refused.
-- **`key.json`:** blind id → arm and row key, seed, n, `allow_heldout`, the rubric's path, sha256 and criteria, and the sha256 of every input file. **`flags.template.jsonl`:** one line per blind id with each criterion `null` and `note: ""`.
-- **Rubric:** the criteria ids are the lines of the one fenced block whose info string is `audit-criteria`. Everything else in the file is prose for the rater. `score` refuses a rubric whose sha256 differs from the key's, and flags whose criteria differ.
-- **`score`:** flags must hold exactly one line per sampled blind id, with every criterion a boolean, a string `note`, and no other field. The note never affects the score. Flags meet arms only here, through the key. An arm's rows file must still have the sha256 recorded at sampling. Per arm (and per `by_kind`), the output gives `n`, the count and share flagged per criterion and for any criterion, `grounded_correct_rate`, `grounded_correct_rate_flagged_as_fail` (any flag ⇒ not grounded-correct), their `difference`, and `n_grounded_correct_flagged`.
-- **Held-out rule:** `sample` refuses without `--allow-heldout` any input whose path has a component with the stem `test` (the test split), a real-set file (`harness.is_real_file`, and `harness.load_dataset` for the dataset, unchanged), and any record that is `source: real` or from a held-out family. A sample drawn with `--allow-heldout` needs it again at `score`.
+- **The rater gets only** `--out-dir` (`blinded.jsonl`, `flags.template.jsonl`) and the rubric. `key.json` unblinds and is written to `--key-out`. `sample` refuses a key path inside `--out-dir`, an existing key file, and a non-empty `--out-dir`.
+- **Arms:** each arm is one system: the harness's `--items-out` rows of one `(model_id, technique)`, that run's predictions (the answer and its `transcript`), and the tier-2 dataset (the `rendering` or `question`). The caller names the arms; the kit does not decide which is RL or distillation. Two arms may not share a `(model_id, technique)` or an input file (by resolved path or sha256). An arm file holding a row that is not tier 2 (`kind` other than `tier2` or `explain`) is refused, and so is an arm with fewer than n rows.
+- **Population and draw:** the population is every tier-2 row of the model seeds named by `--seeds`. A row of any other seed is refused, and so is a named seed with no rows in an arm. The draw is uniform without replacement over (item, model seed) rows, so with several seeds an item can be drawn once per seed. The rows are sorted by `(item_id, model_id, technique, seed)` and `random.Random(seed)` draws n per arm, arms in name order, so the draw is reproducible from the pre-registered `--seed`. The presentation order and the blind ids come from `secrets`, so the seed, arm names and row counts do not reveal which arm an id belongs to. `blinded.jsonl` is sorted by blind id.
+- **Binding:** every drawn prediction is re-scored with `harness.score_item`. The fields `action`, `end`, `outcome`, `correct` and `grounded_correct` for a review, or `template`, `answer_key`, `correct` and `grounded_correct` for Explain, must equal the scored row. Without `--gate-bin`, the re-score reuses the row's recorded gate result. With `--gate-bin`, the gate is rerun (redacted, transcript required: the harness defaults), and `gate_passed` must match too. A mismatch is refused, because the flags must judge the answer whose grounded-correct they change.
+- **`blinded.jsonl`:**
+  - **Fields:** `blind_id`, `task`, `template` (Explain), `question`, `candidate` (review: `from`, `to`, `undirected`) and `gate_require`. The answer gives `analysis`, `suggested_action`, `from`, `answer`, `value` and `citations`, each citation reduced to `kind`, `id`, `from`, `to` and `value`. The transcript gives each call's `tool`, `args` and `response`.
+  - **Canonical serialisation:** `args` and `response` are re-serialised as canonical JSON (sorted keys, no spaces; non-JSON text as is), so neither arm's serialiser leaves a trace.
+  - **Transcripts:** a transcript entry that is not an object with `tool` and `response` is refused. A transcript given as a file path passes the held-out path guard.
+  - **Redaction:** in the free text (`analysis`, `answer`, raw text, tool-call `args`), item ids (exact case) and model or technique names of at least 4 characters (any case) are replaced by `[redacted]`. The counts are stored in the key.
+  - **Forbidden keys:** the kit-built levels of the record never carry an arm, model, technique, seed, run, item id, scenario, gate result, label, truth, correctness or reward key.
+- **`key.json`:** blind id → arm, row key and redaction count; seed, n, `seeds`, `allow_heldout`; each arm's `(model_id, technique)`, input paths and sha256; the rubric's path, sha256, criteria and draft state; and `blinded_sha256`.
+- **Rubric:** the criteria ids are the lines of the one fenced block whose info string is `audit-criteria`. Everything else in the file is prose for the rater. A line starting with `DRAFT` marks a draft. `sample --allow-heldout` refuses a draft, because the key locks the rubric's sha256. `score` refuses a rubric whose sha256 or criteria differ from the key's.
+- **`score`:** these refuse:
+  - a `--blinded` file whose sha256 differs from the key's;
+  - flags that are not exactly one line per sampled blind id, with every criterion a boolean, a string `note` and no other field;
+  - a repeated JSON key in the flags or the key;
+  - a malformed key;
+  - an arm rows file whose sha256 changed.
+
+  The note never affects the score. Flags meet arms only here, through the key. Per arm (and per `by_kind`), the output gives the arm's `model_id` and `technique`, `n`, the count and share flagged per criterion and for any criterion, `grounded_correct_rate`, `grounded_correct_rate_flagged_as_fail` (any flag ⇒ not grounded-correct), their `difference`, and `n_grounded_correct_flagged`.
+- **Held-out rule:** without `--allow-heldout`, the kit refuses real-set files and records (`harness.is_real_file`, `source: real`, and `harness.load_dataset` for the dataset, unchanged) and rows of a held-out family (the families only the test split holds). As an extra, path-based check, it also refuses any input path with a `test` name token (`test.jsonl`, `tier2-test.jsonl`, `runs/test/`). A sample drawn with `--allow-heldout` needs it again at `score`.
 
 ## Interval and test options (chosen at pre-registration)
 
