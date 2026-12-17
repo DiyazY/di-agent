@@ -800,9 +800,14 @@ class TestHarness(unittest.TestCase):
         changed = [dict(r) for r in self.tier1_dataset()]
         changed[2]["from"], changed[2]["to"] = changed[2]["to"], changed[2]["from"]
         changed_file = self.write("data/real/sessions/s.jsonl", changed)
+        retyped = [dict(r) for r in self.tier1_dataset()]
+        retyped[0]["seed"] = float(retyped[0]["seed"])  # 1000 -> 1000.0: equal in Python, not in JSON
+        retyped_file = self.write("data/real/sessions/t.jsonl", retyped)
         with mock.patch.object(H, "default_study_lock", return_value=lock):
             with self.assertRaisesRegex(H.HeldOutError, "differs from the frozen candidates"):
                 H.load_dataset([changed_file], allow_heldout=True, real_candidates=candidates)
+            with self.assertRaisesRegex(H.HeldOutError, "differs from the frozen candidates"):
+                H.load_dataset([retyped_file], allow_heldout=True, real_candidates=candidates)
             ok = H.load_dataset([candidates], allow_heldout=True)
         H.score_item(self.preds()[0], ok["s1/c1"], None, None, "full")  # verified by the load: allowed
 

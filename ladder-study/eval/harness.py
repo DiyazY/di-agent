@@ -216,7 +216,9 @@ def _verify_real_records(records: list[dict], frozen_records: list[dict]) -> Non
         if (rec.get("label") != candidate.get("label")
                 or rec.get("label_reverse") != candidate.get("label_reverse")):
             raise HeldOutError(f"real record {rid} label differs from the frozen candidates")
-        public = lambda r: {k: v for k, v in r.items() if not k.startswith("_")}
+        # Canonical JSON, not dict equality: Python treats 1, 1.0 and True as equal, JSON does not.
+        public = lambda r: json.dumps({k: v for k, v in r.items() if not k.startswith("_")},
+                                      sort_keys=True, ensure_ascii=False, allow_nan=True)
         if public(rec) != public(candidate):
             raise HeldOutError(f"real record {rid} differs from the frozen candidates")
 
