@@ -23,26 +23,40 @@ Preference samples JSONL, one sample per line, exactly these keys:
                           ``{"role": "assistant", "content", "tool_calls"?}`` and tool results
                           ``{"role": "tool", "content", "tool_call_id"}``, ending in an
                           assistant answer without tool calls; no reasoning fields
-``tools``                 tier 2: the tool schemas the episode offered
+``tools``                 tier 2: the tool schemas the episode offered: by name exactly the
+                          record's registry's (STUDY.lock ``tier2_tools`` for ``review``,
+                          ``explain_served_from_snapshots`` for ``explain``), and identical
+                          across all samples of one item (one item, one prompt)
 ``gate_passed``           tier 2: the gate's verdict (bool); tier 1: null (no checker)
 ``outcome``               ``correct`` | ``wrong`` | ``undecided``, as the harness scores the sample
                           (tier 2 Explain has no ``undecided``)
 ``source_adapter_sha256`` ``loop.adapter_sha256`` of the adapter that sampled it; must be the
-                          warm start's (the SFT run's manifest ``training.adapter_sha256``)
+                          warm start's (the SFT run's manifest ``training.adapter_sha256``).
+                          Only as trustworthy as the sampler that writes it: the sampler must
+                          compute it from the adapter files it loaded, never copy it from the
+                          manifest
 ``seed``                  the seed of the arm (the SFT run's and this config's)
 ========================= ======================================================================
 
 The whole file is refused on an unknown or missing key, another tier, an item not in the
 config's train files (tier 1: also an item tier 0 settles), another adapter or seed, a
-repeated (item, question, sample), a ``<think>`` tag, a tier-1 outcome that contradicts
+repeated (item, question, sample), a ``<think>`` tag, tier-2 tools other than the
+record's registry's or differing between samples of one item, a tier-1 outcome that contradicts
 the decider's reading (``distill.strict_letter``: ``correct`` iff that letter is the
 gold letter), an Explain ``undecided``, or one completion that is both chosen and rejected.
 
 Selection (per sample). Tier 2: chosen = gate passed and correct; rejected = gate failed
 (whatever the outcome) or wrong; a gate-passed undecided sample is neither and is
 dropped. Tier 1 has no checker (open decision D-18): chosen = correct, rejected = wrong,
-undecided dropped. Within an (item, question), samples with the same completion count
-once per side (the rest are ``duplicate``). Pairing: each side's distinct completions in
+undecided dropped (tier-1 rule pending open decision D-18, which covers tier-1 DPO and
+distillation rejection). Within an (item, question), samples with the same completion
+count once per side (the rest are ``duplicate``); a completion's identity is what the
+template renders of it (``_content``: tier 1 the text stripped at the edges; tier 2 the
+tools and the turns without tool-call ids, assistant contents stripped at the edges), so
+one episode under other call ids is one completion, and one completion on both sides
+refuses the file before any model work. ``dpo_step`` still refuses a pair whose sides
+encode to the same tokens (a template may collapse more than this identity does); that
+check runs inside the budget clock. Pairing: each side's distinct completions in
 canonical order, shuffled by ``random.Random("dpo-pairs:<seed>:<item key>")``, zipped:
 min(#chosen, #rejected) pairs per item, each completion in at most one pair; the rest are
 ``unpaired``. Deterministic given the seed and the file's content (not its line order).
@@ -75,7 +89,7 @@ for _d in (HERE, STUDY / "pilot"):
 import distill  # noqa: E402
 import loop as L  # noqa: E402
 import sft  # noqa: E402
-from config import ConfigError, TrainConfig, load_config  # noqa: E402
+from config import ConfigError, TrainConfig, load_config, read_lock  # noqa: E402
 
 SAMPLE_KEYS_1 = {"item_id", "tier", "question", "sample", "completion", "gate_passed", "outcome",
                  "source_adapter_sha256", "seed"}
@@ -85,6 +99,21 @@ CORRECT, WRONG, UNDECIDED = "correct", "wrong", "undecided"
 OUTCOMES = (CORRECT, WRONG, UNDECIDED)
 CHOSEN, REJECTED = "chosen", "rejected"
 THINKING_OFF = {"enable_thinking": False}
+# The tools a tier-2 episode is offered are its record's toolserver registry's, pinned in
+# STUDY.lock by name (``pilot/tier2_llm.schemas`` asks ``labelgen tools -schemas`` for them).
+REGISTRY_TOOLS = {"review": "tier2_tools", "explain": "explain_served_from_snapshots"}
+
+
+def registry_tool_names(registry, lock_path=None) -> list[str]:
+    """The tool names STUDY.lock pins for a toolserver registry."""
+    key = REGISTRY_TOOLS.get(registry)
+    if key is None:
+        raise SampleError(f"registry {registry!r} has no tools pinned in STUDY.lock ({sorted(REGISTRY_TOOLS)})")
+    lock = read_lock(lock_path) if lock_path else read_lock()
+    raw = lock.get(key, "")
+    if not (raw.startswith("[") and raw.endswith("]")):
+        raise SampleError(f"STUDY.lock {key} is not a [name, ...] list: {raw!r}")
+    return [n.strip() for n in raw[1:-1].split(",") if n.strip()]
 
 
 class SampleError(ValueError):
@@ -179,6 +208,11 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
         raise SampleError(f"{where}: tools must be the non-empty list of tool schemas offered")
     if rec.get("task") == "explain" and s["outcome"] == UNDECIDED:
         raise SampleError(f"{where}: an Explain answer has no undecided outcome")
+    names = [t.get("function", {}).get("name") if isinstance(t, dict) else None for t in s["tools"]]
+    want = registry_tool_names(rec.get("registry") or "review")  # as pilot/tier2_llm.py defaults it
+    if sorted(map(str, names)) != sorted(want):
+        raise SampleError(f"{where}: offered tools {names}, the record's registry {rec.get('registry')!r} offers "
+                          f"{want} (STUDY.lock)")
     _check_tier2_messages(s["messages"], where)
 
 
@@ -193,8 +227,27 @@ def _item_key(s: dict) -> str:
     return f"{s['item_id']}#{s['question']}" if "question" in s else s["item_id"]
 
 
+def _tools_key(s: dict) -> str:
+    return json.dumps(s["tools"], sort_keys=True)
+
+
 def _content(s: dict) -> str:
-    return s["completion"] if "completion" in s else json.dumps(s["messages"], sort_keys=True)
+    """A completion's identity: what the chat template renders of it. Tier 1: the text
+    without edge whitespace. Tier 2: the offered tools and the turns with tool-call ids
+    (``tool_calls[].id``, ``tool_call_id``) dropped and assistant contents stripped at
+    the edges -- the same episode under other call ids is the same completion."""
+    if "completion" in s:
+        return s["completion"].strip()
+    turns = []
+    for m in s["messages"]:
+        m = {k: v for k, v in m.items() if k != "tool_call_id"}
+        if m["role"] == "assistant":
+            m["content"] = (m.get("content") or "").strip()
+            if m.get("tool_calls"):
+                m["tool_calls"] = [{k: v for k, v in tc.items() if k != "id"} if isinstance(tc, dict) else tc
+                                   for tc in m["tool_calls"]]
+        turns.append(m)
+    return json.dumps({"tools": s["tools"], "messages": turns}, sort_keys=True)
 
 
 def select_pairs(samples: list[dict], records: dict[str, dict], cfg: TrainConfig,
@@ -210,7 +263,13 @@ def select_pairs(samples: list[dict], records: dict[str, dict], cfg: TrainConfig
         if key in seen:
             raise SampleError(f"{where}: {key} sampled twice")
         seen.add(key)
-        groups.setdefault(_item_key(s), {CHOSEN: {}, REJECTED: {}, "n": 0})
+        g = groups.setdefault(_item_key(s), {CHOSEN: {}, REJECTED: {}, "tools": None})
+        if cfg.tier == 2:
+            if g["tools"] is None:
+                g["tools"] = _tools_key(s)
+            elif g["tools"] != _tools_key(s):
+                raise SampleError(f"{where}: {_item_key(s)} offered other tools than its earlier samples; all "
+                                  "samples of one item share one prompt")
     rep = {"samples": len(samples), "chosen": 0, "rejected": 0, "items": len(groups), "items_with_pair": 0,
            "pairs": 0, "dropped": {"undecided": 0, "duplicate": 0, "unpaired": 0},
            "items_without_pair": {"no_chosen": 0, "no_rejected": 0}}

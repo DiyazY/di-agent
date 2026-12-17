@@ -42,8 +42,8 @@ Choices the plan does not fix, made here or flagged:
   teacher-trace schema. The budget clock starts when `loop.run` starts, so model load, LoRA wrap and encoding count
   against the cap. Every dataset file is hashed when it is read; the manifest records those hashes and lists any file
   changed since (`datasets_changed_since_read`).
-- Tier-1 distillation has no gate, so its rejection rests on `decision_correct` alone (tied to open decision D-18,
-  the tier-1 RL reward).
+- Tier-1 distillation has no gate, so its rejection rests on `decision_correct` alone, pending open decision D-18
+  (which covers tier-1 distillation and DPO rejection and the tier-1 RL reward).
 - Tier-1 `answer` distillation trains exactly the decision letter the evaluation decider reads (the completion's first
   word through `tier1_llm.letter_probs`); a correct trace without such a letter is dropped (`unreadable`), never
   guessed. Tier-2 `answer` drops every reasoning field but keeps the assistant contents (tool calls and the cited
@@ -66,17 +66,22 @@ DPO (Task 1.7), choices the plan does not fix:
 - Undecided (defer) samples are neither chosen nor rejected (the plan names only "correct" vs "failing or wrong").
   A gate-failed sample is rejected whatever its outcome, undecided included (the gate decides first, as in the RL
   reward).
-- Tier 1 has no checker: chosen = correct, rejected = wrong (tied to open decision D-18). A tier-1 sample's outcome
+- Tier 1 has no checker: chosen = correct, rejected = wrong, pending open decision D-18 (which now covers tier-1
+  DPO and tier-1 distillation rejection). A tier-1 sample's outcome
   is cross-checked one way: `correct` iff the decider's first-token letter (`distill.strict_letter`) is the gold
   letter; wrong vs undecided is taken from the file.
 - Pairs per item: min(#distinct chosen, #distinct rejected), each distinct completion in at most one pair, chosen by a
   shuffle seeded with (seed, item key); identical completions count once per side; one completion on both sides
-  refuses the file. Completions are trained thinking off (tier 1 as the decider runs; tier 2 as the `answer`
+  refuses the file. Identity is what the template renders: tier-1 text stripped at the edges; tier-2 tools plus turns
+  without tool-call ids, assistant contents edge-stripped. Tier-2 samples must offer exactly their record's registry
+  tools by name (STUDY.lock `tier2_tools` / `explain_served_from_snapshots`), the same schemas for every sample of an
+  item. A pair whose sides still encode to the same tokens fails in `dpo_step`, inside the budget. Completions are trained thinking off (tier 1 as the decider runs; tier 2 as the `answer`
   distillation variant), and samples carry no reasoning fields.
 
 **Sampling is not built.** `dpo.py` reads a samples file; drawing it from the SFT checkpoint (vLLM or HF generate on
 the train items, scoring tier 1 against the gold letter and tier 2 with `eval/harness.py::score_item` and the gate)
-is the next piece, and it must write `source_adapter_sha256` = the SFT manifest's `training.adapter_sha256`.
+is the next piece. The samples' `source_adapter_sha256` is only as trustworthy as that sampler: it must compute
+`loop.adapter_sha256` from the adapter files it actually loaded (never copy the manifest's value).
 Tier-2 DPO is coded and tested at the pair level, but cannot run until tier-2 SFT exists (D-19).
 
 The real Qwen3 chat template is not exercised offline: the first run on the pinned tokenizer must pass `encode`'s

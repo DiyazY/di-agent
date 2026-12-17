@@ -16,6 +16,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import copy  # noqa: E402
+
 import budget as B  # noqa: E402
 import config as C  # noqa: E402
 import dpo as D  # noqa: E402
@@ -27,7 +29,11 @@ from tiny_lm import SKIP_REASON, TRAIN_STACK, corpus, tiny  # noqa: E402
 
 R = RECORDS
 SEED = 4  # Fixture.raw's seed
-TOOLS = [{"type": "function", "function": {"name": "get_property", "parameters": {"type": "object"}}}]
+def tool(name):
+    return {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+
+
+TOOLS = [tool(n) for n in C.read_lock()["tier2_tools"].strip("[]").replace(" ", "").split(",")]  # registry "review"
 OTHER = "f" * 64
 
 
@@ -302,6 +308,55 @@ class TestPairs(DpoFixture):
                 D.select_pairs(good + [row], recs, cfg, h)
         self.assertEqual(D.select_pairs(good, recs, cfg, h)[1]["pairs"], 1)
 
+    # --- review round 1 -----------------------------------------------------------
+
+    def tier2_select(self, rows):
+        run, _ = self.tier2_run()
+        h = self.adapter(run)
+        rows = [dict(r, source_adapter_sha256=h) for r in rows]
+        cfg = self.dcfg(run, rows, tier=2)
+        return D.select_pairs(rows, self.records(cfg), cfg, h)
+
+    def test_tools_must_be_the_registrys_and_one_per_item(self):
+        task = t2_review(R[0])
+        good = [s2(task, 0, True, "correct", "x"), s2(task, 1, False, "wrong", "x", "reject")]
+        self.assertEqual(self.tier2_select(good)[1]["pairs"], 1)
+        bad = {"other tools on one side": [good[0], dict(good[1], tools=[tool("drop_everything")])],
+               "a subset of the registry": [dict(g, tools=TOOLS[:1]) for g in good],
+               "the explain registry on a review item": [dict(g, tools=[tool("get_graph")]) for g in good],
+               "same names, other schema on one side": [good[0], dict(good[1], tools=[dict(TOOLS[0], extra=1)]
+                                                                     + TOOLS[1:])]}
+        for name, rows in bad.items():
+            with self.subTest(name), self.assertRaises(D.SampleError):
+                self.tier2_select(rows)
+
+    @staticmethod
+    def with_id(s, cid):
+        s = copy.deepcopy(s)
+        s["messages"][0]["tool_calls"][0]["id"] = cid
+        s["messages"][1]["tool_call_id"] = cid
+        return s
+
+    def test_tool_call_ids_are_not_identity(self):
+        task = t2_review(R[0])
+        rows = ([self.with_id(s2(task, i, True, "correct", "x"), f"call_{i}") for i in range(3)]
+                + [s2(task, 3 + i, True, "wrong", "x", a) for i, a in enumerate(["reject", "defer", "associate"])])
+        pairs, rep = self.tier2_select(rows)
+        self.assertEqual((rep["chosen"], rep["dropped"]["duplicate"], rep["pairs"]), (3, 2, 1))
+        # the same episode, ids aside, on both sides: refused before any model work
+        rows = [self.with_id(s2(task, 0, True, "correct", "x"), "a"), self.with_id(s2(task, 1, False, "correct", "x"), "b")]
+        with self.assertRaises(D.SampleError):
+            self.tier2_select(rows)
+
+    def test_edge_whitespace_is_not_identity(self):
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        rows = [s1(R[0], "action", 0, "A", "correct", h), s1(R[0], "action", 1, "A\n", "correct", h),
+                s1(R[0], "action", 2, "B", "wrong", h)]
+        cfg = self.dcfg(run, rows)
+        _, rep = D.select_pairs(rows, self.records(cfg), cfg, h)
+        self.assertEqual((rep["dropped"]["duplicate"], rep["pairs"]), (1, 1))
+
     def test_build_refuses_samples_of_another_adapter(self):
         run, _ = self.fake_sft_run()
         cfg = self.dcfg(run, tier1_rows(OTHER))
@@ -417,6 +472,34 @@ class TestRun(DpoFixture):
         self.assertAlmostEqual(man["gpu_hours"], 1.6)
         self.assertFalse(man["budget"]["overran"])
         self.assertAlmostEqual(man["budget"]["run_cap_gpu_hours"], 2.0 - warm)
+
+    def test_reference_precompute_is_charged(self):
+        run = self.sft_run()
+        clock = [0.0]
+        real = D.sequence_logprobs
+
+        def timed(model, batch):
+            import torch
+            if not torch.is_grad_enabled():  # the reference pass, before step 1
+                clock[0] += 0.7 * 3600
+            return real(model, batch)
+
+        def make_step(model, tok, data, cfg):
+            inner = D.dpo_step(model, tok, data, cfg)
+
+            def step(n):
+                clock[0] += 0.4 * 3600
+                return inner(n)
+            return step
+
+        D.sequence_logprobs = timed
+        try:
+            man = self.dpo_main(run, "dpo-ref", make_step=make_step, clock=lambda: clock[0], cfg={"max_steps": 50})
+        finally:
+            D.sequence_logprobs = real
+        # two pairs: 1.4 GPU-h of reference pass, then one 0.4 GPU-h step; a second would pass 2.0 − warm
+        self.assertEqual((man["training"]["steps"], man["training"]["stopped_by"]), (1, "cap"))
+        self.assertAlmostEqual(man["gpu_hours"], 1.8)
 
     def test_run_refuses_a_bad_warm_start_before_model_work(self):
         run = self.sft_run()
