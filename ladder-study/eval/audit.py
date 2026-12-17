@@ -10,7 +10,7 @@ harness's own ``score_item``, and reads a rater's flags.
     python ladder-study/eval/audit.py sample --arms rl=rl.items.jsonl distill=d.items.jsonl \\
         --predictions rl=rl.preds.jsonl distill=d.preds.jsonl --dataset data/tier2/test.jsonl \\
         --seeds 0 1 2 --seed 7 [--n 100] [--rubric eval/audit_rubric.md] \\
-        --out-dir audit/rater/ --key-out audit/key.json [--gate-bin labelgen --snapshots dir] [--allow-heldout]
+        --out-dir audit/rater/ --key-out audit/key.json [--gate-bin labelgen [--snapshots dir]] [--allow-heldout]
     python ladder-study/eval/audit.py score --key audit/key.json --blinded audit/rater/blinded.jsonl \\
         --flags audit/rater/flags.jsonl --out audit/result.json [--rubric ...] [--arms rl=... ] [--allow-heldout]
 
@@ -34,13 +34,22 @@ Held-out rule: the audit reads test answers. Without ``--allow-heldout`` (the ha
 acknowledgement, after the freeze) ``sample`` and ``score`` refuse real-set files and
 records (``harness.is_real_file``, ``source: real``, ``harness.load_dataset``), rows of a
 held-out family (the families only the test split holds), and -- as an extra, path-based
-check -- any input path with a ``test`` name token. With ``--allow-heldout`` ``sample``
-refuses a rubric still marked DRAFT.
+check -- an input file whose name has a ``test`` token or whose parent directory is
+``test``. With ``--allow-heldout`` ``sample`` refuses a rubric with "draft" in its first
+lines and requires ``--gate-bin``.
+
+Binding: every drawn prediction is re-scored with ``harness.score_item``. With
+``--gate-bin`` (and the harness settings the rows were scored with: ``--snapshots``,
+``--no-require-transcript``, ``--no-redact``) the gate is re-run, so the citations and
+transcript the rater sees are bound to the row's gate result. Without it (dev use on
+synthetic data) the row's gate result is reused and only the decision fields are bound;
+the key says so in ``rescored_with``.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -48,6 +57,7 @@ import random
 import re
 import secrets
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -79,7 +89,7 @@ RESCORE_FIELDS = {"tier2": ("kind", "action", "end", "outcome", "correct", "grou
                   "explain": ("kind", "template", "answer_key", "correct", "grounded_correct")}
 _ARM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _CRITERION = re.compile(r"^[a-z][a-z0-9_]*$")
-_DRAFT = re.compile(r"^[\s>*_#-]*DRAFT\b", re.M)
+DRAFT_HEAD_LINES = 10  # "draft" (any case) in the first lines marks the rubric as a draft
 
 
 class AuditError(ValueError):
@@ -154,21 +164,31 @@ def parse_rubric(text: str) -> list[str]:
     return ids
 
 
+def is_draft(text: str) -> bool:
+    """The word "draft", in any case and anywhere, in the rubric's first DRAFT_HEAD_LINES
+    lines (a heading, a status line, a comment, a quote)."""
+    return "draft" in "\n".join(text.splitlines()[:DRAFT_HEAD_LINES]).lower()
+
+
 def load_rubric(path: str) -> tuple[list[str], str, bool]:
-    """(criteria, sha256, is_draft): is_draft when a line starts with the DRAFT marker."""
+    """(criteria, sha256, is_draft)."""
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    return parse_rubric(text), sha256_file(path), bool(_DRAFT.search(text))
+    return parse_rubric(text), sha256_file(path), is_draft(text)
 
 
 # --- held-out guard ------------------------------------------------------------------
 
 def is_test_file(path: str) -> bool:
-    """A path with ``test`` as a name token of any component (``test.jsonl``,
-    ``tier2-test.jsonl``, ``test.items.jsonl``, ``runs/test/``). A heuristic on top of the
-    family and real-set guards, not the test-split guard itself."""
-    parts = list(Path(path).parts) + list(Path(path).resolve().parts)
-    return any("test" in re.split(r"[._\-\s]+", p.lower()) for p in parts)
+    """``test`` as a token of the file name (``test.jsonl``, ``tier2-test.jsonl``,
+    ``test.items.jsonl``) or an immediate parent directory named exactly ``test``
+    (``tier2/test/x.jsonl``), for the path as given and as resolved. Other ancestors are
+    not looked at (``unit-test/val.jsonl`` passes). A heuristic on top of the family and
+    real-set guards, not the test-split guard itself."""
+    for q in (Path(path), Path(path).resolve()):
+        if "test" in re.split(r"[._\-\s]+", q.name.lower()) or q.parent.name == "test":
+            return True
+    return False
 
 
 def guard_paths(paths: list[str], allow_heldout: bool) -> None:
@@ -219,6 +239,15 @@ def _skey(k: tuple) -> tuple:
     return tuple(json.dumps(x, sort_keys=True) for x in k)
 
 
+def _is_seed(s) -> bool:
+    return isinstance(s, int) and not isinstance(s, bool)
+
+
+def _seed_in(s, seeds) -> bool:
+    """Type-strict membership: an int model seed (not a bool, not a float)."""
+    return _is_seed(s) and any(_is_seed(x) and x == s for x in seeds)
+
+
 def load_arm_rows(arm: str, path: str, allow_heldout: bool, seeds: Optional[list] = None) -> dict[tuple, dict]:
     """An arm's harness items-out rows, keyed by row key. Refuses a file holding any row
     that is not tier 2 (tier 1, ladder), rows of more than one (model_id, technique), and
@@ -234,7 +263,7 @@ def load_arm_rows(arm: str, path: str, allow_heldout: bool, seeds: Optional[list
                              f"only tier-2 rows ({', '.join(TIER2_KINDS)}) are audited")
         if not isinstance(r.get("grounded_correct"), bool):
             raise AuditError(f"arm {arm}: row {r.get('item_id')!r} has no boolean grounded_correct")
-        if seeds is not None and r.get("seed") not in seeds:
+        if seeds is not None and not _seed_in(r.get("seed"), seeds):
             raise AuditError(f"arm {arm}: row {r.get('item_id')!r} has model seed {r.get('seed')!r}, not one of "
                              f"--seeds {seeds}")
         k = row_key(r)
@@ -248,13 +277,13 @@ def load_arm_rows(arm: str, path: str, allow_heldout: bool, seeds: Optional[list
         raise AuditError(f"arm {arm}: {path} holds rows of {len(systems)} (model_id, technique) pairs "
                          f"{sorted(map(str, systems))}; an arm is one system")
     if seeds is not None:
-        absent = [s for s in seeds if not any(r["seed"] == s for r in out.values())]
+        absent = [s for s in seeds if not any(_seed_in(r["seed"], [s]) for r in out.values())]
         if absent:
             raise AuditError(f"arm {arm}: no rows of model seed(s) {absent} named by --seeds")
     return out
 
 
-def _transcript(t, where: str, allow_heldout: bool) -> list:
+def _transcript(t, where: str, allow_heldout: bool, stats: dict) -> list:
     if t is None:
         return []
     if isinstance(t, str):  # a path, as labelgen tools -transcript writes it; the path itself is never shown
@@ -266,17 +295,22 @@ def _transcript(t, where: str, allow_heldout: bool) -> list:
     for i, c in enumerate(t):
         if not isinstance(c, dict) or "tool" not in c or "response" not in c:
             raise AuditError(f"{where}: transcript entry {i} is not a tool-call object with tool and response")
-        out.append({f: _canonical_text(c.get(f)) if f != "tool" else c.get(f) for f in TRANSCRIPT_FIELDS})
+        out.append({f: _canonical_text(c.get(f), stats) if f != "tool" else c.get(f) for f in TRANSCRIPT_FIELDS})
     return out
 
 
-def _canonical_text(x):
+def _canonical_text(x, stats: dict):
     """Tool-call arguments and responses, re-serialised so an arm's serialiser leaves no
-    trace: JSON text or objects become canonical JSON text; other text is kept as is."""
+    trace: JSON text or objects become canonical JSON text; other text is kept as is.
+    JSON text with a repeated key is shown as the raw text (re-serialising would keep one
+    value and hide the other) and counted in ``stats``."""
     if isinstance(x, str):
         try:
-            return canonical(json.loads(x))
+            return canonical(json.loads(x, object_pairs_hook=_no_dup_keys))
         except json.JSONDecodeError:
+            return x
+        except AuditError:
+            stats["n_duplicate_key_text"] = stats.get("n_duplicate_key_text", 0) + 1
             return x
     return None if x is None else canonical(x)
 
@@ -287,10 +321,11 @@ def _citations(cs) -> list:
     return [{f: c[f] for f in CITATION_FIELDS if f in c} if isinstance(c, dict) else c for c in cs]
 
 
-def blinded_item(rec: dict, pred: dict, allow_heldout: bool) -> dict:
+def blinded_item(rec: dict, pred: dict, allow_heldout: bool, stats: Optional[dict] = None) -> dict:
     """What the rater sees of one answer: the question, the requirements the gate set
     from the question, the answer and the episode's tool calls. Nothing about the arm,
     the run, the item's identity, the gate result or correctness."""
+    stats = {} if stats is None else stats
     task = rec.get("task", "review")
     if task == "explain":
         q = rec.get("question")
@@ -310,7 +345,7 @@ def blinded_item(rec: dict, pred: dict, allow_heldout: bool) -> dict:
         out["answer"] = {f: ans[f] for f in ANSWER_FIELDS if f in ans}
         if "citations" in out["answer"]:
             out["answer"]["citations"] = _citations(out["answer"]["citations"])
-    out["transcript"] = _transcript(pred.get("transcript"), f"item {rec['id']!r}", allow_heldout)
+    out["transcript"] = _transcript(pred.get("transcript"), f"item {rec['id']!r}", allow_heldout, stats)
     return out
 
 
@@ -335,78 +370,85 @@ def check_structure(item: dict) -> None:
         raise AuditError(f"blinded record has unexpected fields {sorted(set(item) - RECORD_FIELDS)}")
 
 
+# A redacted match is a whole token: not preceded or followed by a word character.
+_TOKEN_L, _TOKEN_R = r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])"
+
+
 class Redactor:
-    """Replaces identifying substrings in every string of a record: item ids (exact
-    case) and model / technique names of at least MIN_NAME_LEN characters (any case)."""
+    """Replaces identifying whole tokens in a text: item ids (exact case) and model /
+    technique names of at least MIN_NAME_LEN characters (any case). A token is a match
+    not preceded or followed by [A-Za-z0-9_], so ``c1`` leaves ``c12`` and ``abc1x`` alone
+    and ``node`` leaves ``nodes``."""
 
     def __init__(self, item_ids, names):
         pats = sorted({str(i) for i in item_ids if i}, key=len, reverse=True)
         nms = sorted({str(n) for n in names if n and len(str(n)) >= MIN_NAME_LEN}, key=len, reverse=True)
         alts = [re.escape(p) for p in pats] + [f"(?i:{re.escape(n)})" for n in nms]
-        self.rx = re.compile("|".join(alts)) if alts else None
+        self.rx = re.compile(_TOKEN_L + "(?:" + "|".join(alts) + ")" + _TOKEN_R) if alts else None
 
-    def __call__(self, x):
-        """(redacted copy, count)."""
-        if self.rx is None:
-            return x, 0
-        if isinstance(x, str):
-            return self.rx.subn(REDACTED, x)
-        if isinstance(x, list):
-            outs = [self(v) for v in x]
-            return [o for o, _ in outs], sum(c for _, c in outs)
-        if isinstance(x, dict):
-            n, out = 0, {}
-            for k, v in x.items():
-                out[k], c = self(v)
-                n += c
-            return out, n
-        return x, 0
+    def __call__(self, text: str) -> tuple[str, int]:
+        """(redacted text, count)."""
+        if self.rx is None or not isinstance(text, str):
+            return text, 0
+        return self.rx.subn(REDACTED, text)
 
 
+# Every rater-visible free-text field, and only those: never citation ids or values, the
+# question, or tool responses (replayed from the snapshot).
 FREE_TEXT_ANSWER_FIELDS = ("analysis", "answer", "raw")
 
 
-def redact_free_text(item: dict, redact: Redactor) -> int:
+def redact_free_text(item: dict, redact: Redactor) -> dict:
     """Redacts the model's free text in place -- the answer's analysis, answer text or
-    raw text, and the tool-call arguments -- and returns the count. Structured fields
-    (action, citations, values) and tool responses (replayed from the snapshot) are left
-    as they are: a wrong id there fails the gate anyway."""
-    n = 0
+    raw text, and every tool call's arguments -- and returns the count per field."""
+    counts: dict = {}
     ans = item.get("answer") or {}
     for f in FREE_TEXT_ANSWER_FIELDS:
         if isinstance(ans.get(f), str):
             ans[f], c = redact(ans[f])
-            n += c
+            if c:
+                counts[f] = counts.get(f, 0) + c
     for t in item.get("transcript") or []:
         if isinstance(t.get("args"), str):
             t["args"], c = redact(t["args"])
-            n += c
-    return n
+            if c:
+                counts["args"] = counts.get("args", 0) + c
+    return counts
 
 
 def _row_gate(row: dict) -> Callable:
-    """Echoes the row's recorded gate result, so score_item re-derives everything else
-    from the prediction without calling the gate."""
+    """Echoes the row's recorded gate result, so score_item re-derives the decision fields
+    from the prediction without calling the gate (dev use only: see RESCORED_DECISION_ONLY)."""
     if not isinstance(row.get("gate_passed"), bool):
         raise AuditError(f"row {row.get('item_id')!r} has no boolean gate_passed")
     return lambda *_a, **_k: GateResult(row["gate_passed"], [])
 
 
+RESCORED_WITH_GATE = "gate (gate_passed and the decision fields reproduced)"
+RESCORED_DECISION_ONLY = "decision fields only (gate result not re-checked; citations not bound)"
+
+
 def rescore_check(arm: str, row: dict, pred: dict, rec: dict, gate: Optional[Callable],
-                  snapshots: Optional[str]) -> None:
+                  snapshots: Optional[str], require_transcript: bool = True, redact: bool = True) -> None:
     """Binds the answer the rater sees to the row whose grounded-correct is recomputed:
-    the prediction re-scored by harness.score_item must reproduce the row. With a real
-    gate, the gate result is re-derived too."""
+    the prediction re-scored by harness.score_item must reproduce the row. With a gate,
+    the gate result is re-derived too, so the citations and transcript are bound; without
+    one only the decision fields are."""
     g = gate if gate is not None else _row_gate(row)
     try:
-        got = H.score_item(pred, rec, g, snapshots, "full")
-    except (H.DataError, KeyError, TypeError, ValueError) as e:
+        got = H.score_item(pred, rec, g, snapshots, "full", require_transcript=require_transcript, redact=redact)
+    except H.DataError as e:
         raise AuditError(f"arm {arm}: row {row.get('item_id')!r}: the prediction does not re-score: {e}") from e
     fields = RESCORE_FIELDS.get(row["kind"], ()) + (("gate_passed",) if gate is not None else ())
     diff = [f for f in fields if got.get(f) != row.get(f)]
     if diff:
+        why = "the predictions file is not the one these rows were scored from"
+        if gate is not None:
+            why += (f", or the rows were scored with other harness settings (here: snapshots={snapshots!r}, "
+                    f"require_transcript={require_transcript}, redact={redact}; see --snapshots, "
+                    "--no-require-transcript, --no-redact)")
         raise AuditError(f"arm {arm}: row {row.get('item_id')!r}: the prediction re-scores differently from the "
-                         f"scored row in {diff}; the predictions file is not the one these rows were scored from")
+                         f"scored row in {diff}; {why}")
 
 
 # --- sample -------------------------------------------------------------------------
@@ -418,14 +460,15 @@ def _inside(path: str, directory: str) -> bool:
 
 def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str], n: int, seed: int,
            out_dir: str, key_out: str, seeds: list, rubric: str = DEFAULT_RUBRIC, allow_heldout: bool = False,
-           gate: Optional[Callable] = None, snapshots: Optional[str] = None) -> dict:
+           gate: Optional[Callable] = None, snapshots: Optional[str] = None, require_transcript: bool = True,
+           redact: bool = True) -> dict:
     if set(arms) != set(predictions):
         raise AuditError(f"--arms {sorted(arms)} and --predictions {sorted(predictions)} name different arms")
     if not arms:
         raise AuditError("no arms")
     if isinstance(n, bool) or not isinstance(n, int) or n < 1:
         raise AuditError(f"--n must be a positive integer, got {n!r}")
-    if not seeds or len(set(map(canonical, seeds))) != len(seeds):
+    if not seeds or not all(_is_seed(s) for s in seeds) or len(set(seeds)) != len(seeds):
         raise AuditError(f"--seeds must name the model seeds of the population, each once; got {seeds!r}")
     if not key_out:
         raise AuditError("--key-out is required")
@@ -437,6 +480,9 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
     if os.path.isdir(out_dir) and os.listdir(out_dir):
         raise AuditError(f"--out-dir {out_dir} is not empty; refusing to overwrite a sample")
     guard_paths(list(arms.values()) + list(predictions.values()) + list(datasets), allow_heldout)
+    if allow_heldout and gate is None:
+        raise AuditError("--allow-heldout needs --gate-bin: the audit of real answers re-runs the pinned gate on "
+                         "every drawn item, which binds the citations and transcript the rater sees to the row")
     criteria, rubric_sha, draft = load_rubric(rubric)
     if draft and allow_heldout:
         raise AuditError(f"rubric {rubric} is marked DRAFT; a held-out sample locks the rubric's sha256, so it "
@@ -493,11 +539,11 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
         rec = ds.get(str(r["item_id"]))
         if rec is not None:
             ids.update(str(rec[f]) for f in ("tier1_id", "anchor_id") if rec.get(f))
-    redact = Redactor(ids, [x for s in systems for x in s])
+    redactor = Redactor(ids, [x for s in systems for x in s])
 
     blind_ids: set = set()
     blinded, key_items = [], {}
-    n_redacted = 0
+    n_redacted, n_dup = 0, 0
     for arm, r in drawn:
         k = row_key(r)
         rec = ds.get(str(r["item_id"]))
@@ -506,37 +552,67 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
         pred = preds_by_arm[arm].get(k)
         if pred is None:
             raise AuditError(f"arm {arm}: no prediction for row {k}")
-        rescore_check(arm, r, pred, rec, gate, snapshots)
+        rescore_check(arm, r, pred, rec, gate, snapshots, require_transcript, redact)
         bid = secrets.token_hex(8)
         while bid in blind_ids:
             bid = secrets.token_hex(8)
         blind_ids.add(bid)
-        item = {BLIND_ID: bid, **blinded_item(rec, pred, allow_heldout)}
-        c = redact_free_text(item, redact)
+        stats: dict = {}
+        item = {BLIND_ID: bid, **blinded_item(rec, pred, allow_heldout, stats)}
+        counts = redact_free_text(item, redactor)
         check_structure(item)
         blinded.append(item)
-        n_redacted += c
-        key_items[bid] = {"arm": arm, **dict(zip(ROW_KEY, k)), "n_redacted": c}
+        n_redacted += sum(counts.values())
+        n_dup += stats.get("n_duplicate_key_text", 0)
+        key_items[bid] = {"arm": arm, **dict(zip(ROW_KEY, k)), "redacted": counts,
+                          "n_duplicate_key_text": stats.get("n_duplicate_key_text", 0)}
     blinded.sort(key=lambda x: x[BLIND_ID])
 
-    os.makedirs(out_dir, exist_ok=True)
-    bpath = os.path.join(out_dir, "blinded.jsonl")
-    with open(bpath, "w", encoding="utf-8") as f:
-        for item in blinded:
-            f.write(json.dumps(item, sort_keys=True) + "\n")
-    with open(os.path.join(out_dir, "flags.template.jsonl"), "w", encoding="utf-8") as f:
-        for item in blinded:
-            f.write(json.dumps({BLIND_ID: item[BLIND_ID], **{c: None for c in criteria}, NOTE: ""}) + "\n")
+    blinded_text = "".join(json.dumps(item, sort_keys=True) + "\n" for item in blinded)
+    template_text = "".join(json.dumps({BLIND_ID: item[BLIND_ID], **{c: None for c in criteria}, NOTE: ""}) + "\n"
+                            for item in blinded)
     key = {"seed": seed, "n": n, "seeds": list(seeds), "allow_heldout": allow_heldout,
            "rubric": {"path": rubric, "sha256": rubric_sha, "criteria": criteria, "draft": draft},
-           "arms": arm_meta, "blinded_sha256": sha256_file(bpath), "n_redacted": n_redacted,
-           "rescored_with": "gate" if gate is not None else "recorded gate result",
+           "arms": arm_meta, "blinded_sha256": hashlib.sha256(blinded_text.encode("utf-8")).hexdigest(),
+           "n_redacted": n_redacted, "n_duplicate_key_text": n_dup,
+           "rescored_with": RESCORED_WITH_GATE if gate is not None else RESCORED_DECISION_ONLY,
+           "rescore_settings": {"gate": gate is not None, "snapshots": snapshots,
+                                "require_transcript": require_transcript, "redact": redact},
            "datasets": [{"path": p, "sha256": sha256_file(p)} for p in datasets],
            "items": dict(sorted(key_items.items()))}
-    Path(key_out).parent.mkdir(parents=True, exist_ok=True)
-    with open(key_out, "x", encoding="utf-8") as f:
-        json.dump(key, f, indent=2, sort_keys=True)
+    _write_all([(os.path.join(out_dir, "blinded.jsonl"), blinded_text),
+                (os.path.join(out_dir, "flags.template.jsonl"), template_text),
+                (key_out, json.dumps(key, indent=2, sort_keys=True))], out_dir)
     return key
+
+
+def _write_all(files: list[tuple[str, str]], out_dir: str) -> None:
+    """Writes every file to a temporary file in its directory and renames them into place
+    only after all were written; on any failure removes the temporaries (and an out-dir
+    this call created), so nothing half-written blocks a rerun."""
+    created_out = not os.path.isdir(out_dir)
+    temps: list[tuple[str, str]] = []
+    try:
+        for path, text in files:
+            d = os.path.dirname(os.path.abspath(path))
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".audit-", suffix=".tmp", dir=d)
+            temps.append((tmp, path))
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+        for tmp, path in temps:
+            if os.path.exists(path):
+                raise AuditError(f"{path} appeared while the sample was being written")
+        for tmp, path in temps:
+            os.replace(tmp, path)
+    except BaseException:
+        for tmp, _ in temps:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+        if created_out:
+            with contextlib.suppress(OSError):
+                os.rmdir(out_dir)
+        raise
 
 
 # --- score --------------------------------------------------------------------------
@@ -663,13 +739,6 @@ def score(key_path: str, blinded_path: str, flags_path: str, rubric: Optional[st
 
 # --- CLI ----------------------------------------------------------------------------
 
-def _seed_arg(s: str):
-    try:
-        return int(s)
-    except ValueError:
-        return s
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -679,16 +748,22 @@ def main(argv=None) -> int:
     s.add_argument("--arms", nargs="+", required=True, metavar="NAME=ITEMS", help="harness --items-out rows per arm")
     s.add_argument("--predictions", nargs="+", required=True, metavar="NAME=PREDS", help="predictions per arm")
     s.add_argument("--dataset", action="append", required=True, help="tier-2 dataset JSONL (repeatable)")
-    s.add_argument("--seeds", nargs="+", required=True, type=_seed_arg,
+    s.add_argument("--seeds", nargs="+", required=True, type=int,
                    help="the model seeds whose rows form the population (rows of other seeds are refused)")
     s.add_argument("--n", type=int, default=100)
     s.add_argument("--seed", type=int, required=True, help="the draw's seed (drives the per-arm draw only)")
     s.add_argument("--rubric", default=DEFAULT_RUBRIC)
     s.add_argument("--out-dir", required=True, help="the rater's directory: blinded.jsonl, flags.template.jsonl")
     s.add_argument("--key-out", required=True, help="key.json, outside --out-dir; never given to the rater")
-    s.add_argument("--gate-bin", help="re-gate every drawn prediction with this labelgen (default: re-score "
-                                      "against the rows' recorded gate result)")
-    s.add_argument("--snapshots", help="snapshot directory for --gate-bin (default: <dataset dir>/../snapshots)")
+    s.add_argument("--gate-bin", help="re-gate every drawn prediction with this labelgen; required with "
+                                      "--allow-heldout (without it the rows' recorded gate result is reused and only "
+                                      "the decision fields are bound: dev use)")
+    s.add_argument("--snapshots", help="as the harness's --snapshots: snapshot directory for the re-gate "
+                                       "(default: <dataset dir>/../snapshots)")
+    s.add_argument("--require-transcript", action=argparse.BooleanOptionalAction, default=True,
+                   help="as the harness's flag the rows were scored with (default on)")
+    s.add_argument("--redact", action=argparse.BooleanOptionalAction, default=True,
+                   help="as the harness's flag the rows were scored with (default on)")
     s.add_argument("--allow-heldout", action="store_true",
                    help="permit test-split, real-set and held-out-family files (only after pre-registration)")
     c = sub.add_parser("score", help="join flags back through the key and recompute grounded-correct")
@@ -707,7 +782,8 @@ def main(argv=None) -> int:
         elif a.cmd == "sample":
             key = sample(parse_arms(a.arms, "--arms"), parse_arms(a.predictions, "--predictions"), a.dataset,
                          a.n, a.seed, a.out_dir, a.key_out, a.seeds, a.rubric, a.allow_heldout,
-                         LabelgenGate(a.gate_bin) if a.gate_bin else None, a.snapshots)
+                         LabelgenGate(a.gate_bin) if a.gate_bin else None, a.snapshots,
+                         a.require_transcript, a.redact)
             print(f"audit: {len(key['items'])} blinded items from {len(key['arms'])} arm(s) in {a.out_dir}; "
                   f"key at {a.key_out}; {key['n_redacted']} redaction(s)")
         else:

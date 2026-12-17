@@ -159,8 +159,11 @@ class TestRubric(unittest.TestCase):
 
     def test_draft_marker(self):
         with tempfile.TemporaryDirectory() as d:
+            late = RUBRIC + "\n" * 5 + "a draft note far below\n"
             for text, want in ((DRAFT_RUBRIC, True), (RUBRIC, False), ("DRAFT\n" + RUBRIC, True),
-                               (RUBRIC + "\nthe word DRAFT mid-line\n", False)):
+                               ("# Audit rubric (DRAFT)\n" + RUBRIC, True), ("Status: draft\n" + RUBRIC, True),
+                               ("<!-- DRAFT -->\n" + RUBRIC, True), ("x\n> **Draft**\n" + RUBRIC, True),
+                               (late, False)):
                 p = os.path.join(d, "r.md")
                 with open(p, "w") as f:
                     f.write(text)
@@ -313,8 +316,10 @@ class TestBlinding(AuditCase):
                 self.assertEqual(b["answer"]["analysis"], "As [redacted] trained with [redacted], on [redacted]: confirm")
             else:
                 self.assertEqual(b["answer"]["answer"], "[redacted] says [redacted]")
-        self.assertEqual(key["n_redacted"], sum(v["n_redacted"] for v in key["items"].values()))
-        self.assertEqual(key["n_redacted"], sum(3 if b["task"] == "review" else 2 for b in rl))
+        self.assertEqual(key["n_redacted"], sum(sum(v["redacted"].values()) for v in key["items"].values()))
+        for b in rl:
+            want = {"analysis": 3} if b["task"] == "review" else {"answer": 2}
+            self.assertEqual(key["items"][b["blind_id"]]["redacted"], want)
         # an arm named like an ordinary value no longer matters: arm names never enter content
         self.sample(n=5, arms={"review": self.arms["rl"]}, preds={"review": self.preds["rl"]})
 
@@ -368,7 +373,9 @@ class TestBinding(AuditCase):
         # with a gate given, the gate result is re-derived too
         with self.assertRaisesRegex(A.AuditError, "re-scores differently"):
             self.sample(gate=G.FakeGate(lambda a, s: False))
-        self.assertEqual(self.sample(gate=G.FakeGate())["rescored_with"], "gate")
+        self.assertEqual(self.sample(gate=G.FakeGate())["rescored_with"], A.RESCORED_WITH_GATE)
+        self.assertEqual(self.sample()["rescored_with"],
+                         "decision fields only (gate result not re-checked; citations not bound)")
 
     def test_l6_seeds_define_the_population(self):
         with self.assertRaisesRegex(A.AuditError, "not one of --seeds"):
@@ -432,11 +439,12 @@ class TestDraftRubric(AuditCase):
         self.sample(n=5)  # a dry run on synthetic data may use the draft
         test_ds = self.fx.write("data/tier2/test.jsonl", self.fx.recs)
         with self.assertRaisesRegex(A.AuditError, "DRAFT"):
-            self.sample(n=5, datasets=[test_ds], allow_heldout=True)
+            self.sample(n=5, datasets=[test_ds], allow_heldout=True, gate=G.FakeGate())
         final = os.path.join(self.tmp.name, "final.md")
         with open(final, "w") as f:
             f.write(RUBRIC)
-        self.assertTrue(self.sample(n=5, datasets=[test_ds], allow_heldout=True, rubric=final)["allow_heldout"])
+        self.assertTrue(self.sample(n=5, datasets=[test_ds], allow_heldout=True, rubric=final,
+                                    gate=G.FakeGate())["allow_heldout"])
 
 
 class TestHeldOut(AuditCase):
@@ -444,7 +452,9 @@ class TestHeldOut(AuditCase):
         test_ds = self.fx.write("data/tier2/test.jsonl", self.fx.recs)
         with self.assertRaisesRegex(H.HeldOutError, "test-split"):
             self.sample(n=5, datasets=[test_ds])
-        key = self.sample(n=5, datasets=[test_ds], allow_heldout=True)
+        with self.assertRaisesRegex(A.AuditError, "needs --gate-bin"):
+            self.sample(n=5, datasets=[test_ds], allow_heldout=True)
+        key = self.sample(n=5, datasets=[test_ds], allow_heldout=True, gate=G.FakeGate())
         fp = self.flags(key)
         with self.assertRaises(H.HeldOutError):
             A.score(self.key_path, self.blinded_path, fp)
@@ -457,10 +467,13 @@ class TestHeldOut(AuditCase):
             self.assertEqual(A.main(argv), 2)
 
     def test_l4_test_name_tokens(self):
-        for name in ("tier2-test.jsonl", "test.items.jsonl", "runs/test/a.jsonl", "x_test_y.jsonl"):
+        for name in ("tier2-test.jsonl", "test.items.jsonl", "runs/test/a.jsonl", "x_test_y.jsonl",
+                     "split/tier1/test.jsonl", "tier2/test/x.jsonl"):
             self.assertTrue(A.is_test_file(os.path.join(self.tmp.name, name)), name)
-        for name in ("testdata/a.jsonl", "contest.jsonl", "latest.jsonl", "val.jsonl"):
+        for name in ("testdata/a.jsonl", "contest.jsonl", "latest.jsonl", "val.jsonl", "unit-test/val.jsonl",
+                     "test_runs/rl.items.jsonl", "ab-test/dev.jsonl", "test/sub/val.jsonl"):
             self.assertFalse(A.is_test_file(os.path.join(self.tmp.name, name)), name)
+        self.assertFalse(A.is_test_file("/x/unit-test/val.jsonl"))
         moved = self.fx.write("runs/rl.test.items.jsonl", read_jsonl(self.arms["rl"]))
         with self.assertRaises(H.HeldOutError):
             self.sample(arms=dict(self.arms, rl=moved))
@@ -640,6 +653,78 @@ class TestScore(AuditCase):
         self.assertEqual(r1, A.score(self.key_path, self.blinded_path, f2))
         self.assertEqual(r1["arms"]["rl"]["difference"], 0)
         self.assertEqual(set(r1["arms"]), {"rl", "distill"})
+
+
+class TestRound2(AuditCase):
+    def test_m1_redaction_on_token_boundaries_only(self):
+        r = A.Redactor(["c1", "w1"], ["node", "rl"])
+        self.assertEqual(r("cpu_utilization@pod:w12 abc1x c12 nodes node_a"), ("cpu_utilization@pod:w12 abc1x c12 nodes node_a", 0))
+        self.assertEqual(r("c1 and the node, NODE."), ("[redacted] and the [redacted], [redacted].", 3))
+        self.assertEqual(r("rl is too short to redact"), ("rl is too short to redact", 0))
+        # technique `node`: the analysis token is redacted; question, citations, responses are not
+        items, preds = self.fx.arm("nd", "model-nd", "node")
+        key = self.sample(n=10, arms={"nd": items}, preds={"nd": preds})
+        for b in self.blinded():
+            self.assertNotIn("node", json.dumps(b["answer"].get("analysis", "")))
+            self.assertEqual(b["answer"]["citations"][0]["id"][:16], "cpu_utilization@")
+            if b["task"] == "review":
+                self.assertEqual(b["answer"]["analysis"], "the pod drives the [redacted]")
+                self.assertEqual(key["items"][b["blind_id"]]["redacted"], {"analysis": 1})
+
+    def test_m2_rescore_uses_the_harness_settings(self):
+        def gate(answer, path, **opts):  # passes only when the run had no transcript requirement
+            return G.GateResult(opts["transcript"] is None, [])
+        preds = [pred(r, "m2", "t2", 0, i) for i, r in enumerate(self.fx.recs)]
+        for p in preds:
+            del p["transcript"]
+        _, rows = H.evaluate(H.load_dataset([self.fx.dataset]), preds, gate=gate, require_transcript=False)
+        ip, pp = self.fx.write("m2/items.jsonl", rows), self.fx.write("m2/preds.jsonl", preds)
+        with self.assertRaisesRegex(A.AuditError, "require_transcript=True"):
+            self.sample(seeds=(0,), arms={"a": ip}, preds={"a": pp}, gate=gate)
+        key = self.sample(seeds=(0,), arms={"a": ip}, preds={"a": pp}, gate=gate, require_transcript=False)
+        self.assertEqual(key["rescore_settings"], {"gate": True, "snapshots": None, "require_transcript": False,
+                                                   "redact": True})
+
+    def test_l2_failed_write_leaves_nothing_behind(self):
+        blocker = self.fx.write("blocker", [])
+        out = os.path.join(self.tmp.name, "rater-l2")
+        with self.assertRaises(OSError):
+            self.sample(n=5, out=out, key_out=os.path.join(blocker, "key.json"))
+        self.assertFalse(os.path.exists(out))
+        key = self.sample(n=5, out=out, key_out=os.path.join(self.tmp.name, "key-l2.json"))
+        self.assertEqual(sorted(os.listdir(out)), ["blinded.jsonl", "flags.template.jsonl"])
+        self.assertEqual(len(key["items"]), 10)
+        self.assertFalse([f for f in os.listdir(self.tmp.name) if f.startswith(".audit-")])
+
+    def test_l3_duplicate_keys_in_model_json_shown_raw(self):
+        def dup(p):
+            p = json.loads(json.dumps(p))
+            p["transcript"][0]["args"] = '{"property": "a", "property": "b"}'
+            return p
+        items, preds = self.fx.arm("dup", "model-d", "tech-d", mutate=dup)
+        key = self.sample(n=5, arms={"d": items}, preds={"d": preds})
+        for b in self.blinded():
+            self.assertEqual(b["transcript"][0]["args"], '{"property": "a", "property": "b"}')
+        self.assertEqual(key["n_duplicate_key_text"], 5)
+        self.assertTrue(all(v["n_duplicate_key_text"] == 1 for v in key["items"].values()))
+
+    def test_l4_only_harness_data_errors_are_reported_as_rescore_failures(self):
+        def broken(answer, path, **opts):
+            raise TypeError("bug in a gate wrapper")
+        with self.assertRaisesRegex(TypeError, "bug in a gate wrapper"):
+            self.sample(gate=broken)
+
+    def test_l5_seeds_are_type_strict(self):
+        for bad in (True, 1.0, "1"):
+            rows = read_jsonl(self.arms["rl"])
+            for r in rows:
+                if r["seed"] == 1:
+                    r["seed"] = bad
+            ip = self.fx.write(f"l5/{bad!r}.items.jsonl", rows)
+            with self.assertRaisesRegex(A.AuditError, "not one of --seeds"):
+                self.sample(seeds=(0, 1), arms={"rl": ip}, preds={"rl": self.preds["rl"]})
+        with self.assertRaisesRegex(A.AuditError, "--seeds"):
+            self.sample(seeds=(0, True))
 
 
 if __name__ == "__main__":
