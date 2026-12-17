@@ -132,13 +132,14 @@ class TestH4Tier(unittest.TestCase):
     def test_four_configs_tier2_seed_averaged(self):
         # Rates per seed (4 rows each), hand means:
         #   sim  A [1, 3/4, 1] = 11/12; B [1/2, 3/4, 1/2] = 7/12; C [1/4, 1/4, 1/2] = 1/3; D [0, 1/4, 0] = 1/12
-        #   real A [3/4, 3/4] = 3/4;    B [1/4, 1/2] = 3/8;       C [1/2, 1/2] = 1/2;       D [0, 1/4] = 1/8
+        #   real A [3/4, 3/4, 3/4] = 3/4; B [1/4, 1/2, 1/4] = 1/3; C [1/2, 1/2, 1/2] = 1/2; D [0, 1/4, 0] = 1/12
+        # (the same seeds on both sides: a configuration's average is over the same models)
         sim_k = {"A": (4, 3, 4), "B": (2, 3, 2), "C": (1, 1, 2), "D": (0, 1, 0)}
-        real_k = {"A": (3, 3), "B": (1, 2), "C": (2, 2), "D": (0, 1)}
+        real_k = {"A": (3, 3, 3), "B": (1, 2, 1), "C": (2, 2, 2), "D": (0, 1, 0)}
         sim = {c: {s: t2(k) for s, k in enumerate(ks)} for c, ks in sim_k.items()}
         real = {c: {s: t2(k) for s, k in enumerate(ks)} for c, ks in real_k.items()}
         res = h4.h4_tier(sim, real, tier=2)
-        sim_v, real_v = [11 / 12, 7 / 12, 1 / 3, 1 / 12], [3 / 4, 3 / 8, 1 / 2, 1 / 8]
+        sim_v, real_v = [11 / 12, 7 / 12, 1 / 3, 1 / 12], [3 / 4, 1 / 3, 1 / 2, 1 / 12]
         self.assertEqual(res.configs, ["A", "B", "C", "D"])
         for c, sv, rv in zip(res.configs, sim_v, real_v):
             self.assertAlmostEqual(res.sim[c], sv, delta=TOL)
@@ -189,19 +190,38 @@ class TestH4Tier(unittest.TestCase):
             h4.h4_tier(nostratum, sim, tier=1, target=FLIP)
         # B's seed 1 is single-class in the simulated set: NaN macro-F1 must not drop out.
         nan_sim = {"A": {0: A_ROWS}, "B": {0: B_ROWS, 1: stratum("s1", tp=2) + stratum("s2", tp=1, fn=1)}}
+        nan_real = {"A": {0: A_ROWS}, "B": {0: B_ROWS, 1: B_ROWS}}
         with self.assertRaisesRegex(ValueError, "'B' seed 1.*NaN"):
-            h4.h4_tier(nan_sim, sim, tier=1, target=FLIP)
+            h4.h4_tier(nan_sim, nan_real, tier=1, target=FLIP)
+        # Different seeds on the two sides of one configuration.
+        with self.assertRaisesRegex(ValueError, "'B': simulated seeds"):
+            h4.h4_tier({"A": {0: A_ROWS}, "B": {1: B_ROWS}}, sim, tier=1, target=FLIP)
+        # Labels and forced choices must be 0/1; grounded_correct must be a bool.
+        with self.assertRaisesRegex(ValueError, "`y_pred` must be 0 or 1"):
+            h4.tier1_score(A_ROWS + [{"y_true": 1, "y_pred": 0.9, "p_causal": 0.9, "h1_stratum": "s1"}])
+        with self.assertRaisesRegex(ValueError, "`y_true` must be 0 or 1"):
+            h4.tier1_score(A_ROWS + [{"y_true": 2, "y_pred": 1, "p_causal": 0.9, "h1_stratum": "s1"}])
+        with self.assertRaisesRegex(ValueError, "must be a bool"):
+            h4.tier2_score([{"grounded_correct": "False"}])
         with self.assertRaisesRegex(ValueError, "unknown tier-1 metric"):
             h4.h4_tier(sim, sim, tier=1, target=FLIP, metric="ece")
 
-    def test_missing_and_excluded_surface(self):
-        # Config B's run also holds s4, which the target omits (excluded); the target's s3
-        # is in no run (missing). Shares renormalise over s1, s2: .2/.8 as before.
+    def test_missing_refused_excluded_surface(self):
+        # Config B's run also holds s4, which the target omits (excluded, weight 0): allowed
+        # and reported; shares stay .2/.8 in every run.
         b = B_ROWS + stratum("s4", tp=1, tn=1)
         sim = {"A": {0: A_ROWS}, "B": {0: b}}
         real = {"A": {0: A_ROWS}, "B": {0: B_ROWS}}
-        res = h4.h4_tier(sim, real, tier=1, target={"s1": 0.2, "s2": 0.8, "s3": 0.5})
-        self.assertEqual(res.missing, ["s3"])
+        # A target stratum a run lacks (missing) cannot be reweighted to: refused, naming the run.
+        with self.assertRaisesRegex(ValueError, r"lack target strata.*'A', 0, \['s3'\]"):
+            h4.h4_tier(sim, real, tier=1, target={"s1": 0.2, "s2": 0.8, "s3": 0.5})
+        # One configuration lacking a stratum the others hold would score it on a different
+        # population (the review's case): refused too.
+        with self.assertRaisesRegex(ValueError, r"lack target strata.*'B', 0, \['s1'\]"):
+            h4.h4_tier({"A": {0: A_ROWS}, "B": {0: [r for r in B_ROWS if r["h1_stratum"] != "s1"]}},
+                       real, tier=1, target=FLIP)
+        res = h4.h4_tier(sim, real, tier=1, target={"s1": 0.2, "s2": 0.8})
+        self.assertEqual(res.missing, [])
         self.assertEqual(res.excluded, ["s4"])
         self.assertEqual(res.reweighting["A"][0]["excluded"], [])
         self.assertEqual(res.reweighting["B"][0]["excluded"], ["s4"])

@@ -66,6 +66,7 @@ def tier1_score_report(rows: Rows, metric: str = "macro_f1",
         raise ValueError(f"unknown tier-1 metric {metric!r}; one of {TIER1_METRICS}")
     if not rows:
         raise ValueError("no tier-1 rows to score")
+    _check_binary(rows, ("y_true", "y_pred"))
     y = [r["y_true"] for r in rows]
     if target is None:
         if metric == "macro_f1":
@@ -86,7 +87,19 @@ def tier2_score(rows: Rows) -> float:
     ``grounded_correct``. Never reweighted."""
     if not rows:
         raise ValueError("no tier-2 rows to score")
-    return sum(bool(r["grounded_correct"]) for r in rows) / len(rows)
+    bad = [i for i, r in enumerate(rows) if not isinstance(r["grounded_correct"], bool)]
+    if bad:
+        raise ValueError(f"`grounded_correct` must be a bool; rows {bad[:5]} are not")
+    return sum(r["grounded_correct"] for r in rows) / len(rows)
+
+
+def _check_binary(rows: Rows, keys: Sequence[str]) -> None:
+    """Labels and forced choices must be 0/1 (bools allowed): metrics casts with
+    astype(int), which would truncate 0.9 to 0 and accept a label 2 silently."""
+    for k in keys:
+        bad = [i for i, r in enumerate(rows) if r[k] not in (0, 1)]
+        if bad:
+            raise ValueError(f"`{k}` must be 0 or 1; rows {bad[:5]} hold {[rows[i][k] for i in bad[:5]]}")
 
 
 def seed_averaged(scores_by_config: Mapping[str, Mapping[Hashable, float]]) -> dict[str, float]:
@@ -158,6 +171,11 @@ def h4_tier(sim: Mapping[str, BySeed], real: Mapping[str, BySeed], *, tier: int,
     target, different configuration sets, fewer than 2 configurations, and
     whatever the scoring, seed averaging and exact test refuse."""
     configs = _check_configs(sim, real)
+    for c in configs:
+        if set(sim[c]) != set(real[c]):
+            raise ValueError(f"configuration {c!r}: simulated seeds {sorted(map(str, sim[c]))} differ from real "
+                             f"seeds {sorted(map(str, real[c]))}; a configuration's average must be over the "
+                             f"same models on both sides")
     reweighting: dict = {}
     if tier == 1:
         if target is None:
@@ -180,12 +198,27 @@ def h4_tier(sim: Mapping[str, BySeed], real: Mapping[str, BySeed], *, tier: int,
     s_avg, r_avg = seed_averaged(sim_scores), seed_averaged(real_scores)
     exact = S.kendall_exact_test([s_avg[c] for c in configs], [r_avg[c] for c in configs])
     reports = [rep for by_seed in reweighting.values() for rep in by_seed.values()]
+    _check_same_mix(reweighting)
     return H4TierResult(
         tier=tier, metric=metric, configs=configs, sim=s_avg, real=r_avg,
         tau=exact.tau, p_value=exact.p_value, exact=exact,
         target=dict(target) if target is not None else None, reweighting=reweighting,
         missing=sorted({s for rep in reports for s in rep["missing"]}),
         excluded=sorted({s for rep in reports for s in rep["excluded"]}))
+
+
+def _check_same_mix(reweighting: Mapping[str, Mapping]) -> None:
+    """Every simulated run must reproduce the target mix the same way: a target
+    stratum a run lacks (``missing``) means the run cannot be reweighted to the real
+    mix -- and a configuration lacking a stratum the others hold would be scored on a
+    different population, so the ranking would not compare like with like. With no
+    run missing a stratum, every run has the target's own shares. Strata the target
+    gives no weight (``excluded``) weigh 0 and are only reported."""
+    gaps = [(c, seed, rep["missing"]) for c, by_seed in reweighting.items()
+            for seed, rep in by_seed.items() if rep["missing"]]
+    if gaps:
+        raise ValueError(f"simulated runs lack target strata, so they cannot be reweighted to the real mix: "
+                         f"{[(c, s, m) for c, s, m in gaps[:5]]}")
 
 
 def h4_tier_verdict(tau: float, p: float, alpha: float = 0.05) -> str:
