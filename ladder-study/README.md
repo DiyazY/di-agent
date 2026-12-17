@@ -45,6 +45,7 @@ On the recipe above:
 
 The build is deterministic: an independent rebuild gives byte-identical `split/tier0/*.jsonl`,
 `split/tier1/*.jsonl`, `tier2/*.jsonl` and snapshot set (`find labelgen/snapshots -type f | LC_ALL=C sort | xargs
-shasum -a 256 | shasum -a 256`). `tier2/tier2.json` is a report that records the absolute `--in` path, so its hash
-matches only for the same `D`. Test files are the held-out evaluation set —
+shasum -a 256 | shasum -a 256`). The two reports, `split/split.json` and `tier2/tier2.json`, each record the absolute
+input path in `source` (and `split/snapshots` is a symlink to an absolute path), so their hashes match only for the
+same `D`; with `source` removed they are identical. Test files are the held-out evaluation set —
 nothing is fitted or tuned on them, and `eval/harness.py` refuses held-out families without `--allow-heldout`.
