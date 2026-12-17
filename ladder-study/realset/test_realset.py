@@ -806,7 +806,10 @@ sleep() { printf '%s\n' "$1" >>"$SLEEP_LOG"; }
             result = subprocess.run(["bash", "-c", helpers], capture_output=True, text=True,
                                     env=dict(env, DD_GNU="0", KIND="nvme", PROBE_DIR=no_gnu_dir))
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout)["probe"], "skipped (no GNU dd)")
+            no_gnu = json.loads(result.stdout)
+            self.assertEqual(no_gnu["dims"], [])
+            self.assertEqual(no_gnu["probe"], "not run (no GNU dd)")
+            self.assertEqual(no_gnu["error"], "page-cache probe needs GNU dd on an NVMe node")
             self.assertEqual(os.listdir(no_gnu_dir), [])
 
             def reset_probe_fixtures(meminfo_after="102400", netdata_rise="0"):
@@ -842,6 +845,19 @@ sleep() { printf '%s\n' "$1" >>"$SLEEP_LOG"; }
                           meminfo_after="256000", netdata_rise="0")
             check_refusal("meminfo-missed", "/proc/meminfo Cached did not rise by 150 MiB",
                           meminfo_after="102400", netdata_rise="1")
+
+            no_gnu_out = os.path.join(root, "no-gnu-out")
+            os.makedirs(no_gnu_out)
+            result = subprocess.run(
+                ["bash", "-c", harness + 'report=$(pagecache_probe nvme "$PROBE_DIR" 0 "$MEMINFO_PATH")\n'
+                 'pagecache_refuse_if_needed "$OUT" \'[]\' "$report"\n'],
+                capture_output=True, text=True,
+                env=dict(reset_probe_fixtures(), DD_GNU="0", OUT=no_gnu_out, PROBE_DIR=no_gnu_dir))
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            with open(os.path.join(no_gnu_out, "preflight.json")) as fh:
+                self.assertEqual(json.load(fh)["preflight_errors"],
+                                 ["page-cache probe needs GNU dd on an NVMe node"])
+            self.assertEqual(os.listdir(no_gnu_dir), [])
 
             catbin = os.path.join(root, "bad-cat")
             os.makedirs(catbin)

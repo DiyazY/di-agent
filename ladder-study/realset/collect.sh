@@ -170,7 +170,8 @@ psi_probe() {
 }
 
 # Which system.ram dimension carries page cache: write and reread a fresh file on the
-# kubelet filesystem, dropping its cache with GNU dd. Returns dimensions, checks and status.
+# kubelet filesystem, dropping its cache with GNU dd (an NVMe node without it is an error).
+# Returns dimensions, checks and status.
 pagecache_probe() {
     local kind="$1" dir="$2" wait="$3" meminfo_path="${4:-/proc/meminfo}" dd_version
     if [ "$kind" != nvme ]; then
@@ -178,7 +179,7 @@ pagecache_probe() {
         return
     fi
     if ! dd_version=$(dd --version 2>/dev/null) || [[ "$dd_version" != *"GNU coreutils"* ]]; then
-        printf '%s\n' '{"dims":[],"probe":"skipped (no GNU dd)"}'
+        printf '%s\n' '{"dims":[],"probe":"not run (no GNU dd)","check":null,"error":"page-cache probe needs GNU dd on an NVMe node"}'
         return
     fi
     (
