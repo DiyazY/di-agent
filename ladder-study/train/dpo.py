@@ -61,6 +61,16 @@ canonical order, shuffled by ``random.Random("dpo-pairs:<seed>:<item key>")``, z
 min(#chosen, #rejected) pairs per item, each completion in at most one pair; the rest are
 ``unpaired``. Deterministic given the seed and the file's content (not its line order).
 
+Sampling record. The samples file has a sidecar, ``<samples>.sampling.json``
+(``sampling_record_path``), written by ``train/sample.py``: at least ``status``
+(``finished``), ``samples_sha256`` (the sha256 of the samples file's bytes),
+``source_adapter_sha256``, ``seed``, ``tier`` and ``gpu_hours`` (what drawing the samples
+cost). Plan, Matched budget: the cap is per arm, so the sampling is the DPO arm's cost.
+``build`` refuses a samples file without a finished record that matches its bytes, the warm
+start's adapter and the arm's seed and tier; ``main`` charges the record's ``gpu_hours`` to
+the run's budget before step 1 (``loop.run(pre_charged_gpu_hours=…)``), so the DPO run gets
+cap − warm start − sampling. The record goes into the manifest's ``data.sampling``.
+
 Prompts are rebuilt from the record by the evaluation's own code, as in ``distill.py``.
 Loss: standard (sigmoid) DPO, ``-log σ(β·((π_c − ρ_c) − (π_r − ρ_r)))``, with π / ρ the
 policy's / reference's log-probabilities summed over the completion's tokens only
@@ -74,6 +84,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import sys
 from dataclasses import dataclass
@@ -128,6 +139,48 @@ class PreferencePair:
 
 
 # --- samples -------------------------------------------------------------------------
+
+SAMPLING_SUFFIX = ".sampling.json"
+SAMPLING_REQUIRED = ("status", "samples_sha256", "source_adapter_sha256", "seed", "tier", "gpu_hours")
+
+
+def sampling_record_path(samples_path) -> Path:
+    """Where the sampler's record of a samples file lives: next to it, ``<name>.sampling.json``."""
+    p = Path(samples_path)
+    return p.with_name(p.name + SAMPLING_SUFFIX)
+
+
+def write_sampling_record(samples_path, record: dict) -> Path:
+    """Write the sampling record next to the samples file; never overwrites one."""
+    dest = sampling_record_path(samples_path)
+    with open(dest, "x", encoding="utf-8") as f:
+        json.dump(record, f, indent=1, sort_keys=True)
+        f.write("\n")
+    return dest
+
+
+def read_sampling_record(samples_path, samples_sha256: str, adapter_hash: str, cfg: TrainConfig) -> dict:
+    """The sampler's record of the samples file, checked against the bytes DPO read (module
+    docstring); raises ``SampleError``."""
+    path = sampling_record_path(samples_path)
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise SampleError(f"{path}: no readable sampling record ({e}); the sampling's GPU-hours are the DPO arm's "
+                          "and must be charged (train/sample.py writes it)") from e
+    if not isinstance(rec, dict) or any(k not in rec for k in SAMPLING_REQUIRED):
+        raise SampleError(f"{path}: a sampling record has at least {list(SAMPLING_REQUIRED)}")
+    h = rec["gpu_hours"]
+    checks = (("status", rec["status"], "finished"), ("samples_sha256", rec["samples_sha256"], samples_sha256),
+              ("source_adapter_sha256", rec["source_adapter_sha256"], adapter_hash),
+              ("seed", rec["seed"], cfg.seed), ("tier", rec["tier"], cfg.tier))
+    for name, got, want in checks:
+        if got != want or type(got) is bool:
+            raise SampleError(f"{path}: {name} {got!r}, expected {want!r}")
+    if isinstance(h, bool) or not isinstance(h, (int, float)) or not math.isfinite(h) or h < 0:
+        raise SampleError(f"{path}: gpu_hours must be a finite number >= 0, got {h!r}")
+    return rec
+
 
 def read_samples(path: str, read_hashes: dict | None = None) -> list[dict]:
     """The samples, the file read once; the sha256 of the bytes parsed goes into ``read_hashes``."""
@@ -333,6 +386,8 @@ def build(cfg: TrainConfig, explain_prompt: str | None = None,
     records = {r["id"]: r for r in recs}
     warm = L.check_warm_start(cfg, hashes)
     raw_pairs, rep = select_pairs(read_samples(cfg.preference_samples, hashes), records, cfg, warm.adapter_sha256)
+    rep["sampling"] = read_sampling_record(cfg.preference_samples, hashes[L.hash_key(cfg.preference_samples)],
+                                           warm.adapter_sha256, cfg)
     pairs = [PreferencePair(_item_key(c), conversation(c, records[c["item_id"]], explain_prompt),
                             conversation(r, records[r["item_id"]], explain_prompt)) for c, r in raw_pairs]
     rep["reference"] = "the frozen warm start; log-probabilities precomputed before step 1 inside the run's budget"
@@ -411,7 +466,8 @@ def main(argv=None, **inject) -> int:
     pairs, rep = build(cfg, explain, read_hashes=hashes)
     inject.setdefault("make_step", dpo_step)  # tests wrap dpo_step
     res = L.run(cfg, a.out, pairs, run_id=a.run_id, prompt_text=distill.prompt_text(cfg, explain),
-                data_report=rep, read_hashes=hashes, **inject)
+                data_report=rep, read_hashes=hashes, pre_charged_gpu_hours=float(rep["sampling"]["gpu_hours"]),
+                **inject)
     print(f"{rep['pairs']} pairs from {rep['items_with_pair']} of {rep['items']} items; {res.steps} steps, "
           f"stopped by {res.stopped_by}; manifest {res.manifest_path}")
     return 0

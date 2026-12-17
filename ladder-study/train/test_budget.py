@@ -74,6 +74,27 @@ class TestGpuBudget(unittest.TestCase):
         self.assertEqual(B.run_steps(step, b, max_steps=1000), (13, "cap"))
         self.assertAlmostEqual(b.elapsed_gpu_hours, 1300 * 2 / 3600)
 
+    def test_pre_charge_counts_against_the_cap(self):
+        # cap 2 GPU-h, warm start 0.5, sampling pre-charged 0.7: 0.8 GPU-h left for 0.2-h steps -> 4 steps
+        c = FakeClock()
+        b = B.GpuBudget(2.0, 1, clock=c, warm_start_hours=0.5)
+        b.start()
+        b.pre_charge(0.7)
+        self.assertEqual((b.elapsed_gpu_hours, b.wall_seconds), (0.7, 0.0))
+
+        def step(_):
+            c.t += 0.2 * 3600
+        self.assertEqual(B.run_steps(step, b, 100), (4, "cap"))
+        self.assertAlmostEqual(b.elapsed_gpu_hours, 1.5)
+        self.assertAlmostEqual(b.wall_seconds, 0.8 * 3600)
+        self.assertFalse(b.overran)
+        with self.assertRaises(ValueError):  # once, before anything is charged
+            b.pre_charge(0.1)
+        for h in (-0.1, math.nan, math.inf, True, "1"):
+            b2 = B.GpuBudget(2.0, 1, clock=c)
+            with self.subTest(h=h), self.assertRaises(ValueError):
+                b2.pre_charge(h)
+
     def test_max_steps(self):
         c = FakeClock()
         b = B.GpuBudget(1.0, 1, clock=c)

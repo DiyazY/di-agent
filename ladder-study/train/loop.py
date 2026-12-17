@@ -377,7 +377,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
         clock: Callable[[], float] = time.monotonic, run_id: Optional[str] = None,
         prompt_text: Optional[str] = None, teacher_version_id: Optional[str] = None,
         repo_dir: Optional[str | os.PathLike] = None, data_report: Optional[dict] = None,
-        read_hashes: dict) -> RunResult:
+        pre_charged_gpu_hours: float = 0.0, read_hashes: dict) -> RunResult:
     """Train one arm. ``data`` is what ``make_step`` consumes (conversations for
     ``supervised_step``). ``model`` and ``tokenizer`` are injected together or not at
     all (then the pinned student is loaded). ``out_dir`` must not hold a run already.
@@ -389,7 +389,9 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     The budget clock starts here, before the student is loaded, wrapped and the data
     encoded: GPU-hours are wall time while the run holds its GPUs, busy or not, so setup
     counts against the cap (a setup that already passes it leaves zero steps, recorded as
-    an overrun)."""
+    an overrun). ``pre_charged_gpu_hours`` is GPU time the arm spent before this run (a DPO
+    arm's preference sampling): charged to the budget before step 1
+    (``GpuBudget.pre_charge``) and recorded under the manifest's ``budget``."""
     require_torch()
     if (model is None) != (tokenizer is None):
         raise ValueError("inject model and tokenizer together, or neither")
@@ -407,6 +409,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     started = _now_iso()
     budget = GpuBudget.from_config(cfg, clock=clock)
     budget.start()
+    budget.pre_charge(pre_charged_gpu_hours)
     seed_everything(cfg.seed)
     losses: list[float] = []
     status, stopped_by = "failed", "error"
@@ -446,6 +449,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
                              "final_loss": losses[-1] if losses else None, "lora_targets": LORA_TARGETS,
                              "lora_dropout": LORA_DROPOUT, "optimizer": "AdamW", "lr_schedule": "constant",
                              "n_examples": len(data), "adapter_sha256": adapter_hash}
+            m["budget"]["pre_charged_gpu_hours"] = budget.pre_charged_hours
             if warm is not None:
                 m["warm_start"] = warm.record()
             if data_report is not None:

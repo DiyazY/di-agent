@@ -97,8 +97,15 @@ class DpoFixture(Fixture):
         m.update(fields)
         p.write_text(json.dumps(m))
 
-    def samples(self, rows, name="samples.jsonl"):
-        return write_jsonl(self.root / "samples" / name, rows)
+    def samples(self, rows, name="samples.jsonl", sampling_gpu_hours=0.0):
+        """The samples file and the sampler's record next to it (as train/sample.py writes it)."""
+        path = write_jsonl(self.root / "samples" / name, rows)
+        first = rows[0] if rows else {}
+        D.sampling_record_path(path).unlink(missing_ok=True)
+        D.write_sampling_record(path, {"status": "finished", "samples_sha256": hashlib.sha256(
+            Path(path).read_bytes()).hexdigest(), "source_adapter_sha256": first.get("source_adapter_sha256", ""),
+            "seed": first.get("seed", SEED), "tier": first.get("tier", 1), "gpu_hours": sampling_gpu_hours})
+        return path
 
     def draw(self, run, rows, tier=1, **kw):
         m = json.loads((run / MF.MANIFEST_NAME).read_text())
