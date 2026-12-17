@@ -373,22 +373,30 @@ def _logit(p: np.ndarray) -> np.ndarray:
     return np.log(pc) - np.log1p(-pc)
 
 
-def _check_py(p: Sequence[float], y: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
-    pa, ya = np.asarray(p, dtype=float), np.asarray(y, dtype=float)
-    if pa.ndim != 1 or pa.shape != ya.shape or pa.size == 0:
-        raise ValueError("p and y must be non-empty 1-D sequences of the same length")
+def _check_p(p: Sequence[float]) -> np.ndarray:
+    pa = np.asarray(p, dtype=float)
+    if pa.ndim != 1 or pa.size == 0:
+        raise ValueError("p must be a non-empty 1-D sequence")
     if not np.isfinite(pa).all() or np.any((pa < 0) | (pa > 1)):
         raise ValueError("p must be probabilities in [0, 1]")
+    return pa
+
+
+def _check_py(p: Sequence[float], y: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
+    pa, ya = _check_p(p), np.asarray(y, dtype=float)
+    if pa.shape != ya.shape:
+        raise ValueError("p and y must be non-empty 1-D sequences of the same length")
     if not np.isin(ya, (0.0, 1.0)).all():
         raise ValueError("y must be 0/1")
     return pa, ya
 
 
 def apply_temperature(p: Sequence[float], t: float) -> np.ndarray:
-    """sigmoid(logit(p) / t), with p clipped to [1e-6, 1 - 1e-6] first."""
+    """sigmoid(logit(p) / t), with p clipped to [1e-6, 1 - 1e-6] first. p must be a
+    non-empty 1-D sequence of finite probabilities in [0, 1], as for ``fit_temperature``."""
     if not (t > 0 and math.isfinite(t)):
         raise ValueError("temperature must be finite and > 0")
-    z = _logit(np.asarray(p, dtype=float)) / t
+    z = _logit(_check_p(p)) / t
     return 1.0 / (1.0 + np.exp(-z))
 
 

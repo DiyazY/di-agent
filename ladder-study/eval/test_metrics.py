@@ -247,6 +247,16 @@ class TestCalibration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "0.5"):
             M.fit_temperature([0.5] * 6, [0, 1, 0, 1, 1, 0])
 
+    def test_apply_temperature_refuses_malformed_p(self):
+        for bad in ([0.2, float("nan")], [0.2, float("inf")], [0.2, 1.5], [-0.1, 0.5], []):
+            with self.assertRaisesRegex(ValueError, "p must be"):
+                M.apply_temperature(bad, 1.0)
+        with self.assertRaisesRegex(ValueError, "1-D"):
+            M.apply_temperature([[0.2, 0.7]], 1.0)
+        with self.assertRaisesRegex(ValueError, "temperature"):
+            M.apply_temperature([0.2], 0.0)
+        np.testing.assert_allclose(M.apply_temperature([0.0, 0.5, 1.0], 1.0), [1e-6, 0.5, 1 - 1e-6])
+
     def test_crossfit_propagates_fold_failure(self):
         sc = ["a", "a", "b", "b", "c", "c", "d", "d"]  # folds: a, c -> 0; b, d -> 1
         p = [0.2, 0.7, 0.3, 0.6, 0.4, 0.9, 0.8, 0.1]
