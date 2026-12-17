@@ -79,11 +79,26 @@ class TestConfig(DistillFixture):
                dict(technique="distill", distill_variant="answer",
                     teacher_traces=write_jsonl(self.root / "teacher/test_traces.jsonl", GOOD)),
                dict(technique="distill", distill_variant="answer", teacher_traces=str(self.root / "missing.jsonl"))]
+        for rel in ("validation/traces.jsonl", "Validation/traces.jsonl", "DEV/traces.jsonl", "heldout/traces.jsonl",
+                    "Held_Out/traces.jsonl", "teacher/validation_traces.jsonl", "teacher/dev-1.jsonl",
+                    "teacher/VAL.jsonl", "TEST/traces.jsonl"):
+            bad.append(dict(technique="distill", distill_variant="answer",
+                            teacher_traces=write_jsonl(self.root / rel, GOOD)))
         for kw in bad:
             with self.subTest(kw=kw), self.assertRaises(C.ConfigError):
                 C.make_config(self.raw(**kw))
         cfg = self.dcfg()
         self.assertEqual((cfg.distill_variant, cfg.to_dict()["teacher_traces"]), ("answer", tp))
+        # names that merely start like a held-out word are fine
+        ok = write_jsonl(self.root / "devices/developer_traces.jsonl", GOOD)
+        self.assertEqual(C.make_config(self.raw(technique="distill", distill_variant="answer", teacher_traces=ok))
+                         .teacher_traces, ok)
+
+    def test_train_path_under_any_heldout_directory_refused(self):
+        for d in ("validation", "Validation", "DEV", "heldout", "held-out"):
+            p = write_jsonl(self.root / d / "tier1/train.jsonl", RECORDS)
+            with self.subTest(d), self.assertRaises(C.ConfigError):
+                C.make_config(self.raw(train_data=[p]))
 
     def test_manifest_teacher_and_traces(self):
         cfg, sft_cfg = self.dcfg(), C.make_config(self.raw())
@@ -104,17 +119,20 @@ class TestRejection(DistillFixture):
     def test_rule_keeps_only_gate_passed_and_correct(self):
         convs, rep, teacher = D.build(self.dcfg(variant="answer"))
         self.assertEqual(teacher, TEACHER)
-        self.assertEqual(rep, {"traces": 7, "other_variant": 3, "gate_failed": 0, "wrong": 1, "kept": 3})
+        self.assertEqual(rep, {"traces": 7, "other_variant": 3, "gate_failed": 0, "wrong": 1, "unreadable": 0,
+                               "kept": 3})
         self.assertEqual(sorted(c.item_id for c in convs),
                          sorted([R[0]["id"] + "#action", R[1]["id"] + "#action", R[2]["id"] + "#orientation"]))
         _, rep, _ = D.build(self.dcfg(variant="reasoning"))
-        self.assertEqual(rep, {"traces": 7, "other_variant": 4, "gate_failed": 0, "wrong": 1, "kept": 2})
+        self.assertEqual(rep, {"traces": 7, "other_variant": 4, "gate_failed": 0, "wrong": 1, "unreadable": 0,
+                               "kept": 2})
 
     def test_tier2_gate_failed_and_wrong_dropped(self):
         tasks = [t2_review(r) for r in R[:3]]
         rows = [tr2(tasks[0], True, True), tr2(tasks[1], False, True), tr2(tasks[2], True, False)]
         convs, rep, _ = D.build(self.dcfg(rows, tier=2))
-        self.assertEqual(rep, {"traces": 3, "other_variant": 0, "gate_failed": 1, "wrong": 1, "kept": 1})
+        self.assertEqual(rep, {"traces": 3, "other_variant": 0, "gate_failed": 1, "wrong": 1, "unreadable": 0,
+                               "kept": 1})
         self.assertEqual([c.item_id for c in convs], [tasks[0]["id"]])
 
     def test_whole_file_refused(self):
@@ -186,6 +204,40 @@ class TestVariants(DistillFixture):
         self.assertEqual(c.messages[1]["content"], ex["question"])
 
 
+class TestAnswerVariantIsTheLetter(DistillFixture):
+    PROSE = "Because the source leads the target by two samples and no confounder is visible, the answer is A"
+
+    def test_prose_completion_is_unreadable_not_guessed(self):
+        rows = [tr1(R[0], "action", self.PROSE, True), tr1(R[1], "action", "B", True)]
+        convs, rep, _ = D.build(self.dcfg(rows, variant="answer"))
+        self.assertEqual((rep["unreadable"], rep["kept"]), (1, 1))
+        self.assertEqual([c.messages[-1]["content"] for c in convs], ["B"])
+
+    def test_answer_target_is_exactly_the_letter(self):
+        rows = [tr1(R[0], "action", "A) Record it: the source drives the target.", True),
+                tr1(R[2], "orientation", " b.\n", True)]
+        convs = {c.item_id: c for c in D.build(self.dcfg(rows, variant="answer"))[0]}
+        self.assertEqual(convs[R[0]["id"] + "#action"].messages[-1], {"role": "assistant", "content": "A"})
+        self.assertEqual(convs[R[2]["id"] + "#orientation"].messages[-1], {"role": "assistant", "content": "B"})
+
+    def test_reasoning_variant_keeps_the_full_completion(self):
+        rows = [tr1(R[0], "action", self.PROSE, True, variant="reasoning")]
+        (c,), rep, _ = D.build(self.dcfg(rows, variant="reasoning"))
+        self.assertEqual((c.messages[-1]["content"], rep["unreadable"]), (self.PROSE, 0))
+
+    def test_strict_letter_is_the_decider_rule(self):
+        for text, want in (("A", "A"), ("b", "B"), ("C)", "C"), ("B.", "B"), (" A\n", "A"), ("(B)", None),
+                           ("A,", None), ("D", None), ("Answer: A", None), ("", None)):
+            with self.subTest(text=text):
+                self.assertEqual(D.strict_letter(text, 3), want)
+
+    def test_first_token_disagreeing_with_decision_correct_refuses_the_file(self):
+        # the first word "B" is the decider's letter, whatever the prose after it says
+        rows = [tr1(R[1], "action", "B", True), tr1(R[0], "action", "B answer: A", True)]
+        with self.assertRaises(D.TraceError):
+            D.build(self.dcfg(rows, variant="answer"))
+
+
 @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
 class TestRun(DistillFixture):
     def run_main(self, cfg_kw, rows, out):
@@ -204,7 +256,9 @@ class TestRun(DistillFixture):
         self.assertEqual(man["data"]["kept"], 2)
         self.assertIn("budget", man)
         self.assertEqual(man["config"]["distill_variant"], "reasoning")
-        self.assertEqual(len(man["datasets"]), 2)  # train split and the teacher traces, both hashed
+        self.assertEqual(len(man["datasets"]), 2)  # train split and the teacher traces, both hashed at read
+        self.assertEqual({d["hashed_at"] for d in man["datasets"]}, {"read"})
+        self.assertEqual(man["datasets_changed_since_read"], [])
         # the reasoning is a target; the prompt is not
         ex = L.encode(tok, data[0])
         target = tok.decode([t for t, lab in zip(ex.input_ids, ex.labels) if lab != L.IGNORE_INDEX])

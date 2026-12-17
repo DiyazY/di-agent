@@ -7,6 +7,7 @@ dataset file is read.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -112,8 +113,12 @@ class TestGold(Fixture):
 
     def test_tier2_is_refused_no_gold_trajectory(self):
         cfg = C.make_config(self.raw(tier=2, train_data=[self.t2_path]))
-        with self.assertRaises(sft.GoldTrajectoryUnavailable):
+        with self.assertRaises(sft.GoldTrajectoryUnavailable) as cm:
             sft.build(cfg)
+        msg = str(cm.exception)  # the plan derives them from snapshots; the policy is the open decision
+        self.assertIn("derived from snapshots", msg)
+        self.assertIn("D-19", msg)
+        self.assertNotIn("teacher", msg)
 
     def test_val_path_refused_before_model_work(self):
         val = write_jsonl(self.root / "split/tier1/val.jsonl", RECORDS)
@@ -138,6 +143,8 @@ class TestRun(Fixture):
                           model=model, tokenizer=tok)
         self.assertEqual(rc, 0)
         man = json.loads((out / "manifest.json").read_text())
+        self.assertEqual([(d["hashed_at"], d["sha256"]) for d in man["datasets"]],
+                         [("read", hashlib.sha256(Path(self.t1_path).read_bytes()).hexdigest())])
         self.assertEqual((man["run_id"], man["technique"], man["tier"], man["status"]), ("sft-test-1", "sft", 1, "finished"))
         self.assertEqual(man["training"]["steps"], 5)
         self.assertTrue(math.isfinite(man["training"]["final_loss"]))

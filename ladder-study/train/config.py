@@ -45,6 +45,15 @@ TIERS = (1, 2)
 STUDENT_KEYS = ("student_0_6b", "student_1_7b", "student_4b", "student_8b")
 TRAIN_FILE = "train.jsonl"
 TRAIN_DIRS = ("tier1", "tier2")  # gen/split.py and gen/tier2_tasks.py output directories
+# Directory names that hold evaluation or held-out data, compared case-insensitively;
+# a training or teacher-traces path under any of them is refused.
+HELDOUT_DIRS = ("val", "validation", "test", "dev", "heldout", "held-out", "held_out")
+_HELDOUT_STEM = re.compile(r"^(?:" + "|".join(re.escape(d) for d in HELDOUT_DIRS) + r")(?:[^a-z]|$)")
+
+
+def _heldout_dir(p: Path) -> str | None:
+    """The first held-out directory name on ``p`` (its directories, not the file), or None."""
+    return next((part for part in p.parts[:-1] if part.lower() in HELDOUT_DIRS), None)
 
 
 class ConfigError(ValueError):
@@ -106,7 +115,8 @@ def resolve_student(key: str, lock_path: str | os.PathLike = STUDY_LOCK) -> Stud
 def check_train_path(path: str | os.PathLike, tier: int) -> str:
     """Return ``path`` if it is an existing ``tier<tier>/train.jsonl`` file, else raise.
     Checked on the path as written and as resolved, so a symlink cannot point a train
-    name at a val, test or real file; a ``val`` directory anywhere on the path is
+    name at a val, test or real file; a ``HELDOUT_DIRS`` directory (val, validation, test,
+    dev, heldout; case-insensitive) anywhere on the path is
     refused as track's held-out guard refuses ``test``. Names only: a hard link or a
     copy of a val file is not caught here (the manifest's hashes record identity)."""
     if tier not in TIERS or type(tier) is not int:
@@ -116,8 +126,9 @@ def check_train_path(path: str | os.PathLike, tier: int) -> str:
     if T.is_heldout_path(raw):
         raise ConfigError(f"{path}: held-out path (real set or test split); training never reads it")
     for p in (raw, raw.resolve()):
-        if any(part.lower() == "val" for part in p.parts[:-1]):
-            raise ConfigError(f"{path}: under a val directory; val is evaluation data")
+        d = _heldout_dir(p)
+        if d:
+            raise ConfigError(f"{path}: under a {d!r} directory; that is evaluation or held-out data")
         if p.name != TRAIN_FILE or p.parent.name != want:
             raise ConfigError(f"{path}: not the tier-{tier} train split; a tier-{tier} config reads only "
                               f"{want}/{TRAIN_FILE} (val/test are evaluation data)")
@@ -128,14 +139,17 @@ def check_train_path(path: str | os.PathLike, tier: int) -> str:
 
 def check_traces_path(path: str | os.PathLike) -> str:
     """Teacher traces are generated on the train split, so their file must not sit where
-    evaluation data sits: no held-out path (track's guard), no ``val`` or ``test``
-    directory on the path as written or resolved; it must be an existing file."""
+    evaluation data sits: no held-out path (track's guard), no ``HELDOUT_DIRS`` directory
+    (case-insensitive) on the path as written or resolved, no file named after one
+    (``val.jsonl``, ``validation_traces.jsonl``, ``dev-1.jsonl`` …); it must be an existing file."""
     raw = Path(path)
     if T.is_heldout_path(raw):
         raise ConfigError(f"{path}: held-out path (real set or test split); training never reads it")
     for p in (raw, raw.resolve()):
-        if any(part.lower() in ("val", "test") for part in p.parts[:-1]) or p.stem.lower().startswith("val"):
-            raise ConfigError(f"{path}: under a val/test directory or named val*; teacher traces are train-split data")
+        d = _heldout_dir(p)
+        if d or _HELDOUT_STEM.match(p.stem.lower()):
+            raise ConfigError(f"{path}: under a held-out directory ({d!r}) or named like one ({p.name!r}); "
+                              f"teacher traces are train-split data (refused: {', '.join(HELDOUT_DIRS)})")
     if not raw.resolve().is_file():
         raise ConfigError(f"{path}: not an existing file")
     return str(path)

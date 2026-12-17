@@ -38,13 +38,23 @@ from the trace: tier 1 as ``sft.decide_messages`` (``pilot/prompts.py``), tier 2
 ``pilot/tier2_llm.task_prompts`` with the ``cite`` variant (review: ``reasonSystem`` +
 citation addendum, user = the rendering; Explain: the filled explain-v2 prompt passed
 with ``--explain-prompt`` + the value addendum, user = the question). Reasoning lives
-only in ``reasoning`` fields; a ``<think>`` tag in any content is refused, so the
-``answer`` variant cannot leak it. ``answer`` drops every reasoning field and renders
-with thinking off; ``reasoning`` keeps it (passed to the chat template as
-``reasoning_content``), renders with thinking on, and requires reasoning in the trace.
+only in ``reasoning`` fields; a ``<think>`` tag in any content is refused.
+
+* ``answer``, tier 1: the target is exactly the decision letter as the evaluation
+  decider reads it (``strict_letter``: the completion's first word through
+  ``tier1_llm.letter_probs``); a kept trace whose letter cannot be read that way is
+  dropped and counted as ``unreadable``, never guessed. Thinking off.
+* ``answer``, tier 2: every reasoning field is dropped, thinking off; the assistant
+  contents (tool calls and the cited JSON answer the gate checked) stay as the teacher
+  wrote them. Free-text reasoning inside the answer's own fields (``analysis``) is part
+  of the answer and cannot be stripped mechanically.
+* ``reasoning``: the full completion and the reasoning (passed to the chat template as
+  ``reasoning_content``), thinking on; reasoning is required in the trace.
+
 For tier 1 the trace's ``decision_correct`` is cross-checked against the gold letter
-(``sft.action_letter`` / ``sft.orientation_letter`` via ``tier1_llm.parse_letter``);
-an inconsistent trace refuses the file.
+(``sft.action_letter`` / ``sft.orientation_letter``), the completion's letter read by
+``strict_letter`` when it has one, else by ``tier1_llm.parse_letter``; an inconsistent
+trace refuses the file.
 """
 
 from __future__ import annotations
@@ -63,8 +73,8 @@ for _d in (HERE, STUDY / "pilot"):
 import prompts as P  # noqa: E402
 import sft  # noqa: E402
 from config import DISTILL_VARIANTS, ConfigError, TrainConfig, load_config, read_lock  # noqa: E402
-from loop import Conversation  # noqa: E402
-from tier1_llm import parse_letter  # noqa: E402
+from loop import Conversation, hash_key, hash_read  # noqa: E402
+from tier1_llm import letter_probs, parse_letter  # noqa: E402
 from tier2_llm import task_prompts  # noqa: E402
 
 TRACE_KEYS_1 = {"item_id", "tier", "variant", "question", "completion", "reasoning", "gate_passed",
@@ -89,16 +99,36 @@ def _no_think(text, where: str) -> None:
         raise TraceError(f"{where}: {THINK_TAG} in content; reasoning goes in the reasoning field")
 
 
-def read_traces(path: str) -> list[dict]:
+def read_traces(path: str, read_hashes: dict | None = None) -> list[dict]:
+    """The traces, the file read once; the sha256 of the bytes parsed goes into ``read_hashes``."""
+    raw, sha = hash_read(path)
+    if read_hashes is not None:
+        read_hashes[hash_key(path)] = sha
     out = []
-    with open(path, encoding="utf-8") as f:
-        for n, line in enumerate(f, 1):
-            if line.strip():
-                try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError as e:
-                    raise TraceError(f"{path}:{n}: not JSON: {e}") from e
+    for n, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        if line.strip():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                raise TraceError(f"{path}:{n}: not JSON: {e}") from e
     return out
+
+
+def n_options(question: str) -> int:
+    return len(P.ACTION_OPTIONS) if question == "action" else 3
+
+
+def strict_letter(completion: str, n_opts: int) -> str | None:
+    """The decision letter as the evaluation decider reads it, or None. The decider
+    reads the first answer token (``tier1_llm.letter_probs``: trimmed of " ).:\n\t",
+    upper-cased, a single option letter); here the first whitespace-delimited word of
+    the completion goes through that same function. No search further into the text:
+    "the answer is A" has no strict letter."""
+    words = completion.split()
+    if not words:
+        return None
+    raw, mass = letter_probs([{"token": words[0], "logprob": 0.0}], n_opts)
+    return P.LETTERS[raw.index(max(raw))] if mass > 0 else None
 
 
 def check_trace(t: dict, tier: int, where: str) -> None:
@@ -171,7 +201,7 @@ def select(traces: list[dict], records: dict[str, dict], cfg: TrainConfig, lock_
         seen.add(key)
         if cfg.tier == 1:
             check_tier1_correctness(t, records[t["item_id"]], where)
-    rep = {"traces": len(traces), "other_variant": 0, "gate_failed": 0, "wrong": 0, "kept": 0}
+    rep = {"traces": len(traces), "other_variant": 0, "gate_failed": 0, "wrong": 0, "unreadable": 0, "kept": 0}
     kept = []
     for t in traces:
         if t["variant"] != cfg.distill_variant:
@@ -180,6 +210,9 @@ def select(traces: list[dict], records: dict[str, dict], cfg: TrainConfig, lock_
             rep["gate_failed"] += 1
         elif not t["decision_correct"]:
             rep["wrong"] += 1
+        elif cfg.tier == 1 and cfg.distill_variant == "answer" and not strict_letter(t["completion"],
+                                                                                    n_options(t["question"])):
+            rep["unreadable"] += 1  # the answer target is the letter alone; never guessed from prose
         else:
             kept.append(t)
     rep["kept"] = len(kept)
@@ -192,8 +225,9 @@ def check_tier1_correctness(t: dict, rec: dict, where: str) -> None:
     if t["question"] == "orientation" and not rec["undirected"]:
         raise TraceError(f"{where}: an orientation trace for a directed candidate")
     gold = sft.action_letter(rec) if t["question"] == "action" else sft.orientation_letter(rec)
-    n_opts = len(P.ACTION_OPTIONS) if t["question"] == "action" else 3
-    got = parse_letter(t["completion"], n_opts)
+    n_opts = n_options(t["question"])
+    # the decider's first-token letter when there is one, else the sampled reader's parse
+    got = strict_letter(t["completion"], n_opts) or parse_letter(t["completion"], n_opts)
     if (got == gold) != t["decision_correct"]:
         raise TraceError(f"{where}: decision_correct={t['decision_correct']} but the answer letter is {got!r} "
                          f"and the gold letter {gold!r}")
@@ -205,7 +239,13 @@ def _thinking(variant: str) -> dict:
 
 def tier1_conversation(t: dict, rec: dict, variant: str) -> Conversation:
     msgs = sft.decide_messages(rec, t["question"])
-    turn = {"role": "assistant", "content": t["completion"]}
+    if variant == "answer":
+        letter = strict_letter(t["completion"], n_options(t["question"]))
+        if letter is None:  # select() drops these; a direct call must not train on prose
+            raise TraceError(f"{t['item_id']}#{t['question']}: no strict decision letter in the completion")
+        turn = {"role": "assistant", "content": letter}
+    else:
+        turn = {"role": "assistant", "content": t["completion"]}
     if variant == "reasoning":
         if not (t["reasoning"] or "").strip():
             raise TraceError(f"{t['item_id']}#{t['question']}: a reasoning-variant trace without reasoning")
@@ -234,19 +274,21 @@ def tier2_conversation(t: dict, rec: dict, variant: str, explain_prompt: str | N
     return Conversation(t["item_id"], tuple(msgs), tools=tuple(t["tools"]), template_kwargs=_thinking(variant))
 
 
-def build(cfg: TrainConfig, explain_prompt: str | None = None, lock_path=None) -> tuple[list, dict, str]:
-    """(conversations, data report, teacher version id); raises before any model work."""
+def build(cfg: TrainConfig, explain_prompt: str | None = None, lock_path=None,
+          read_hashes: dict | None = None) -> tuple[list, dict, str]:
+    """(conversations, data report, teacher version id); raises before any model work.
+    ``read_hashes`` receives the sha256 of every file parsed (train data, traces)."""
     if cfg.technique != "distill":
         raise ConfigError(f"distill.py runs distill configs, not {cfg.technique}")
     lock = read_lock(lock_path) if lock_path else read_lock()
     teacher = lock.get("teacher_version_id")
     if not teacher:
         raise ConfigError("STUDY.lock pins no teacher_version_id")
-    recs = sft.read_records(cfg)
+    recs = sft.read_records(cfg, read_hashes)
     if cfg.tier == 1:
         recs = [r for r in recs if sft.check_tier1_record(r)]
     records = {r["id"]: r for r in recs}
-    kept, rep = select(read_traces(cfg.teacher_traces), records, cfg, teacher)
+    kept, rep = select(read_traces(cfg.teacher_traces, read_hashes), records, cfg, teacher)
     if cfg.tier == 1:
         convs = [tier1_conversation(t, records[t["item_id"]], cfg.distill_variant) for t in kept]
     else:
@@ -272,10 +314,11 @@ def main(argv=None, **inject) -> int:
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
     explain = Path(a.explain_prompt).read_text(encoding="utf-8") if a.explain_prompt else None
-    data, rep, teacher = build(cfg, explain)
+    hashes: dict = {}
+    data, rep, teacher = build(cfg, explain, read_hashes=hashes)
     import loop
     res = loop.run(cfg, a.out, data, run_id=a.run_id, prompt_text=prompt_text(cfg, explain),
-                   teacher_version_id=teacher, data_report=rep, **inject)
+                   teacher_version_id=teacher, data_report=rep, read_hashes=hashes, **inject)
     print(f"{rep['kept']} of {rep['traces']} traces kept; {res.steps} steps, stopped by {res.stopped_by}; "
           f"manifest {res.manifest_path}")
     return 0

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -97,9 +99,16 @@ class TestRun(unittest.TestCase):
     def model(self):
         return tiny([SYSTEM, USER, "A B C"])
 
+    def hashes(self):
+        return {L.hash_key(self.data): hashlib.sha256(Path(self.data).read_bytes()).hexdigest()}
+
+    def run_(self, cfg, out, convs=None, **kw):
+        kw.setdefault("read_hashes", self.hashes())
+        return L.run(cfg, self.root / out, self.convs if convs is None else convs, **kw)
+
     def test_five_steps_finite_loss_adapter_and_manifest(self):
         m, t = self.model()
-        res = L.run(self.cfg(), self.root / "run", self.convs, model=m, tokenizer=t)
+        res = self.run_(self.cfg(), "run", model=m, tokenizer=t)
         self.assertEqual((res.steps, res.stopped_by), (5, "max_steps"))
         self.assertEqual(len(res.losses), 5)
         self.assertTrue(all(math.isfinite(x) for x in res.losses))
@@ -113,7 +122,7 @@ class TestRun(unittest.TestCase):
         log = [json.loads(x) for x in (self.root / "run" / L.TRAIN_LOG).read_text().splitlines()]
         self.assertEqual([r["step"] for r in log], [1, 2, 3, 4, 5])
         with self.assertRaises(FileExistsError):  # never overwrite a run
-            L.run(self.cfg(), self.root / "run", self.convs, model=m, tokenizer=t)
+            self.run_(self.cfg(), "run", model=m, tokenizer=t)
 
     def test_cap_stops_the_run_early(self):
         clock = [0.0]
@@ -127,8 +136,8 @@ class TestRun(unittest.TestCase):
             return step
 
         m, t = self.model()
-        res = L.run(self.cfg(max_steps=50), self.root / "run", self.convs, model=m, tokenizer=t,
-                    make_step=make_step, clock=lambda: clock[0])
+        res = self.run_(self.cfg(max_steps=50), "run", model=m, tokenizer=t, make_step=make_step,
+                        clock=lambda: clock[0])
         self.assertEqual((res.steps, res.stopped_by), (2, "cap"))  # a third step would pass 1.0 GPU-h
         man = json.loads(res.manifest_path.read_text())
         self.assertEqual(man["training"]["stopped_by"], "cap")
@@ -143,7 +152,7 @@ class TestRun(unittest.TestCase):
 
         m, t = self.model()
         with self.assertRaises(RuntimeError):
-            L.run(self.cfg(), self.root / "run", self.convs, model=m, tokenizer=t, make_step=make_step)
+            self.run_(self.cfg(), "run", model=m, tokenizer=t, make_step=make_step)
         man = json.loads((self.root / "run" / "manifest.json").read_text())
         self.assertEqual(man["status"], "failed")
         self.assertFalse((self.root / "run" / L.ADAPTER_DIR).exists())
@@ -151,13 +160,97 @@ class TestRun(unittest.TestCase):
     def test_refusals_before_model_work(self):
         m, t = self.model()
         with self.assertRaises(ValueError):
-            L.run(self.cfg(n_gpus=2), self.root / "a", self.convs, model=m, tokenizer=t)
+            self.run_(self.cfg(n_gpus=2), "a", model=m, tokenizer=t)
         with self.assertRaises(ValueError):
-            L.run(self.cfg(), self.root / "b", self.convs, model=m)
+            self.run_(self.cfg(), "b", model=m)
         with self.assertRaises(ValueError):
-            L.run(self.cfg(), self.root / "c", [], model=m, tokenizer=t)
+            self.run_(self.cfg(), "c", [], model=m, tokenizer=t)
         for d in ("a", "b", "c"):
             self.assertFalse((self.root / d / "manifest.json").exists())
+
+
+    # --- review round 1 -----------------------------------------------------------
+
+    def clocked(self, setup_h, step_h, clock):
+        def make_step(model, tok, data, cfg):
+            clock[0] += setup_h * 3600  # model load, LoRA wrap and encoding before the first step
+            inner = L.supervised_step(model, tok, data, cfg)
+
+            def step(n):
+                clock[0] += step_h * 3600
+                return inner(n)
+            return step
+        return make_step
+
+    def test_setup_is_charged_against_the_cap(self):
+        clock = [0.0]
+        m, t = self.model()
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            res = self.run_(self.cfg(max_steps=50), "run", model=m, tokenizer=t,
+                            make_step=self.clocked(0.9, 0.3, clock), clock=lambda: clock[0])
+        man = json.loads(res.manifest_path.read_text())
+        # 0.9 h of setup leaves room for one step (the first step's length is unknown), which overruns
+        self.assertEqual((res.steps, res.stopped_by), (1, "cap"))
+        self.assertAlmostEqual(man["gpu_hours"], 1.2)
+        self.assertTrue(man["budget"]["overran"])
+
+    def test_setup_past_the_cap_leaves_zero_steps(self):
+        clock = [0.0]
+        m, t = self.model()
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            res = self.run_(self.cfg(max_steps=50), "run", model=m, tokenizer=t,
+                            make_step=self.clocked(1.1, 0.3, clock), clock=lambda: clock[0])
+        man = json.loads(res.manifest_path.read_text())
+        self.assertEqual((res.steps, res.stopped_by, man["training"]["steps"]), (0, "cap", 0))
+        self.assertAlmostEqual(man["gpu_hours"], 1.1)
+        self.assertTrue(man["budget"]["overran"])
+
+    def test_failed_run_records_the_steps_it_completed(self):
+        def make_step(model, tok, data, cfg):
+            inner = L.supervised_step(model, tok, data, cfg)
+
+            def step(n):
+                if n == 4:
+                    raise RuntimeError("out of memory at step 4")
+                return inner(n)
+            return step
+
+        m, t = self.model()
+        with self.assertRaises(RuntimeError):
+            self.run_(self.cfg(), "run", model=m, tokenizer=t, make_step=make_step)
+        man = json.loads((self.root / "run" / "manifest.json").read_text())
+        log = (self.root / "run" / L.TRAIN_LOG).read_text().splitlines()
+        self.assertEqual((man["status"], man["training"]["steps"], len(log)), ("failed", 3, 3))
+
+    def test_manifest_records_the_hash_of_the_bytes_read(self):
+        read = self.hashes()
+
+        def make_step(model, tok, data, cfg):
+            inner = L.supervised_step(model, tok, data, cfg)
+
+            def step(n):
+                if n == 1:
+                    Path(self.data).write_text('{"id": "SWAPPED"}\n', encoding="utf-8")
+                return inner(n)
+            return step
+
+        m, t = self.model()
+        with self.assertWarns(RuntimeWarning):
+            res = self.run_(self.cfg(), "run", model=m, tokenizer=t, make_step=make_step, read_hashes=read)
+        man = json.loads(res.manifest_path.read_text())
+        (row,) = man["datasets"]
+        self.assertEqual(row["sha256"], read[L.hash_key(self.data)])
+        self.assertEqual(row["sha256_at_manifest"], hashlib.sha256(Path(self.data).read_bytes()).hexdigest())
+        self.assertEqual(man["datasets_changed_since_read"], [L.hash_key(self.data)])
+
+    def test_read_hashes_must_cover_the_datasets(self):
+        m, t = self.model()
+        with self.assertRaises(ValueError):
+            self.run_(self.cfg(), "run", model=m, tokenizer=t, read_hashes={})
+        with self.assertRaises(TypeError):  # required: a run always says what it read
+            L.run(self.cfg(), self.root / "run2", self.convs, model=m, tokenizer=t)
 
 
 if __name__ == "__main__":

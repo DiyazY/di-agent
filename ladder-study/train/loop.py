@@ -33,6 +33,7 @@ device (``n_gpus`` > 1 is refused, there is no data-parallel launcher yet).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -152,6 +153,18 @@ def encode(tokenizer, conv: Conversation) -> Example:
     return Example(conv.item_id, tuple(ids), tuple(labels))
 
 
+def hash_read(path: str | os.PathLike) -> tuple[bytes, str]:
+    """The file's bytes and their sha256, read once: parse the bytes returned, record
+    the hash returned, so the manifest names exactly what was trained on."""
+    raw = Path(path).read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def hash_key(path: str | os.PathLike) -> str:
+    """How ``read_hashes`` is keyed: the resolved path, as track records datasets."""
+    return str(Path(path).expanduser().resolve())
+
+
 def batch_order(n: int, batch: int, seed: int):
     """Endless index batches: each epoch a permutation fixed by (seed, epoch); a batch
     may span an epoch boundary. Deterministic for a seed."""
@@ -256,11 +269,20 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
         make_step: Callable = supervised_step, model=None, tokenizer=None,
         clock: Callable[[], float] = time.monotonic, run_id: Optional[str] = None,
         prompt_text: Optional[str] = None, teacher_version_id: Optional[str] = None,
-        repo_dir: Optional[str | os.PathLike] = None, data_report: Optional[dict] = None) -> RunResult:
+        repo_dir: Optional[str | os.PathLike] = None, data_report: Optional[dict] = None,
+        read_hashes: dict) -> RunResult:
     """Train one arm. ``data`` is what ``make_step`` consumes (conversations for
     ``supervised_step``). ``model`` and ``tokenizer`` are injected together or not at
     all (then the pinned student is loaded). ``out_dir`` must not hold a run already.
-    ``data_report`` (what was kept or dropped building ``data``) goes into the manifest."""
+    ``data_report`` (what was kept or dropped building ``data``) goes into the manifest.
+    ``read_hashes`` maps every dataset file (train data, teacher traces) to the sha256 of
+    the bytes that were parsed into ``data`` (``hash_read``); the manifest records those
+    and flags any file whose bytes changed since (``manifest.build_manifest``).
+
+    The budget clock starts here, before the student is loaded, wrapped and the data
+    encoded: GPU-hours are wall time while the run holds its GPUs, busy or not, so setup
+    counts against the cap (a setup that already passes it leaves zero steps, recorded as
+    an overrun)."""
     require_torch()
     if (model is None) != (tokenizer is None):
         raise ValueError("inject model and tokenizer together, or neither")
@@ -274,10 +296,11 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     out.mkdir(parents=True, exist_ok=True)
     run_id = run_id or default_run_id(cfg)
     started = _now_iso()
-    seed_everything(cfg.seed)
     budget = GpuBudget.from_config(cfg, clock=clock)
+    budget.start()
+    seed_everything(cfg.seed)
     losses: list[float] = []
-    status, steps, stopped_by = "failed", 0, "error"
+    status, stopped_by = "failed", "error"
     try:
         if model is None:
             model, tokenizer = load_student(cfg)
@@ -291,15 +314,18 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
                 losses.append(loss)
                 log.write(json.dumps({"step": n, "loss": loss}) + "\n")
                 log.flush()
-            steps, stopped_by = run_steps(logged, budget, cfg.max_steps)
+            done, stopped_by = run_steps(logged, budget, cfg.max_steps)
+        if done != len(losses):
+            raise RuntimeError(f"run_steps counted {done} steps, {len(losses)} were logged")
         model.save_pretrained(out / ADAPTER_DIR)
         status = "finished"
     finally:
-        budget.start()  # a run that failed before its first step still gets a (zero) ledger
+        steps = len(losses)  # steps completed, as train_log.jsonl lists them, whether or not the run failed
         budget.charge()
         kw = {} if repo_dir is None else {"repo_dir": repo_dir}
         m = MF.build_manifest(cfg, run_id=run_id, budget=budget, started_at=started, ended_at=_now_iso(),
-                              status=status, prompt_text=prompt_text, teacher_version_id=teacher_version_id, **kw)
+                              status=status, prompt_text=prompt_text, teacher_version_id=teacher_version_id,
+                              read_hashes=read_hashes, **kw)
         m["training"] = {"steps": steps, "stopped_by": stopped_by, "final_loss": losses[-1] if losses else None,
                          "lora_targets": LORA_TARGETS, "lora_dropout": LORA_DROPOUT, "optimizer": "AdamW",
                          "lr_schedule": "constant", "n_examples": len(data)}

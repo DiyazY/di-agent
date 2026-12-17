@@ -20,17 +20,16 @@ is rendered with ``enable_thinking=False``. Records tier 0 settles (``tier0.sett
 never reach tier 1 and are skipped; a composition label that tier 0 did not settle, a
 renderer other than ``text-v2`` and a record of a held-out family are refused.
 
-Tier 2 is refused (``GoldTrajectoryUnavailable``): a tier-2 task record carries the
-gold *decision* (``label`` / ``label_reverse``, or ``explain_truth``) and what the
-answer must cite (``gate_require``), but no tool-call sequence, no tool responses
-(those come from the Go ``labelgen tools`` server on the snapshot) and no analysis
-text, so a gold trajectory cannot be built from the record without inventing one. See
-``train/README.md``.
+Tier 2 is refused (``GoldTrajectoryUnavailable``): the plan's Task 1.5 tier-2 gold
+tool-call trajectories are to be derived from snapshots, and the derivation policy
+(which tool calls, the responses ``labelgen tools`` gives on the snapshot, the answer
+text) is not fixed yet -- open decision D-19. See ``train/README.md``.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -45,7 +44,7 @@ import common  # noqa: E402  (pilot: the held-out record guard; puts eval/ and g
 import metrics as M  # noqa: E402
 import prompts as P  # noqa: E402
 from config import ConfigError, TrainConfig, load_config  # noqa: E402
-from loop import Conversation  # noqa: E402  (torch-free; torch is imported only to train)
+from loop import Conversation, hash_key, hash_read  # noqa: E402  (torch-free; torch is imported only to train)
 
 RENDERER = "text-v2"
 DECIDE_TEMPLATE_KWARGS = {"enable_thinking": False}
@@ -55,10 +54,9 @@ class GoldTrajectoryUnavailable(ConfigError):
     """Tier-2 SFT needs gold tool-call trajectories the task records do not hold."""
 
 
-TIER2_REFUSAL = ("tier-2 SFT needs gold tool-call trajectories, and a tier-2 task record holds only the gold decision "
-                 "(label / explain_truth) and the elements to cite (gate_require): no tool calls, no tool responses "
-                 "(those come from labelgen tools on the snapshot) and no analysis text. A gold trajectory cannot be "
-                 "built without inventing one; see train/README.md")
+TIER2_REFUSAL = ("tier-2 SFT is not built: the plan's Task 1.5 tier-2 gold tool-call trajectories are to be derived "
+                 "from snapshots, and the derivation policy (which tool calls, their labelgen-tools responses on the "
+                 "snapshot, the answer text) is not fixed -- open decision D-19; see train/README.md")
 
 
 def action_letter(rec: dict) -> str:
@@ -114,23 +112,42 @@ def tier1_conversations(records: list[dict]):
     return out
 
 
-def read_records(cfg: TrainConfig) -> list[dict]:
+def parse_jsonl(raw: bytes, path: str, check=common.check_record) -> list[dict]:
+    """``common.read_jsonl`` over bytes already read (and hashed): blank lines skipped,
+    every record through ``check`` (default: refuses real records and held-out families)."""
+    out = []
+    for line in raw.decode("utf-8").splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            if check:
+                check(rec, path)
+            out.append(rec)
+    return out
+
+
+def read_records(cfg: TrainConfig, read_hashes: dict | None = None) -> list[dict]:
+    """The records of the config's train files, each file read once; the sha256 of the
+    bytes parsed goes into ``read_hashes`` (for the manifest)."""
     recs = []
     for path in cfg.train_data:
-        recs += common.read_jsonl(path)  # refuses real records and held-out families
+        raw, sha = hash_read(path)
+        recs += parse_jsonl(raw, path)
+        if read_hashes is not None:
+            read_hashes[hash_key(path)] = sha
     ids = [r["id"] for r in recs]
     if len(set(ids)) != len(ids):
         raise ValueError("duplicate record ids across train_data")
     return recs
 
 
-def build(cfg: TrainConfig):
-    """The conversations an SFT config trains on; raises before any model work."""
+def build(cfg: TrainConfig, read_hashes: dict | None = None):
+    """The conversations an SFT config trains on; raises before any model work.
+    ``read_hashes`` receives the sha256 of every file parsed."""
     if cfg.technique != "sft":
         raise ConfigError(f"sft.py runs sft configs, not {cfg.technique}")
     if cfg.tier == 2:
         raise GoldTrajectoryUnavailable(TIER2_REFUSAL)
-    return tier1_conversations(read_records(cfg))
+    return tier1_conversations(read_records(cfg, read_hashes))
 
 
 def prompt_text() -> str:
@@ -146,9 +163,10 @@ def main(argv=None, **inject) -> int:
     ap.add_argument("--run-id")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
-    data = build(cfg)
+    hashes: dict = {}
+    data = build(cfg, hashes)
     import loop
-    res = loop.run(cfg, a.out, data, run_id=a.run_id, prompt_text=prompt_text(), **inject)
+    res = loop.run(cfg, a.out, data, run_id=a.run_id, prompt_text=prompt_text(), read_hashes=hashes, **inject)
     print(f"{res.steps} steps, stopped by {res.stopped_by}; manifest {res.manifest_path}")
     return 0
 
