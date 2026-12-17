@@ -514,7 +514,7 @@ class TestValidate(unittest.TestCase):
         self.assertEqual(report["pods"][0]["containers"][0]["reason"], "Completed")
 
         report = V.check_system_pods({"items": [pod("old-restart", restarts=1)]}, now)
-        self.assertEqual(report["reasons"], [])
+        self.assertIn("restarted at an unknown time", " ".join(report["reasons"]))  # long-running pod too
         recent_start = (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
         status_started = pod("status-start", start_time=old_start)
         status_started["status"]["startTime"] = recent_start
@@ -527,7 +527,7 @@ class TestValidate(unittest.TestCase):
         report = V.check_system_pods(
             {"items": [pod("unknown-restart", restarts=1, start_time=recent_start)]}, now)
         self.assertIn("started within the last 5 minutes", " ".join(report["reasons"]))
-        self.assertIn("restart time is unknown", " ".join(report["reasons"]))
+        self.assertIn("restarted at an unknown time", " ".join(report["reasons"]))
 
         payload = {"items": [pod("coredns")]}
         result = subprocess.run([sys.executable, os.path.join(HERE, "validate.py"), "--check-system-pods"],

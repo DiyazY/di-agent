@@ -224,8 +224,9 @@ def check_system_pods(payload, now=None):
             elif age <= 300:
                 recent_start = True
                 reasons.append(f"kube-system pod {name} started within the last 5 minutes")
-        if pod.get("restart_time_unknown") and recent_start:
-            reasons.append(f"kube-system pod {name} restart time is unknown for a recently started pod")
+        if pod.get("restart_time_unknown"):
+            # a restart that cannot be timed may have been recent: refuse (recreate the pod to reset its count)
+            reasons.append(f"kube-system pod {name} restarted at an unknown time (no lastState.terminated.finishedAt)")
         if "last_restart_at" in pod:
             age = (now - _utc_timestamp(pod["last_restart_at"],
                                         f"kube-system pod {name} last restart time")).total_seconds()
