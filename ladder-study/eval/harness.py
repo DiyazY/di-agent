@@ -33,19 +33,20 @@ majority-class baseline a constant answer per task type would score, and a
 fixed-weight pooled figure (``TIER2_POOL_WEIGHTS``) that does not move with the task
 mix. Violations are never written to the outputs: they must not reach a model.
 
-Held-out rule (plan, Task 0.11): until pre-registration no model is evaluated on
-the ``saturation`` or ``twin`` families or on the real set. The harness refuses,
-with a hard error, any dataset file under a path component starting with
-``real`` or any record with ``source == "real"``, and any evaluated item whose
-family is held out -- unless ``--allow-heldout`` is passed.
+Held-out rule (plan, Task 0.11): ``saturation`` and ``twin`` families require
+``--allow-heldout``. Real data additionally requires its candidates file to match
+``real_set_candidates_sha256`` in ``ladder-study/STUDY.lock``; ``--allow-heldout``
+alone cannot unlock it.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -91,9 +92,133 @@ def read_jsonl(path: str) -> list[dict]:
     return out
 
 
+def _read_jsonl_bytes(path: str) -> bytes:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as exc:
+        raise DataError(f"cannot read {path}: {exc}") from exc
+
+
+def _parse_jsonl_bytes(path: str, data: bytes) -> list[dict]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DataError(f"{path}: not UTF-8: {exc}") from exc
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise DataError(f"{path}:{n}: not JSON: {exc}") from exc
+    return out
+
+
 def is_real_file(path: str) -> bool:
     parts = list(Path(path).parts) + list(Path(path).resolve().parts)
     return any(p.lower().startswith("real") for p in parts)
+
+
+def default_study_lock() -> str:
+    return str(Path(__file__).resolve().parents[1] / "STUDY.lock")
+
+
+def _is_candidates_file(path: str) -> bool:
+    return Path(path).name == "candidates.jsonl"
+
+
+_REAL_SESSION_ID = re.compile(r"^[sr][0-9]{2}-")
+# Set by load_dataset on real records it verified against the frozen candidates. A private object, so neither a
+# JSONL file nor a caller writing `True` can mark a record verified.
+_VERIFIED = object()
+
+
+def _is_real_record(rec: dict) -> bool:
+    source, family, session = rec.get("source"), rec.get("family"), rec.get("session")
+    return (isinstance(source, str) and source.casefold() == "real"
+            or isinstance(family, str) and family.casefold() == "real"
+            or isinstance(session, str) and _REAL_SESSION_ID.match(session) is not None
+            or any(isinstance(rec.get(k), str) and _REAL_SESSION_ID.match(rec[k]) is not None
+                   for k in ("id", "item_id", "scenario", "candidate_id"))
+            or bool(rec.get("_file")) and is_real_file(rec["_file"]))
+
+
+def _require_verified_real_record(rec: dict) -> None:
+    if _is_real_record(rec) and rec.get("_frozen_verified") is not _VERIFIED:
+        rid = rec.get("id", rec.get("item_id", "<unknown>"))
+        raise HeldOutError(f"real record {rid} has not been verified against the frozen candidates")
+
+
+def _frozen_candidates_hash() -> str:
+    lock_path = default_study_lock()
+    key = "real_set_candidates_sha256:"
+    pattern = re.compile(r"^\s*real_set_candidates_sha256:\s*([0-9a-fA-F]{64})\s*$")
+    values = []
+    try:
+        with open(lock_path, encoding="utf-8") as lock:
+            for line in lock:
+                if line.lstrip().startswith(key):
+                    match = pattern.fullmatch(line.rstrip("\n"))
+                    if not match:
+                        raise HeldOutError(
+                            f"real set is not frozen (invalid real_set_candidates_sha256 in {lock_path})")
+                    values.append(match.group(1).lower())
+    except OSError as exc:
+        raise HeldOutError(
+            f"real set is not frozen (no real_set_candidates_sha256 in {lock_path})") from exc
+    if not values:
+        raise HeldOutError(f"real set is not frozen (no real_set_candidates_sha256 in {lock_path})")
+    if len(set(values)) != 1:
+        raise HeldOutError(f"real set is not frozen (ambiguous real_set_candidates_sha256 in {lock_path})")
+    return values[0]
+
+
+def _verify_frozen_bytes(path: str, data: bytes) -> None:
+    if not _is_candidates_file(path):
+        raise HeldOutError(f"real-set file {path} is not candidates.jsonl; use --real-candidates <path>")
+    expected = _frozen_candidates_hash()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise HeldOutError(f"real-set file {path} does not match the frozen hash")
+
+
+def _load_frozen_candidates(path: Optional[str], kind: str = "dataset inputs") -> list[dict]:
+    if not path:
+        if kind == "predictions":
+            raise HeldOutError("real predictions require --real-candidates <path>")
+        raise HeldOutError(f"real-set {kind} require --real-candidates <path>")
+    if not _is_candidates_file(path):
+        raise HeldOutError(f"real-set file {path} is not candidates.jsonl; use --real-candidates <path>")
+    data = _read_jsonl_bytes(path)
+    _verify_frozen_bytes(path, data)
+    return _parse_jsonl_bytes(path, data)
+
+
+def _frozen_candidates_by_id(records: list[dict]) -> dict[str, dict]:
+    by_id = {}
+    for rec in records:
+        rid = item_key(rec)
+        if rid in by_id:
+            raise DataError(f"duplicate frozen candidate id {rid!r}")
+        by_id[rid] = rec
+    return by_id
+
+
+def _verify_real_records(records: list[dict], frozen_records: list[dict]) -> None:
+    frozen = _frozen_candidates_by_id(frozen_records)
+    for rec in records:
+        rid = item_key(rec)
+        candidate = frozen.get(rid)
+        if candidate is None:
+            raise HeldOutError(f"real record {rid} is not in the frozen candidates")
+        if (rec.get("label") != candidate.get("label")
+                or rec.get("label_reverse") != candidate.get("label_reverse")):
+            raise HeldOutError(f"real record {rid} label differs from the frozen candidates")
+        public = lambda r: {k: v for k, v in r.items() if not k.startswith("_")}
+        if public(rec) != public(candidate):
+            raise HeldOutError(f"real record {rid} differs from the frozen candidates")
 
 
 REQUIRED_FIELDS = ("id", "candidate_id", "scenario", "family", "seed", "from", "to", "undirected", "label",
@@ -120,22 +245,75 @@ def _check_record(rec: dict, path: str) -> None:
         raise DataError(f"{path}: undirected record {rec['id']!r} has no label_reverse")
 
 
-def load_dataset(paths: list[str], allow_heldout: bool = False) -> dict[str, dict]:
+def load_dataset(paths: list[str], allow_heldout: bool = False,
+                 real_candidates: Optional[str] = None) -> dict[str, dict]:
     ds: dict[str, dict] = {}
     for p in paths:
-        if is_real_file(p) and not allow_heldout:
+        path_is_real = is_real_file(p)
+        if path_is_real and not allow_heldout:
             raise HeldOutError(f"{p} is a real-set file; the real set is untouched before pre-registration "
                                "(plan Task 0.11). Pass --allow-heldout only after the freeze.")
-        for rec in read_jsonl(p):
-            if rec.get("source") == "real" and not allow_heldout:
-                raise HeldOutError(f"{p} holds real-set records (source=real); refused before pre-registration")
+        candidate_data = _read_jsonl_bytes(p) if _is_candidates_file(p) else None
+        frozen_records = None
+        if path_is_real and candidate_data is None:
+            frozen_records = _load_frozen_candidates(real_candidates)
+        if path_is_real and candidate_data is not None:
+            _verify_frozen_bytes(p, candidate_data)
+        records = _parse_jsonl_bytes(p, candidate_data) if candidate_data is not None else read_jsonl(p)
+        if path_is_real and candidate_data is not None:
+            frozen_records = records
+        real_flags = [path_is_real or _is_real_record(rec) for rec in records]
+        if any(real_flags) and not allow_heldout:
+            if path_is_real:
+                raise HeldOutError(f"{p} is a real-set file; the real set is untouched before pre-registration "
+                                   "(plan Task 0.11). Pass --allow-heldout only after the freeze.")
+            raise HeldOutError(f"{p} holds real-set records (source=real); refused before pre-registration")
+        if any(real_flags):
+            real_records = [rec for rec, is_real in zip(records, real_flags) if is_real]
+            if frozen_records is None:
+                if candidate_data is not None:
+                    _verify_frozen_bytes(p, candidate_data)
+                    frozen_records = records
+                else:
+                    frozen_records = _load_frozen_candidates(real_candidates)
+            _verify_real_records(real_records, frozen_records)
+        for rec, is_real in zip(records, real_flags):
             k = item_key(rec)
             _check_record(rec, p)
             if k in ds:
                 raise DataError(f"duplicate dataset item {k!r} ({p})")
             rec = dict(rec, _file=p)
+            if is_real:
+                rec["_frozen_verified"] = _VERIFIED
             ds[k] = rec
     return ds
+
+
+def guard_real_predictions(path: str, predictions: list[dict], allow_heldout: bool,
+                           real_candidates: Optional[str] = None) -> None:
+    path_is_real = is_real_file(path)
+    real_flags = [path_is_real or _is_real_record(pred) for pred in predictions]
+    if not path_is_real and not any(real_flags):
+        return
+    if not allow_heldout:
+        raise HeldOutError(f"{path} contains real-set predictions; refused before pre-registration")
+    frozen_records = _load_frozen_candidates(real_candidates, "predictions")
+    frozen = _frozen_candidates_by_id(frozen_records)
+    for pred, is_real in zip(predictions, real_flags):
+        if not is_real:
+            continue
+        item_id = pred.get("item_id")
+        if item_id is None:
+            raise DataError(f"real prediction in {path} has no item_id")
+        rid = str(item_id)
+        candidate = frozen.get(rid)
+        if candidate is None:
+            raise HeldOutError(f"real record {rid} is not in the frozen candidates")
+        if "label" in pred or "label_reverse" in pred:
+            if (pred.get("label") != candidate.get("label")
+                    or pred.get("label_reverse") != candidate.get("label_reverse")):
+                raise HeldOutError(f"real record {rid} label differs from the frozen candidates")
+        pred["_frozen_verified"] = _VERIFIED
 
 
 # --- scoring one item ------------------------------------------------------------
@@ -202,6 +380,7 @@ def answer_key(truth):
 
 def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str], level: str,
                require_transcript: bool = True, redact: bool = True, name_cells: Optional[dict] = None) -> dict:
+    _require_verified_real_record(rec)
     label, rev, undirected = _labels(rec)
     from_id, to_id = rec["from"], rec["to"]
     cell = NC.name_cell(from_id, to_id, undirected)
@@ -313,6 +492,7 @@ def grounded_reward(pred: dict, rec: dict, gate: Callable, snapshots: Optional[s
     """The RL reward of one tier-2 episode: 1.0 when the item is grounded-correct
     (redacted gate, transcript required by default), else 0.0. The gate's violations
     are not returned: they must never be fed back to the model."""
+    _require_verified_real_record(rec)
     row = score_item(pred, rec, gate, snapshots, "full", require_transcript=require_transcript, redact=True)
     if row["kind"] not in ("tier2", "explain"):
         raise DataError(f"{pred.get('item_id')}: not a tier-2 item")
@@ -507,6 +687,10 @@ def evaluate(dataset: dict[str, dict], predictions: list[dict], gate: Optional[C
              reweight: Optional[dict] = None, require_transcript: bool = True,
              redact: bool = True, reweight_by: str = "h1_stratum",
              name_cells: Optional[dict] = None) -> tuple[dict, list]:
+    for rec in dataset.values():
+        _require_verified_real_record(rec)
+    for pred in predictions:
+        _require_verified_real_record(pred)
     if level not in M.LEVELS:
         raise DataError(f"unknown level {level!r}")
     if reweight_by not in REWEIGHT_KEYS:
@@ -523,6 +707,8 @@ def evaluate(dataset: dict[str, dict], predictions: list[dict], gate: Optional[C
         rec = dataset.get(str(p["item_id"]))
         if rec is None:
             raise DataError(f"prediction for unknown item {p['item_id']!r}")
+        if p.get("_frozen_verified") is _VERIFIED and rec.get("_frozen_verified") is not _VERIFIED:
+            raise HeldOutError(f"real prediction {p['item_id']} does not join a verified frozen record")
         joined.append((p, rec))
     # Refuse before computing anything.
     if not allow_heldout:
@@ -582,7 +768,9 @@ def main(argv=None) -> int:
     ap.add_argument("--gate-bin", help="labelgen binary for the gate (default: $LABELGEN or labelgen on PATH)")
     ap.add_argument("--level", default="full", choices=M.LEVELS, help="autonomy level for ladder records")
     ap.add_argument("--allow-heldout", action="store_true",
-                    help="permit saturation/twin families and the real set (only after pre-registration)")
+                    help="permit saturation/twin families; real data also requires a frozen candidates hash")
+    ap.add_argument("--real-candidates",
+                    help="frozen candidates.jsonl to verify when evaluating real predictions or other real inputs")
     ap.add_argument("--reweight", help="target stratum weights, as a JSON object or a JSON file: adds overall "
                                        "metrics reweighted to that stratum mix (see SCHEMA.md)")
     ap.add_argument("--reweight-by", default="h1_stratum", choices=REWEIGHT_KEYS,
@@ -603,8 +791,12 @@ def main(argv=None) -> int:
                 cells = NC.load(a.name_cells)
             except (OSError, ValueError) as e:
                 raise DataError(f"--name-cells: {e}") from e
-        ds = load_dataset(a.dataset, a.allow_heldout)
-        summary, items = evaluate(ds, read_jsonl(a.predictions), LabelgenGate(a.gate_bin), a.snapshots,
+        ds = load_dataset(a.dataset, a.allow_heldout, a.real_candidates)
+        if is_real_file(a.predictions):
+            guard_real_predictions(a.predictions, [], a.allow_heldout, a.real_candidates)
+        predictions = read_jsonl(a.predictions)
+        guard_real_predictions(a.predictions, predictions, a.allow_heldout, a.real_candidates)
+        summary, items = evaluate(ds, predictions, LabelgenGate(a.gate_bin), a.snapshots,
                                   a.level, a.allow_heldout, reweight, a.require_transcript, a.redact,
                                   a.reweight_by, cells)
     except (HeldOutError, DataError, GateUnavailable) as e:

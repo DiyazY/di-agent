@@ -5,6 +5,7 @@ interface and the harness. Run:
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -13,6 +14,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -637,6 +639,15 @@ class TestHarness(unittest.TestCase):
                 f.write(json.dumps(r) + "\n")
         return p
 
+    def write_lock(self, candidate_path, digest=None):
+        if digest is None:
+            with open(candidate_path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+        p = os.path.join(self.root, "STUDY.lock")
+        with open(p, "w") as f:
+            f.write(f"real_set_candidates_sha256: {digest}\n")
+        return p
+
     def tier1_dataset(self, family="linear"):
         return [
             rec("s1/c1", "causal", family, scenario="s1"),
@@ -745,7 +756,18 @@ class TestHarness(unittest.TestCase):
         real = self.write("data/real/candidates.jsonl", self.tier1_dataset())
         with self.assertRaises(H.HeldOutError):
             H.load_dataset([real])
-        H.load_dataset([real], allow_heldout=True)
+        no_hash_lock = os.path.join(self.root, "no-hash.lock")
+        with open(no_hash_lock, "w") as f:
+            f.write("study: test\n")
+        hand_lock = self.write_lock(real)
+        with mock.patch.object(H, "default_study_lock", return_value=no_hash_lock):
+            with self.assertRaisesRegex(H.HeldOutError, "no real_set_candidates_sha256"):
+                H.load_dataset([real], allow_heldout=True)
+            with self.assertRaises(SystemExit) as exc:
+                H.main(["--dataset", real, "--predictions", self.write("p.jsonl", self.preds()),
+                        "--out", os.path.join(self.root, "hand-lock.json"), "--allow-heldout",
+                        "--study-lock", hand_lock])
+            self.assertEqual(exc.exception.code, 2)
         real2 = self.write("data/realset-2027/tier1/x.jsonl", self.tier1_dataset())
         with self.assertRaises(H.HeldOutError):
             H.load_dataset([real2])
@@ -753,6 +775,154 @@ class TestHarness(unittest.TestCase):
         with self.assertRaises(H.HeldOutError):
             H.load_dataset([tagged])
         H.load_dataset([self.write("data/tier1/y.jsonl", [dict(self.tier1_dataset()[0], source="sim")])])
+        candidate_file = self.write("data/real/candidates.jsonl",
+                                    [dict(r, source="real") for r in self.tier1_dataset()])  # as frozen: tagged real
+        lock = self.write_lock(candidate_file)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            tagged_ds = H.load_dataset([tagged], allow_heldout=True, real_candidates=candidate_file)
+        H.evaluate(tagged_ds, [dict(self.preds()[0], item_id="s1/c1")], allow_heldout=True)  # in the frozen file
+
+    def test_real_guard_hardening(self):
+        # An id or scenario shaped like a real session marks a record real even with every other marker removed.
+        real_by_id = dict(self.tier1_dataset()[0], id="s01-rpi4/c1", scenario="s01-rpi4", family="synthetic")
+        real_by_id.pop("source", None)
+        with self.assertRaises(H.HeldOutError):
+            H.load_dataset([self.write("data/tier1/ids.jsonl", [real_by_id])], allow_heldout=True)
+        # A caller writing _frozen_verified=True cannot unlock scoring; only load_dataset's private marker can.
+        forged = dict(self.tier1_dataset()[0], source="real", _frozen_verified=True)
+        with self.assertRaises(H.HeldOutError):
+            H.score_item(self.preds()[0], forged, None, None, "full")
+        with self.assertRaises(H.HeldOutError):
+            H.evaluate({forged["id"]: forged}, [self.preds()[0]], allow_heldout=True)
+        # After the freeze, a record with the frozen id and labels but another field changed is refused.
+        candidates = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        lock = self.write_lock(candidates)
+        changed = [dict(r) for r in self.tier1_dataset()]
+        changed[2]["from"], changed[2]["to"] = changed[2]["to"], changed[2]["from"]
+        changed_file = self.write("data/real/sessions/s.jsonl", changed)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            with self.assertRaisesRegex(H.HeldOutError, "differs from the frozen candidates"):
+                H.load_dataset([changed_file], allow_heldout=True, real_candidates=candidates)
+            ok = H.load_dataset([candidates], allow_heldout=True)
+        H.score_item(self.preds()[0], ok["s1/c1"], None, None, "full")  # verified by the load: allowed
+
+    def test_real_record_detection_and_frozen_membership(self):
+        base = self.tier1_dataset()
+        marked = [  # each record real by a different marker; the frozen file holds the same records
+            dict(base[0], source="Real"),
+            dict(base[1], family="REAL"),
+            dict(base[2], session="r01-session-a"),
+            dict(base[3], session="s12-session-b"),
+        ]
+        candidates = self.write("data/real/candidates.jsonl", marked)
+        lock = self.write_lock(candidates)
+        tagged = self.write("data/tier1/tagged-real.jsonl", marked)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([tagged], allow_heldout=True, real_candidates=candidates)
+        self.assertTrue(all(rec["_frozen_verified"] for rec in ds.values()))
+
+        unknown = self.write("data/tier1/unknown-real.jsonl", [
+            dict(rec("new/item", "causal", source="real"))
+        ])
+        changed_label = self.write("data/tier1/changed-real.jsonl", [
+            dict(base[0], source="real", label="spurious")
+        ])
+        changed_reverse = self.write("data/tier1/changed-reverse.jsonl", [
+            dict(base[2], source="real", label_reverse="causal")
+        ])
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            with self.assertRaisesRegex(H.HeldOutError, "real record new/item is not in the frozen candidates"):
+                H.load_dataset([unknown], allow_heldout=True, real_candidates=candidates)
+            with self.assertRaisesRegex(H.HeldOutError, "real record s1/c1 label differs"):
+                H.load_dataset([changed_label], allow_heldout=True, real_candidates=candidates)
+            with self.assertRaisesRegex(H.HeldOutError, "real record s2/c3 label differs"):
+                H.load_dataset([changed_reverse], allow_heldout=True, real_candidates=candidates)
+
+    def test_real_library_entry_points_require_verified_records(self):
+        rec_real = rec("s1/c1", "causal", source="real")
+        pred = dict(self.preds()[0], item_id="s1/c1")
+        with self.assertRaisesRegex(H.HeldOutError, "not been verified"):
+            H.score_item(pred, rec_real, None, None, "full")
+        with self.assertRaisesRegex(H.HeldOutError, "not been verified"):
+            H.grounded_reward(pred, rec_real, G.FakeGate())
+        with self.assertRaisesRegex(H.HeldOutError, "not been verified"):
+            H.evaluate({"s1/c1": rec_real}, [pred], allow_heldout=True)
+
+    def test_real_set_requires_matching_frozen_hash(self):
+        real = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        wrong_lock = self.write_lock(real, "0" * 64)
+        refused_out = os.path.join(self.root, "mismatch.json")
+        pr = self.write("p.jsonl", self.preds())
+        with mock.patch.object(H, "default_study_lock", return_value=wrong_lock):
+            with self.assertRaisesRegex(H.HeldOutError, "does not match the frozen hash"):
+                H.load_dataset([real], allow_heldout=True)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(H.main(["--dataset", real, "--predictions", pr, "--out", refused_out,
+                                         "--allow-heldout"]), 2)
+        self.assertFalse(os.path.exists(refused_out))
+
+        lock = self.write_lock(real)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([real], allow_heldout=True)
+        out = os.path.join(self.root, "out.json")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            self.assertEqual(H.main(["--dataset", real, "--predictions", pr, "--out", out,
+                                     "--allow-heldout"]), 0)
+        self.assertTrue(os.path.exists(out))
+        self.assertEqual(set(ds), {r["id"] for r in self.tier1_dataset()})
+
+    def test_real_predictions_require_frozen_candidates_argument(self):
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        real_predictions = self.write("data/real/predictions.jsonl",
+                                      [dict(p, source="real") for p in self.preds()])
+        out = os.path.join(self.root, "refused.json")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(H.main(["--dataset", ds, "--predictions", real_predictions,
+                                     "--out", out, "--allow-heldout"]), 2)
+        self.assertIn("--real-candidates", err.getvalue())
+        self.assertFalse(os.path.exists(out))
+
+        candidates = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        lock = self.write_lock(candidates)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            # real predictions scored against a simulated dataset: refused (they belong to the frozen set)
+            self.assertEqual(H.main(["--dataset", ds, "--predictions", real_predictions,
+                                     "--out", out, "--allow-heldout",
+                                     "--real-candidates", candidates]), 2)
+            self.assertFalse(os.path.exists(out))
+            # against the frozen candidates themselves: allowed
+            self.assertEqual(H.main(["--dataset", candidates, "--predictions", real_predictions,
+                                     "--out", out, "--allow-heldout",
+                                     "--real-candidates", candidates]), 0)
+        self.assertTrue(os.path.exists(out))
+
+        tagged_predictions = self.write("data/tier1/tagged-predictions.jsonl",
+                                        [dict(p, source="real") for p in self.preds()])
+        tagged_out = os.path.join(self.root, "tagged-refused.json")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(H.main(["--dataset", ds, "--predictions", tagged_predictions,
+                                     "--out", tagged_out, "--allow-heldout"]), 2)
+        self.assertIn("--real-candidates", err.getvalue())
+        self.assertFalse(os.path.exists(tagged_out))
+
+    def test_frozen_hash_parses_the_bytes_it_checked(self):
+        candidates = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        lock = self.write_lock(candidates)
+        original_read = H._read_jsonl_bytes
+
+        def read_then_replace(path):
+            data = original_read(path)
+            changed = [dict(r, label="spurious") if r["id"] == "s1/c1" else r
+                       for r in self.tier1_dataset()]
+            with open(path, "wb") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in changed).encode("utf-8"))
+            return data
+
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            with mock.patch.object(H, "_read_jsonl_bytes", side_effect=read_then_replace) as read:
+                frozen = H._load_frozen_candidates(candidates)
+        read.assert_called_once_with(candidates)
+        self.assertEqual(frozen[0]["label"], "causal")
 
     def test_join_errors(self):
         ds = H.load_dataset([self.write("data/tier1/val.jsonl", self.tier1_dataset())])

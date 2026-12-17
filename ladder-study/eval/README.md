@@ -14,6 +14,7 @@ ladder-study/.venv/bin/python ladder-study/eval/harness.py \
   --predictions runs/gbt-seed0.jsonl \
   --out results/gbt-seed0.json [--items-out results/gbt-seed0.items.jsonl] \
   [--snapshots ladder-study/data/snapshots] [--gate-bin path/to/labelgen] [--level full] [--allow-heldout] \
+  [--real-candidates ladder-study/data/real/candidates.jsonl] \
   [--reweight '{"pod_node_same": 0.4, "pod_pod_same": 0.3, ...}' | --reweight weights.json] [--reweight-by h1_stratum|stratum] \
   [--name-cells results/name_cells.json] \
   [--no-require-transcript] [--no-redact]
@@ -21,7 +22,18 @@ ladder-study/.venv/bin/python ladder-study/eval/harness.py \
 
 Metrics are reported per `(model_id, technique, seed)`, overall, per structural `h1_stratum` and per descriptive `stratum`. `--items-out` writes one scored row per item. Those rows are the input to the bootstraps in `stats.py`.
 
-**Held-out rule.** Until pre-registration (plan Task 0.11) the harness refuses, with exit code 2, any dataset file with a path component starting with `real`, any record with `source: "real"`, and any evaluated item whose family is `saturation` or `twin`. `--allow-heldout` lifts the refusal. Pass it only after the freeze.
+**Held-out rule.** Simulated `saturation` and `twin` families still require `--allow-heldout`. Real data also requires `--allow-heldout` and a matching `real_set_candidates_sha256: <64 hex>` entry in `STUDY.lock`, resolved relative to `harness.py`; there is no CLI override for the lock. A record is real when its `source` or `family` equals `real` case-insensitively, or its `session` starts with `sNN-` or `rNN-` (lowercase `s`/`r`, two digits, then a hyphen). Any path component starting with `real` intentionally requires the frozen hash even with `--allow-heldout`. Only `candidates.jsonl` can be hashed directly. When evaluating real predictions (or another real input that is not the candidates file), pass the frozen candidates file explicitly so the harness verifies that file instead. Every real dataset record must match a frozen candidate by `id`, `label`, and, when present, `label_reverse`. For example:
+
+```sh
+ladder-study/.venv/bin/python ladder-study/eval/harness.py \
+  --dataset ladder-study/data/split/tier1/val.jsonl \
+  --predictions ladder-study/data/real/predictions.jsonl \
+  --real-candidates ladder-study/data/real/candidates.jsonl \
+  --allow-heldout \
+  --out results/real-evaluation.json
+```
+
+`--allow-heldout` alone never permits access to real data; refusals use exit code 2 and occur before metrics or outputs. A person deliberately rewriting both inputs and the lock can defeat this local check; the frozen hash in `STUDY.lock` and git history are the audit trail.
 
 ## Files
 
