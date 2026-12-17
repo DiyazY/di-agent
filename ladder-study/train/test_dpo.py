@@ -1,0 +1,435 @@
+"""DPO (Task 1.7): the warm start, the samples schema, the pair rule, the loss, a run."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import math
+import random
+import shutil
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import budget as B  # noqa: E402
+import config as C  # noqa: E402
+import dpo as D  # noqa: E402
+import loop as L  # noqa: E402
+import manifest as MF  # noqa: E402
+import sft  # noqa: E402
+from test_sft import RECORDS, Fixture, t2_review, write_jsonl  # noqa: E402
+from tiny_lm import SKIP_REASON, TRAIN_STACK, corpus, tiny  # noqa: E402
+
+R = RECORDS
+SEED = 4  # Fixture.raw's seed
+TOOLS = [{"type": "function", "function": {"name": "get_property", "parameters": {"type": "object"}}}]
+OTHER = "f" * 64
+
+
+def s1(rec, question, sample, completion, outcome, adapter, seed=SEED, **kw):
+    s = {"item_id": rec["id"], "tier": 1, "question": question, "sample": sample, "completion": completion,
+         "gate_passed": None, "outcome": outcome, "source_adapter_sha256": adapter, "seed": seed}
+    s.update(kw)
+    return s
+
+
+def s2(task, sample, gate, outcome, adapter, answer="confirm", seed=SEED, **kw):
+    msgs = [{"role": "assistant", "content": "",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "get_property", "arguments": '{"id":"m1"}'}}]},
+            {"role": "tool", "content": '{"value":0.5}', "tool_call_id": "c1"},
+            {"role": "assistant", "content": '{"suggested_action":"%s"}' % answer}]
+    s = {"item_id": task["id"], "tier": 2, "sample": sample, "messages": msgs, "tools": TOOLS, "gate_passed": gate,
+         "outcome": outcome, "source_adapter_sha256": adapter, "seed": seed}
+    s.update(kw)
+    return s
+
+
+def tier1_rows(h, seed=SEED):
+    """R0 action: chosen A (+ a duplicate), rejected B, a defer dropped; R1 action: one chosen,
+    two rejected (one unpaired); R2 orientation: chosen only; R2 action: rejected only."""
+    return [s1(R[0], "action", 0, "A", "correct", h, seed), s1(R[0], "action", 1, "B", "wrong", h, seed),
+            s1(R[0], "action", 2, "A", "correct", h, seed), s1(R[0], "action", 3, "C", "undecided", h, seed),
+            s1(R[1], "action", 0, "B", "correct", h, seed), s1(R[1], "action", 1, "A", "wrong", h, seed),
+            s1(R[1], "action", 2, "A.", "wrong", h, seed),
+            s1(R[2], "orientation", 0, "B", "correct", h, seed), s1(R[2], "action", 0, "B", "wrong", h, seed)]
+
+
+class DpoFixture(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.n = 0
+
+    def fake_sft_run(self, gpu_hours=0.25, tier=1, **kw):
+        """A finished SFT run directory without torch: a real manifest, a stand-in adapter."""
+        self.n += 1
+        run = self.root / f"sft-run-{self.n}"
+        data = self.t1_path if tier == 1 else self.t2_path
+        cfg = C.make_config(self.raw(tier=tier, train_data=[data], **kw))
+        clock = [0.0]
+        b = B.GpuBudget.from_config(cfg, clock=lambda: clock[0])
+        b.start()
+        clock[0] = gpu_hours * 3600
+        b.charge()
+        m = MF.build_manifest(cfg, run_id=f"sft-{self.n}", budget=b, started_at="2026-12-17T10:00:00+00:00",
+                              ended_at="2026-12-17T10:15:00+00:00", status="finished",
+                              read_hashes={L.hash_key(data): hashlib.sha256(Path(data).read_bytes()).hexdigest()})
+        (run / L.ADAPTER_DIR).mkdir(parents=True)
+        (run / L.ADAPTER_DIR / "adapter_model.safetensors").write_bytes(b"weights %d" % self.n)
+        m["training"] = {"adapter_sha256": L.adapter_sha256(run / L.ADAPTER_DIR)}
+        MF.write_run_manifest(run, m)
+        return run, m
+
+    def edit_manifest(self, run, **fields):
+        p = run / MF.MANIFEST_NAME
+        m = json.loads(p.read_text())
+        m.update(fields)
+        p.write_text(json.dumps(m))
+
+    def samples(self, rows, name="samples.jsonl"):
+        return write_jsonl(self.root / "samples" / name, rows)
+
+    def draw(self, run, rows, tier=1, **kw):
+        m = json.loads((run / MF.MANIFEST_NAME).read_text())
+        kw.setdefault("warm_start_gpu_hours", m["gpu_hours"])
+        kw.setdefault("train_data", [self.t1_path if tier == 1 else self.t2_path])
+        return self.raw(technique="dpo", tier=tier, warm_start_adapter=str(run),
+                        preference_samples=self.samples(rows), **kw)
+
+    def dcfg(self, run, rows, **kw):
+        return C.make_config(self.draw(run, rows, **kw))
+
+    def adapter(self, run):
+        return json.loads((run / MF.MANIFEST_NAME).read_text())["training"]["adapter_sha256"]
+
+
+class TestConfig(DpoFixture):
+    def test_keys(self):
+        run, _ = self.fake_sft_run()
+        sp = self.samples([])
+        cfg = self.dcfg(run, [])
+        self.assertEqual((cfg.dpo_beta, cfg.warm_start_adapter, cfg.preference_samples), (C.DPO_BETA_DEFAULT, str(run),
+                                                                                        cfg.preference_samples))
+        self.assertEqual(self.dcfg(run, [], dpo_beta=0.5).dpo_beta, 0.5)
+        dpo = dict(technique="dpo", warm_start_gpu_hours=0.25)
+        bad = [dict(dpo, preference_samples=sp),                                       # no warm start dir
+               dict(dpo, warm_start_adapter=str(run)),                                 # no samples
+               dict(dpo, warm_start_adapter=str(self.root / "nope"), preference_samples=sp),
+               dict(dpo, warm_start_adapter=str(run), preference_samples=sp, dpo_beta=0),
+               dict(dpo, warm_start_adapter=str(run), preference_samples=self.t1_path),
+               dict(dpo, warm_start_adapter=str(run),
+                    preference_samples=write_jsonl(self.root / "val/samples.jsonl", [])),
+               dict(dpo, warm_start_adapter=str(run),
+                    preference_samples=write_jsonl(self.root / "samples/test.jsonl", [])),
+               dict(warm_start_adapter=str(run)),                                      # sft: no warm start
+               dict(technique="distill", distill_variant="answer", teacher_traces=sp, warm_start_adapter=str(run)),
+               dict(preference_samples=sp), dict(dpo_beta=0.1),                        # sft has neither
+               dict(technique="grpo", warm_start_gpu_hours=0.25),                      # grpo needs the adapter too
+               dict(technique="grpo", warm_start_gpu_hours=0.25, warm_start_adapter=str(run), preference_samples=sp),
+               dict(technique="grpo", warm_start_gpu_hours=0.25, warm_start_adapter=str(run), dpo_beta=0.1)]
+        for kw in bad:
+            with self.subTest(kw=kw), self.assertRaises(C.ConfigError):
+                C.make_config(self.raw(**kw))
+        g = C.make_config(self.raw(technique="grpo", warm_start_gpu_hours=0.25, warm_start_adapter=str(run)))
+        self.assertEqual((g.preference_samples, g.dpo_beta), (None, None))
+        self.assertEqual(MF.dataset_paths(cfg), [self.t1_path, cfg.preference_samples])
+
+
+class TestWarmStart(DpoFixture):
+    def check(self, run, rows=(), **kw):
+        cfg = self.dcfg(run, list(rows), **kw)
+        hashes = {}
+        sft.read_records(cfg, hashes)
+        return L.check_warm_start(cfg, hashes)
+
+    def test_accepted_and_recorded(self):
+        run, m = self.fake_sft_run()
+        w = self.check(run)
+        self.assertEqual(w.record(), {"run_id": "sft-1", "run_dir": str(run.resolve()), "technique": "sft",
+                                      "adapter_sha256": m["training"]["adapter_sha256"], "gpu_hours": 0.25})
+
+    def test_refusals(self):
+        cases = {
+            "distill run": dict(technique="distill"),
+            "grpo run": dict(technique="grpo"),
+            "failed run": dict(status="failed"),
+            "other student revision": dict(student_checkpoint_revision="0" * 40),
+        }
+        for name, fields in cases.items():
+            run, _ = self.fake_sft_run()
+            self.edit_manifest(run, **fields)
+            with self.subTest(name), self.assertRaises(L.WarmStartError):
+                self.check(run)
+        run, m = self.fake_sft_run()
+        for name, kw in {"other seed": dict(seed=SEED + 1), "other student": dict(student="student_1_7b"),
+                         "other lora_r": dict(lora_r=8), "other cap": dict(cap_gpu_hours=3.0),
+                         "gpu-hours mismatch": dict(warm_start_gpu_hours=0.25 + 1e-12),
+                         "gpu-hours rounded": dict(warm_start_gpu_hours=0.3)}.items():
+            with self.subTest(name), self.assertRaises(L.WarmStartError):
+                self.check(run, **kw)
+        with self.assertRaises(L.WarmStartError):  # a tier-2 DPO arm from a tier-1 SFT run
+            cfg = C.make_config(self.draw(run, [], tier=2))
+            L.check_warm_start(cfg)
+        # the adapter is not the one the run saved
+        (run / L.ADAPTER_DIR / "adapter_model.safetensors").write_bytes(b"swapped")
+        with self.assertRaises(L.WarmStartError):
+            self.check(run)
+        # trained on other train-data bytes
+        run, _ = self.fake_sft_run()
+        cfg = self.dcfg(run, [])
+        with self.assertRaises(L.WarmStartError):
+            L.check_warm_start(cfg, {L.hash_key(self.t1_path): "0" * 64})
+        # no manifest at all
+        shutil.rmtree(run / L.ADAPTER_DIR)
+        (run / MF.MANIFEST_NAME).unlink()
+        with self.assertRaises(L.WarmStartError):
+            L.check_warm_start(cfg)
+
+    def test_sft_and_distill_configs_are_not_warm_started(self):
+        with self.assertRaises(L.WarmStartError):
+            L.check_warm_start(C.make_config(self.raw()))
+
+
+class TestPairs(DpoFixture):
+    def records(self, cfg):
+        return {r["id"]: r for r in sft.read_records(cfg) if cfg.tier == 2 or sft.check_tier1_record(r)}
+
+    def tier2_run(self):
+        return self.fake_sft_run(tier=2)
+
+    def test_tier1_rule_and_counts(self):
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        cfg = self.dcfg(run, tier1_rows(h))
+        pairs, rep = D.select_pairs(tier1_rows(h), self.records(cfg), cfg, h)
+        self.assertEqual(rep, {"samples": 9, "chosen": 4, "rejected": 4, "items": 4, "items_with_pair": 2, "pairs": 2,
+                               "dropped": {"undecided": 1, "duplicate": 1, "unpaired": 3},
+                               "items_without_pair": {"no_chosen": 1, "no_rejected": 1}})
+        for c, r in pairs:
+            self.assertEqual((c["outcome"], r["outcome"]), ("correct", "wrong"))
+            self.assertEqual((c["item_id"], c["question"]), (r["item_id"], r["question"]))
+        self.assertEqual({(c["item_id"], c["completion"]) for c, _ in pairs}, {(R[0]["id"], "A"), (R[1]["id"], "B")})
+
+    def test_tier2_rule(self):
+        run, _ = self.tier2_run()
+        h = self.adapter(run)
+        tasks = [t2_review(r) for r in R[:3]]
+        self.assertEqual(D.side(s2(tasks[0], 0, True, "correct", h), 2), D.CHOSEN)
+        self.assertEqual(D.side(s2(tasks[0], 0, False, "correct", h), 2), D.REJECTED)   # gate failed, correct
+        self.assertEqual(D.side(s2(tasks[0], 0, True, "wrong", h), 2), D.REJECTED)      # gate passed, wrong
+        self.assertIsNone(D.side(s2(tasks[0], 0, True, "undecided", h), 2))             # defer: neither
+        self.assertEqual(D.side(s2(tasks[0], 0, False, "undecided", h), 2), D.REJECTED)  # the gate decides first
+        rows = [s2(tasks[0], 0, True, "correct", h, "confirm"), s2(tasks[0], 1, False, "correct", h, "confirm  "),
+                s2(tasks[0], 2, True, "wrong", h, "reject"), s2(tasks[0], 3, True, "undecided", h, "defer"),
+                s2(tasks[1], 0, False, "wrong", h, "reject")]
+        cfg = self.dcfg(run, rows, tier=2)
+        pairs, rep = D.select_pairs(rows, self.records(cfg), cfg, h)
+        self.assertEqual((rep["chosen"], rep["rejected"], rep["dropped"]["undecided"], rep["pairs"]), (1, 3, 1, 1))
+        self.assertEqual(rep["items_without_pair"], {"no_chosen": 1, "no_rejected": 0})
+        (c, r), = pairs
+        self.assertEqual(c["sample"], 0)
+        self.assertIn(r["sample"], (1, 2))
+
+    def test_deterministic_given_the_seed_not_the_line_order(self):
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        rows = tier1_rows(h)
+        cfg = self.dcfg(run, rows)
+        recs = self.records(cfg)
+        a, _ = D.select_pairs(rows, recs, cfg, h)
+        shuffled = rows[:]
+        random.Random(9).shuffle(shuffled)
+        b, _ = D.select_pairs(shuffled, recs, cfg, h)
+        self.assertEqual(a, b)
+        # R1 has two rejected completions: which one is paired is the seed's choice
+        picked = set()
+        for seed in range(12):
+            run_s, _ = self.fake_sft_run(seed=seed)
+            hs = self.adapter(run_s)
+            rows_s = tier1_rows(hs, seed)
+            cfg_s = self.dcfg(run_s, rows_s, seed=seed)
+            pairs, _ = D.select_pairs(rows_s, recs, cfg_s, hs)
+            picked.add(next(r["completion"] for c, r in pairs if c["item_id"] == R[1]["id"]))
+        self.assertEqual(picked, {"A", "A."})
+
+    def test_whole_file_refused(self):
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        good = tier1_rows(h)[:2]
+        bad = {
+            "other adapter": s1(R[0], "action", 5, "A", "correct", OTHER),
+            "other seed": s1(R[0], "action", 5, "A", "correct", h, seed=SEED + 1),
+            "unknown item": s1(dict(R[0], id="s-9999/x->y"), "action", 0, "A", "correct", h),
+            "settled item": s1(R[5], "action", 0, "A", "correct", h),
+            "tier 2 sample": s2(t2_review(R[0]), 0, True, "correct", h),
+            "tier-1 gate": s1(R[0], "action", 5, "A", "correct", h, gate_passed=True),
+            "extra key": dict(s1(R[0], "action", 5, "A", "correct", h), reward=1),
+            "bad outcome": s1(R[0], "action", 5, "A", "defer", h),
+            "claims correct, letter wrong": s1(R[0], "action", 5, "B", "correct", h),
+            "claims wrong, letter right": s1(R[0], "action", 5, "A", "wrong", h),
+            "think tag": s1(R[0], "action", 5, "<think> x </think> A", "wrong", h),
+            "orientation of a directed candidate": s1(R[0], "orientation", 0, "A", "correct", h),
+            "repeated sample": s1(R[0], "action", 0, "B", "wrong", h),
+            "negative sample": s1(R[0], "action", -1, "B", "wrong", h),
+        }
+        cfg = self.dcfg(run, good)
+        recs = self.records(cfg)
+        for name, row in bad.items():
+            with self.subTest(name), self.assertRaises(D.SampleError):
+                D.select_pairs(good + [row], recs, cfg, h)
+        with self.assertRaises(D.SampleError):  # nothing pairs
+            D.select_pairs(good[:1], recs, cfg, h)
+
+    def test_tier2_refusals(self):
+        run, _ = self.tier2_run()
+        h = self.adapter(run)
+        task = t2_review(R[0])
+        good = [s2(task, 0, True, "correct", h), s2(task, 1, True, "wrong", h, "reject")]
+        cfg = self.dcfg(run, good, tier=2)
+        recs = self.records(cfg)
+        same = s2(task, 2, False, "correct", h)  # the chosen completion again, now rejected
+        with self.assertRaises(D.SampleError):
+            D.select_pairs(good + [same], recs, cfg, h)
+        with_reasoning = s2(task, 3, True, "wrong", h, "reject")
+        with_reasoning["messages"][-1]["reasoning"] = "hidden"
+        for row in (with_reasoning, s2(task, 3, None, "wrong", h), s2(task, 3, True, "wrong", h, tools=[])):
+            with self.subTest(row=row), self.assertRaises(D.SampleError):
+                D.select_pairs(good + [row], recs, cfg, h)
+        self.assertEqual(D.select_pairs(good, recs, cfg, h)[1]["pairs"], 1)
+
+    def test_build_refuses_samples_of_another_adapter(self):
+        run, _ = self.fake_sft_run()
+        cfg = self.dcfg(run, tier1_rows(OTHER))
+        with self.assertRaises(D.SampleError):
+            D.build(cfg)
+        pairs, rep = D.build(self.dcfg(run, tier1_rows(self.adapter(run))))
+        self.assertEqual(rep["pairs"], 2)
+        self.assertEqual(pairs[0].chosen.messages[:-1], pairs[0].rejected.messages[:-1])  # one prompt
+        self.assertEqual(pairs[0].chosen.template_kwargs, {"enable_thinking": False})
+
+    def test_val_paths_refused_before_model_work(self):
+        run, _ = self.fake_sft_run()
+        val = write_jsonl(self.root / "split/tier1/val.jsonl", RECORDS)
+        cfgs = [self.draw(run, [], train_data=[val]),
+                dict(self.draw(run, []), preference_samples=write_jsonl(self.root / "test/samples.jsonl", []))]
+
+        class Untouchable:
+            def __getattr__(self, name):
+                raise AssertionError("the model was touched")
+        for raw in cfgs:
+            p = self.root / "cfg-val.json"
+            p.write_text(json.dumps(raw), encoding="utf-8")
+            with self.subTest(raw=raw), self.assertRaises(C.ConfigError):
+                D.main(["--config", str(p), "--out", str(self.root / "run")], model=Untouchable(),
+                       tokenizer=Untouchable())
+            self.assertFalse((self.root / "run").exists())
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestLoss(unittest.TestCase):
+    def test_equal_policy_and_reference_is_log2(self):
+        import torch
+        x = torch.tensor([-3.0, -1.5])
+        self.assertAlmostEqual(float(D.dpo_loss(x, x - 1, x, x - 1, 0.1)), math.log(2), places=6)
+        self.assertLess(float(D.dpo_loss(x + 1, x - 1, x, x - 1, 0.1)), math.log(2))  # chosen up: loss down
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestRun(DpoFixture):
+    EXTRA = ["A", "B", "C", "A."]
+
+    def base(self):
+        texts = corpus(sft.build(C.make_config(self.raw()))) + self.EXTRA
+        return tiny(texts)  # the same random base and tokenizer every call
+
+    def sft_run(self):
+        out = self.root / "sft"
+        model, tok = self.base()
+        with contextlib.redirect_stdout(io.StringIO()):
+            sft.main(["--config", self.config_file(), "--out", str(out)], model=model, tokenizer=tok)
+        return out
+
+    def dpo_main(self, run, out, **kw):
+        h = self.adapter(run)
+        p = self.root / f"dpo-{out}.json"
+        p.write_text(json.dumps(self.draw(run, tier1_rows(h), **kw.pop("cfg", {}))), encoding="utf-8")
+        model, tok = self.base()
+        with contextlib.redirect_stdout(io.StringIO()):
+            D.main(["--config", str(p), "--out", str(self.root / out)], model=model, tokenizer=tok, **kw)
+        return json.loads((self.root / out / MF.MANIFEST_NAME).read_text())
+
+    def test_five_steps_from_the_sft_adapter(self):
+        run = self.sft_run()
+        sft_man = json.loads((run / MF.MANIFEST_NAME).read_text())
+        seen = {}
+
+        def make_step(model, tok, data, cfg):
+            # the policy as handed to DPO carries the SFT adapter's weights, not a fresh LoRA
+            import peft
+            from safetensors.torch import load_file
+            saved = load_file(str(run / L.ADAPTER_DIR / "adapter_model.safetensors"))
+            live = peft.get_peft_model_state_dict(model)
+            seen["same"] = set(saved) == set(live) and all(torch_equal(saved[k], live[k]) for k in saved)
+            seen["nonzero_B"] = any(float(v.abs().sum()) > 0 for k, v in saved.items() if "lora_B" in k)
+            return D.dpo_step(model, tok, data, cfg)
+
+        man = self.dpo_main(run, "dpo", make_step=make_step)
+        self.assertTrue(seen["same"] and seen["nonzero_B"], seen)
+        self.assertEqual((man["status"], man["technique"], man["training"]["steps"]), ("finished", "dpo", 5))
+        losses = [json.loads(x)["loss"] for x in (self.root / "dpo" / L.TRAIN_LOG).read_text().splitlines()]
+        self.assertEqual(len(losses), 5)
+        self.assertTrue(all(math.isfinite(x) for x in losses))
+        self.assertAlmostEqual(losses[0], math.log(2), places=4)  # step 1: policy == reference
+        self.assertEqual(man["warm_start"], {"run_id": sft_man["run_id"], "run_dir": str(run.resolve()),
+                                             "technique": "sft", "adapter_sha256": sft_man["training"]["adapter_sha256"],
+                                             "gpu_hours": sft_man["gpu_hours"]})
+        self.assertEqual(man["budget"]["warm_start_gpu_hours"], sft_man["gpu_hours"])
+        self.assertEqual((man["data"]["pairs"], man["data"]["items_with_pair"], man["data"]["dropped"]),
+                         (2, 2, {"undecided": 1, "duplicate": 1, "unpaired": 3}))
+        self.assertEqual([Path(d["path"]).name for d in man["datasets"]], ["train.jsonl", "samples.jsonl"])
+        self.assertEqual({d["hashed_at"] for d in man["datasets"]}, {"read"})
+        self.assertEqual(man["training"]["adapter_sha256"], L.adapter_sha256(self.root / "dpo" / L.ADAPTER_DIR))
+        self.assertNotEqual(man["training"]["adapter_sha256"], sft_man["training"]["adapter_sha256"])
+        self.assertEqual(man["config"]["dpo_beta"], C.DPO_BETA_DEFAULT)
+
+    def test_cap_stops_the_run(self):
+        run = self.sft_run()
+        warm = json.loads((run / MF.MANIFEST_NAME).read_text())["gpu_hours"]
+        clock = [0.0]
+
+        def make_step(model, tok, data, cfg):
+            inner = D.dpo_step(model, tok, data, cfg)
+
+            def step(n):
+                clock[0] += 0.4 * 3600
+                return inner(n)
+            return step
+
+        # cap 2.0 less the warm start leaves just under 2.0: four 0.4 GPU-h steps fit, a fifth is
+        # 2.0 > 2.0 − warm and is not taken
+        man = self.dpo_main(run, "dpo-cap", make_step=make_step, clock=lambda: clock[0], cfg={"max_steps": 50})
+        self.assertEqual((man["training"]["steps"], man["training"]["stopped_by"]), (4, "cap"))
+        self.assertAlmostEqual(man["gpu_hours"], 1.6)
+        self.assertFalse(man["budget"]["overran"])
+        self.assertAlmostEqual(man["budget"]["run_cap_gpu_hours"], 2.0 - warm)
+
+    def test_run_refuses_a_bad_warm_start_before_model_work(self):
+        run = self.sft_run()
+        self.edit_manifest(run, technique="distill")
+        with self.assertRaises(L.WarmStartError):
+            self.dpo_main(run, "dpo-bad")
+        self.assertFalse((self.root / "dpo-bad").exists())
+
+
+def torch_equal(a, b) -> bool:
+    import torch
+    return torch.equal(a.cpu(), b.detach().cpu())
+
+
+if __name__ == "__main__":
+    unittest.main()

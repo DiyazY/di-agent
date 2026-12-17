@@ -9,9 +9,15 @@ is that no val/test evaluation code path is exercised, so a config names existin
 for tier 1, ``<out>/tier2/train.jsonl`` (``gen/tier2_tasks.py``) for tier 2. Anything the
 held-out guard of ``track/track.py`` flags, any path under a ``val`` or ``test``
 directory, any ``real*`` path and a file named twice are refused. DPO and GRPO must
-name their warm start's GPU-hours (> 0); SFT and distillation must not. A distillation
-config also names its variant (``answer`` | ``reasoning``) and its teacher-traces file,
-which must not sit under a val or test directory; other techniques may not name them.
+name their warm start's GPU-hours (> 0) and the run directory of that warm start
+(``warm_start_adapter``: the Task 1.5 SFT run whose adapter they continue; its manifest
+is checked by ``loop.check_warm_start`` before any model work); SFT and distillation
+must name neither. A distillation config also names its variant (``answer`` |
+``reasoning``) and its teacher-traces file, which must not sit under a val or test
+directory; other techniques may not name them. A DPO config names its preference
+samples file (``preference_samples``, schema in ``train/dpo.py``; the same path rules as
+the teacher traces) and may set ``dpo_beta`` (default ``DPO_BETA_DEFAULT``, a choice the
+plan does not fix); other techniques may not name either.
 
 A config is a JSON object with exactly the keys of ``TrainConfig``; unknown and
 duplicate keys are errors, so a typo cannot silently fall back to a default.
@@ -41,6 +47,7 @@ import track as T  # noqa: E402
 TECHNIQUES = ("sft", "distill", "dpo", "grpo")
 WARM_STARTED = ("dpo", "grpo")  # plan line 81: DPO and RL start from the SFT checkpoint
 DISTILL_VARIANTS = ("answer", "reasoning")  # plan Task 1.6: answer-only and with reasoning
+DPO_BETA_DEFAULT = 0.1  # not fixed by the plan: the common default of the DPO paper's experiments
 TIERS = (1, 2)
 STUDENT_KEYS = ("student_0_6b", "student_1_7b", "student_4b", "student_8b")
 TRAIN_FILE = "train.jsonl"
@@ -137,8 +144,9 @@ def check_train_path(path: str | os.PathLike, tier: int) -> str:
     return str(path)
 
 
-def check_traces_path(path: str | os.PathLike) -> str:
-    """Teacher traces are generated on the train split, so their file must not sit where
+def check_traces_path(path: str | os.PathLike, what: str = "teacher traces") -> str:
+    """Teacher traces (and DPO preference samples) are generated on the train split, so
+    their file must not sit where
     evaluation data sits: no held-out path (track's guard), no ``HELDOUT_DIRS`` directory
     (case-insensitive) on the path as written or resolved, no file named after one
     (``val.jsonl``, ``validation_traces.jsonl``, ``dev-1.jsonl`` …); it must be an existing file."""
@@ -149,7 +157,7 @@ def check_traces_path(path: str | os.PathLike) -> str:
         d = _heldout_dir(p)
         if d or _HELDOUT_STEM.match(p.stem.lower()):
             raise ConfigError(f"{path}: under a held-out directory ({d!r}) or named like one ({p.name!r}); "
-                              f"teacher traces are train-split data (refused: {', '.join(HELDOUT_DIRS)})")
+                              f"{what} are train-split data (refused: {', '.join(HELDOUT_DIRS)})")
     if not raw.resolve().is_file():
         raise ConfigError(f"{path}: not an existing file")
     return str(path)
@@ -191,6 +199,12 @@ class TrainConfig:
     # arm trains, and the teacher-traces JSONL it reads (schema: train/distill.py).
     distill_variant: str | None = None
     teacher_traces: str | None = None
+    # DPO and GRPO only (required there, refused elsewhere): the output directory of the
+    # Task 1.5 SFT run they continue (its manifest.json and adapter/).
+    warm_start_adapter: str | None = None
+    # DPO only: the preference samples JSONL (schema: train/dpo.py) and the DPO beta.
+    preference_samples: str | None = None
+    dpo_beta: float | None = None
     # Resolved from STUDY.lock, not read from the file.
     student_pin: Student = field(default=None, compare=False)  # type: ignore[assignment]
 
@@ -248,6 +262,26 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
             raise ConfigError("teacher_traces names a train_data file; traces are their own file")
     elif variant is not None or traces is not None:
         raise ConfigError(f"distill_variant and teacher_traces belong to distill configs, not {raw['technique']}")
+    adapter = raw.get("warm_start_adapter")
+    if raw["technique"] in WARM_STARTED:
+        if not isinstance(adapter, str) or not adapter:
+            raise ConfigError(f"{raw['technique']} continues a Task 1.5 SFT run: name its run directory in "
+                              "warm_start_adapter")
+        if not Path(adapter).is_dir():
+            raise ConfigError(f"warm_start_adapter {adapter}: not an existing run directory")
+    elif adapter is not None:
+        raise ConfigError(f"warm_start_adapter belongs to {WARM_STARTED} configs, not {raw['technique']}")
+    samples, beta = raw.get("preference_samples"), raw.get("dpo_beta")
+    if raw["technique"] == "dpo":
+        if not isinstance(samples, str) or not samples:
+            raise ConfigError("a dpo config names its preference_samples file")
+        samples = check_traces_path(samples, "preference samples")
+        st = os.stat(samples)
+        if (st.st_dev, st.st_ino) in ids:
+            raise ConfigError("preference_samples names a train_data file; samples are their own file")
+        beta = _pos(DPO_BETA_DEFAULT if beta is None else beta, "dpo_beta")
+    elif samples is not None or beta is not None:
+        raise ConfigError(f"preference_samples and dpo_beta belong to dpo configs, not {raw['technique']}")
     cap = _pos(raw["cap_gpu_hours"], "cap_gpu_hours")
     if warm >= cap:
         raise ConfigError(f"warm start ({warm} GPU-h) leaves nothing of the cap ({cap} GPU-h)")
@@ -261,6 +295,7 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
         sample_dump_every=_int(raw.get("sample_dump_every", 50), "sample_dump_every", 1),
         sample_dump_n=_int(raw.get("sample_dump_n", 20), "sample_dump_n", 1),
         distill_variant=variant, teacher_traces=traces,
+        warm_start_adapter=adapter, preference_samples=samples, dpo_beta=beta,
         student_pin=resolve_student(raw["student"], lock_path),
     )
 
