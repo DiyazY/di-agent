@@ -9,7 +9,8 @@ student, ``gpu_hours`` what the budget charged, and the held-out guard
 one the config sets (``GpuBudget.from_config``); its cap, warm start, the run's
 remaining cap and whether the run overran are recorded under a top-level ``budget``
 key (``track.validate_manifest`` allows extra fields). An overrun is recorded and warned
-about, never dropped.
+about, never dropped. A distillation run's teacher-traces file is hashed with the
+training data, and its teacher version is required (and refused for any other technique).
 """
 
 from __future__ import annotations
@@ -38,9 +39,12 @@ def build_manifest(cfg: TrainConfig, *, run_id: str, budget: GpuBudget, started_
     if got != want:
         raise ValueError(f"budget (cap, n_gpus, warm start) {got} is not the config's {want}; "
                          "build it with GpuBudget.from_config")
+    if (teacher_version_id is not None) != (cfg.technique == "distill"):
+        raise ValueError("teacher_version_id is recorded for distillation runs, and only for them")
     pin = cfg.student_pin
+    datasets = list(cfg.train_data) + ([cfg.teacher_traces] if cfg.teacher_traces else [])
     m = T.create_manifest(
-        run_id=run_id, repo_dir=repo_dir, dataset_paths=list(cfg.train_data), config=cfg.to_dict(),
+        run_id=run_id, repo_dir=repo_dir, dataset_paths=datasets, config=cfg.to_dict(),
         seed=cfg.seed, technique=cfg.technique, tier=cfg.tier, model_id=pin.repo,
         student_checkpoint_id=pin.repo, student_checkpoint_revision=pin.revision,
         wall_time_seconds=budget.wall_seconds, gpu_hours=budget.elapsed_gpu_hours,

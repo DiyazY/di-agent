@@ -9,7 +9,9 @@ is that no val/test evaluation code path is exercised, so a config names existin
 for tier 1, ``<out>/tier2/train.jsonl`` (``gen/tier2_tasks.py``) for tier 2. Anything the
 held-out guard of ``track/track.py`` flags, any path under a ``val`` or ``test``
 directory, any ``real*`` path and a file named twice are refused. DPO and GRPO must
-name their warm start's GPU-hours (> 0); SFT and distillation must not.
+name their warm start's GPU-hours (> 0); SFT and distillation must not. A distillation
+config also names its variant (``answer`` | ``reasoning``) and its teacher-traces file,
+which must not sit under a val or test directory; other techniques may not name them.
 
 A config is a JSON object with exactly the keys of ``TrainConfig``; unknown and
 duplicate keys are errors, so a typo cannot silently fall back to a default.
@@ -38,6 +40,7 @@ import track as T  # noqa: E402
 
 TECHNIQUES = ("sft", "distill", "dpo", "grpo")
 WARM_STARTED = ("dpo", "grpo")  # plan line 81: DPO and RL start from the SFT checkpoint
+DISTILL_VARIANTS = ("answer", "reasoning")  # plan Task 1.6: answer-only and with reasoning
 TIERS = (1, 2)
 STUDENT_KEYS = ("student_0_6b", "student_1_7b", "student_4b", "student_8b")
 TRAIN_FILE = "train.jsonl"
@@ -123,6 +126,21 @@ def check_train_path(path: str | os.PathLike, tier: int) -> str:
     return str(path)
 
 
+def check_traces_path(path: str | os.PathLike) -> str:
+    """Teacher traces are generated on the train split, so their file must not sit where
+    evaluation data sits: no held-out path (track's guard), no ``val`` or ``test``
+    directory on the path as written or resolved; it must be an existing file."""
+    raw = Path(path)
+    if T.is_heldout_path(raw):
+        raise ConfigError(f"{path}: held-out path (real set or test split); training never reads it")
+    for p in (raw, raw.resolve()):
+        if any(part.lower() in ("val", "test") for part in p.parts[:-1]) or p.stem.lower().startswith("val"):
+            raise ConfigError(f"{path}: under a val/test directory or named val*; teacher traces are train-split data")
+    if not raw.resolve().is_file():
+        raise ConfigError(f"{path}: not an existing file")
+    return str(path)
+
+
 # --- config ------------------------------------------------------------------------
 
 def _int(x, name: str, lo: int) -> int:
@@ -155,6 +173,10 @@ class TrainConfig:
     warm_start_gpu_hours: float = 0.0
     sample_dump_every: int = 50  # plan line 252: "Every 50 steps: dump 20 samples"
     sample_dump_n: int = 20
+    # Distillation only (required there, refused elsewhere): which Task 1.6 variant this
+    # arm trains, and the teacher-traces JSONL it reads (schema: train/distill.py).
+    distill_variant: str | None = None
+    teacher_traces: str | None = None
     # Resolved from STUDY.lock, not read from the file.
     student_pin: Student = field(default=None, compare=False)  # type: ignore[assignment]
 
@@ -200,6 +222,18 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
     ids = [(st.st_dev, st.st_ino) for st in (os.stat(p) for p in paths)]  # catches hard links too
     if len(set(ids)) != len(ids):
         raise ConfigError("train_data names one file more than once")
+    variant, traces = raw.get("distill_variant"), raw.get("teacher_traces")
+    if raw["technique"] == "distill":
+        if variant not in DISTILL_VARIANTS:
+            raise ConfigError(f"distill_variant must be one of {DISTILL_VARIANTS}, got {variant!r}")
+        if not isinstance(traces, str) or not traces:
+            raise ConfigError("a distill config names its teacher_traces file")
+        traces = check_traces_path(traces)
+        st = os.stat(traces)
+        if (st.st_dev, st.st_ino) in ids:
+            raise ConfigError("teacher_traces names a train_data file; traces are their own file")
+    elif variant is not None or traces is not None:
+        raise ConfigError(f"distill_variant and teacher_traces belong to distill configs, not {raw['technique']}")
     cap = _pos(raw["cap_gpu_hours"], "cap_gpu_hours")
     if warm >= cap:
         raise ConfigError(f"warm start ({warm} GPU-h) leaves nothing of the cap ({cap} GPU-h)")
@@ -212,6 +246,7 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
         n_gpus=_int(raw.get("n_gpus", 1), "n_gpus", 1), warm_start_gpu_hours=warm,
         sample_dump_every=_int(raw.get("sample_dump_every", 50), "sample_dump_every", 1),
         sample_dump_n=_int(raw.get("sample_dump_n", 20), "sample_dump_n", 1),
+        distill_variant=variant, teacher_traces=traces,
         student_pin=resolve_student(raw["student"], lock_path),
     )
 
