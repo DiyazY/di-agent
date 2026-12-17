@@ -18,8 +18,9 @@ rater does not know and does not judge whether it passed.
 **What the rater sees per item:** the task (`review`, or the Explain `template`), the question (review: the
 candidate relationship and its two ends; Explain: the question text), `gate_require` (the elements the gate requires
 to be cited), the answer (review: decision, `from`, `analysis`; Explain: `answer` text and `value`), the citations, and
-a summary of the tool calls. The rater does not see the arm, the model, the gold answer, the gate result or whether
-the answer is correct.
+the episode's tool calls in full (tool, arguments, response). The rater does not see the arm, the model, the gold answer, the gate result or whether
+the answer is correct. Some of that can be inferred (a value can be compared with a tool response; an unparseable
+answer is shown as `raw`): the rater does not check or use correctness or format, and judges citations only.
 
 **Answer text** means the review answer's `analysis`, or the Explain answer's `answer` field.
 
@@ -49,7 +50,7 @@ it, listing it, or saying it was considered or is unaffected is **not** use.
 | `review` | the candidate's two ends; any edge between them (any label) |
 | `property_value`, `property_status` | the asked property |
 | `relationship_sign`, `relationship_strength` | the asked edge and its two ends |
-| `neighbour_max_r` | the anchor candidate's two ends; the ends of every candidate that touches either anchor end (the competitors compared) |
+| `neighbour_max_r` | the anchor candidate's two ends; the ends of every candidate that touches either anchor end (the competitors compared), as the transcript's `get_candidates` responses show them; if the episode made no such call, only the anchor's ends and the property the answer names as the winner's end |
 | `subject_count` | any property citations, at most one per counted subject (the gate requires at least one numeric citation and nothing relates to a whole-map count) |
 
 **Relevant** = in the fixed relevant set, or used by the answer text. Bearing on the question alone does not make a
