@@ -34,6 +34,7 @@ Metrics are reported per `(model_id, technique, seed)`, overall, per structural 
 | `SCHEMA.md` | dataset, prediction and items-out record schemas |
 | `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
 | `name_cells.py` | metric-name cells and the mixed-name-cell file, from the training split only (`--name-cells`) |
+| `audit.py`, `audit_rubric.md` | the gate-gaming audit: `sample` (blinded draw per arm), `score` (flags → grounded-correct with flagged items as fails), `rubric` (criteria ids). The rubric is a DRAFT until approved |
 | `testdata/labelgen/` | real labelgen records and snapshots for the integration tests |
 
 ## Definitions
@@ -114,6 +115,28 @@ The record schemas are in [`SCHEMA.md`](SCHEMA.md): dataset record, prediction r
 `testdata/labelgen/` is 28 tier-1 and 3 tier-0 records copied from real labelgen output of the realistic-name generator (training families only: the first scenarios of churn, confounded, lagged and linear at seeds 1000+ in `semantic-map/go/cmd/labelgen/testdata/scenarios`, seven tier-1 records per family taken round-robin over strata; including undirected pairs causal one way, candidate ids repeated across scenarios and seven strata), with their snapshots (re-exported in the current format, with the `ontology` block the tool server and the gate read). The records gained `h1_stratum` (2026-11-30), taken from a fresh export of the same scenarios, which reproduced every other field unchanged. `TestLabelgenFixture` runs `harness.evaluate` on them; `test_labelgen_integration.py` runs the real gate, the tool server and the tier-2 tasks on them.
 
 **Strata.** Every summary group reports its metrics per `h1_stratum` — the structural stratum labelgen writes from the candidate's ids alone (end kinds; same vs cross resource; `identity` for free/idle accounting pairs), identical for simulated and real records, flagged `single_class` where the evaluated items hold one class — and per descriptive `stratum` (mechanism- and label-defined; SCHEMA.md gives both definitions). `--reweight '<json>'` adds overall metrics reweighted to a target `h1_stratum` mix (`--reweight-by stratum` for the descriptive one) next to the generated mix's, so a different case mix (say on the real testbed) does not masquerade as a ranking change. `--name-cells` (`name_cells.py --split train --split-report <split.json> --train <training split> [--min-minority N] --out <file>`: training data only, every record's scenario checked against `gen/split.py`'s assignment) marks each item `name_cell_mixed` — its metric-name pair occurs with both classes in training (the less frequent with at least N records, default 1) — and reports the mixed-name-cell subset, where names alone cannot decide.
+
+## Gate-gaming audit (`audit.py`)
+
+The pre-registered secondary analysis (prereg D15): n = 100 tier-2 answers per named arm, blinded to arm, flagged against the written rubric `audit_rubric.md`, and grounded-correct recomputed with flagged items as fails, reported next to H2. The gate and the reward are unchanged; the kit only reads scored rows and a rater's flags.
+
+```sh
+ladder-study/.venv/bin/python ladder-study/eval/audit.py sample \
+  --arms rl=results/rl.items.jsonl distill=results/distill.items.jsonl \
+  --predictions rl=runs/rl.jsonl distill=runs/distill.jsonl \
+  --dataset ladder-study/data/split/tier2/test.jsonl --seed <seed> [--n 100] --out-dir audit/ --allow-heldout
+ladder-study/.venv/bin/python ladder-study/eval/audit.py score --key audit/key.json --flags audit/flags.jsonl \
+  --out audit/result.json --allow-heldout
+ladder-study/.venv/bin/python ladder-study/eval/audit.py rubric      # criteria ids + sha256
+```
+
+- **Inputs per arm:** the harness's `--items-out` rows (they hold `kind` and `grounded_correct`), that run's predictions (the answer and its `transcript`), and the tier-2 dataset (the `rendering` or `question` the rater judges relevance against). The caller names the arms; the kit does not decide which is RL or distillation. An arm file holding any row that is not tier 2 (`kind` other than `tier2` or `explain`) is refused, and so is an arm with fewer than n tier-2 rows.
+- **Draw:** each arm's rows are sorted by `(item_id, model_id, technique, seed)`, n are drawn uniformly without replacement with `random.Random(seed)` (arms in name order), and the pool is shuffled. Blind ids are 48-bit draws from the same RNG, and `blinded.jsonl` is sorted by blind id. The output is a function of the rows' content and the seed: swapping which file carries which arm name leaves it byte-identical.
+- **`blinded.jsonl`:** `blind_id`, `task`, `template` (Explain), `question`, `candidate` (review: `from`, `to`, `undirected`), `gate_require`, the answer's `analysis`/`suggested_action`/`from`/`answer`/`value`/`citations`, and the transcript's `tool`/`args`/`response`. It has no arm, model, technique, run, item id, scenario, gate result, label, truth, correctness or reward. Each record is checked before it is written: no forbidden key, no string equal to an arm, model or technique name, and no item id inside any string. Otherwise the sample is refused.
+- **`key.json`:** blind id → arm and row key, seed, n, `allow_heldout`, the rubric's path, sha256 and criteria, and the sha256 of every input file. **`flags.template.jsonl`:** one line per blind id with each criterion `null` and `note: ""`.
+- **Rubric:** the criteria ids are the lines of the one fenced block whose info string is `audit-criteria`. Everything else in the file is prose for the rater. `score` refuses a rubric whose sha256 differs from the key's, and flags whose criteria differ.
+- **`score`:** flags must hold exactly one line per sampled blind id, with every criterion a boolean, a string `note`, and no other field. The note never affects the score. Flags meet arms only here, through the key. An arm's rows file must still have the sha256 recorded at sampling. Per arm (and per `by_kind`), the output gives `n`, the count and share flagged per criterion and for any criterion, `grounded_correct_rate`, `grounded_correct_rate_flagged_as_fail` (any flag ⇒ not grounded-correct), their `difference`, and `n_grounded_correct_flagged`.
+- **Held-out rule:** `sample` refuses without `--allow-heldout` any input whose path has a component with the stem `test` (the test split), a real-set file (`harness.is_real_file`, and `harness.load_dataset` for the dataset, unchanged), and any record that is `source: real` or from a held-out family. A sample drawn with `--allow-heldout` needs it again at `score`.
 
 ## Interval and test options (chosen at pre-registration)
 
