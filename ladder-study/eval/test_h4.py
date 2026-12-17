@@ -220,6 +220,15 @@ class TestH4Tier(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"lack target strata.*'B', 0, \['s1'\]"):
             h4.h4_tier({"A": {0: A_ROWS}, "B": {0: [r for r in B_ROWS if r["h1_stratum"] != "s1"]}},
                        real, tier=1, target=FLIP)
+        # The target must be the real mix: a real run holding a stratum the target omits
+        # (here s4, which the simulated side would weigh 0) is refused, as is a misspelt one.
+        with self.assertRaisesRegex(ValueError, "not the real h1_stratum mix.*'B' seed 0"):
+            h4.h4_tier(sim, {"A": {0: A_ROWS}, "B": {0: b}}, tier=1, target=FLIP)
+        with self.assertRaisesRegex(ValueError, "lack target strata"):
+            h4.h4_tier(sim, real, tier=1, target={"s1": 0.2, "S2": 0.8})
+        with self.assertRaisesRegex(ValueError, "`p_causal` must be a probability"):
+            h4.tier1_score(A_ROWS + [{"y_true": 1, "y_pred": 1, "p_causal": 1.7, "h1_stratum": "s1"}],
+                           metric="brier")
         res = h4.h4_tier(sim, real, tier=1, target={"s1": 0.2, "s2": 0.8})
         self.assertEqual(res.missing, [])
         self.assertEqual(res.excluded, ["s4"])

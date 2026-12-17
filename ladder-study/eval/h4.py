@@ -67,6 +67,9 @@ def tier1_score_report(rows: Rows, metric: str = "macro_f1",
     if not rows:
         raise ValueError("no tier-1 rows to score")
     _check_binary(rows, ("y_true", "y_pred"))
+    bad = [i for i, r in enumerate(rows) if not (isinstance(r["p_causal"], (int, float)) and 0.0 <= r["p_causal"] <= 1.0)]
+    if bad:
+        raise ValueError(f"`p_causal` must be a probability in [0, 1]; rows {bad[:5]} are not")
     y = [r["y_true"] for r in rows]
     if target is None:
         if metric == "macro_f1":
@@ -186,6 +189,8 @@ def h4_tier(sim: Mapping[str, BySeed], real: Mapping[str, BySeed], *, tier: int,
             sim_scores[c] = {}
             for seed, rows in sim[c].items():
                 sim_scores[c][seed], reweighting.setdefault(c, {})[seed] = tier1_score_report(rows, metric, target)
+        _check_same_mix(reweighting)
+        _check_real_matches_target(real, target)
         real_scores = {c: {seed: tier1_score(rows, metric) for seed, rows in real[c].items()} for c in configs}
     elif tier == 2:
         if target is not None:
@@ -198,7 +203,6 @@ def h4_tier(sim: Mapping[str, BySeed], real: Mapping[str, BySeed], *, tier: int,
     s_avg, r_avg = seed_averaged(sim_scores), seed_averaged(real_scores)
     exact = S.kendall_exact_test([s_avg[c] for c in configs], [r_avg[c] for c in configs])
     reports = [rep for by_seed in reweighting.values() for rep in by_seed.values()]
-    _check_same_mix(reweighting)
     return H4TierResult(
         tier=tier, metric=metric, configs=configs, sim=s_avg, real=r_avg,
         tau=exact.tau, p_value=exact.p_value, exact=exact,
@@ -219,6 +223,23 @@ def _check_same_mix(reweighting: Mapping[str, Mapping]) -> None:
     if gaps:
         raise ValueError(f"simulated runs lack target strata, so they cannot be reweighted to the real mix: "
                          f"{[(c, s, m) for c, s, m in gaps[:5]]}")
+
+
+def _check_real_matches_target(real: Mapping[str, BySeed], target: Mapping[str, float]) -> None:
+    """``target`` must be the real ``h1_stratum`` mix: every real run holds exactly
+    the target's positive strata. Otherwise rows the target omits would weigh 0 on
+    the simulated side but count on the (unweighted) real side, and a misspelt
+    stratum would drop out silently."""
+    want = {s for s, v in target.items() if v > 0}
+    for c, by_seed in real.items():
+        for seed, rows in by_seed.items():
+            missing = [i for i, r in enumerate(rows) if not r.get("h1_stratum")]
+            if missing:
+                raise ValueError(f"real run {c!r} seed {seed!r}: `h1_stratum` missing on rows {missing[:5]}")
+            have = {r["h1_stratum"] for r in rows}
+            if have != want:
+                raise ValueError(f"target is not the real h1_stratum mix: real run {c!r} seed {seed!r} holds "
+                                 f"{sorted(have)}, target's positive strata are {sorted(want)}")
 
 
 def h4_tier_verdict(tau: float, p: float, alpha: float = 0.05) -> str:
