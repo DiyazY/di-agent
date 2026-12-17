@@ -162,7 +162,10 @@ class TestConfig(unittest.TestCase):
 
     def test_duplicate_paths_refused(self):
         alias = self.root / "split/tier1/../tier1/train.jsonl"
-        for data in ([self.t1, self.t1], [self.t1, str(alias)]):
+        link = self.root / "copy/tier1/train.jsonl"
+        link.parent.mkdir(parents=True)
+        os.link(self.t1, link)
+        for data in ([self.t1, self.t1], [self.t1, str(alias)], [self.t1, str(link)]):
             with self.subTest(data=data), self.assertRaises(C.ConfigError):
                 C.make_config(self.raw(train_data=data))
 

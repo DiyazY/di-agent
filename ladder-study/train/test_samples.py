@@ -56,6 +56,12 @@ class TestSampleDumper(unittest.TestCase):
             with self.subTest(run_id=bad), self.assertRaises(ValueError):
                 S.SampleDumper(self.out, bad, seed=0)
 
+    def test_non_int_step_raises(self):
+        d = S.SampleDumper(self.out, "run-a", 0, every=1)
+        for step in (True, 1.0, "1"):
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                d.maybe_dump(step, [])
+
     def test_empty_batch_at_due_step_raises(self):
         d = S.SampleDumper(self.out, "r", seed=0)
         with self.assertRaises(ValueError):

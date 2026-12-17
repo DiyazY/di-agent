@@ -79,6 +79,8 @@ class SampleDumper:
         """At a due step, write the chosen samples and return the file; else None.
         Raises on an empty batch (nothing to inspect is a bug upstream) and when the
         step's file exists already."""
+        if isinstance(step, bool) or not isinstance(step, int):
+            raise ValueError(f"step must be an integer, got {step!r}")
         if not self.due(step):
             return None
         if not samples:

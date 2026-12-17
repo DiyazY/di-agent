@@ -197,8 +197,8 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
         raise ConfigError(f"only {WARM_STARTED} arms are warm-started (plan, Matched budget); "
                           f"{raw['technique']} has no warm start to charge")
     paths = tuple(check_train_path(p, raw["tier"]) for p in data)
-    resolved = [str(Path(p).resolve()) for p in paths]
-    if len(set(resolved)) != len(resolved):
+    ids = [(st.st_dev, st.st_ino) for st in (os.stat(p) for p in paths)]  # catches hard links too
+    if len(set(ids)) != len(ids):
         raise ConfigError("train_data names one file more than once")
     cap = _pos(raw["cap_gpu_hours"], "cap_gpu_hours")
     if warm >= cap:
