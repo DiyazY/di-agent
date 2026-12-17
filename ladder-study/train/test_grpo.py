@@ -194,6 +194,7 @@ class Tier2Fixture(unittest.TestCase):
                               ended_at="2026-12-17T10:15:00+00:00", status="finished",
                               read_hashes={L.hash_key(data): hashlib.sha256(Path(data).read_bytes()).hexdigest()})
         m["training"] = {"adapter_sha256": L.adapter_sha256(run / L.ADAPTER_DIR)}
+        m["run_dir"] = str(run.resolve())
         MF.write_run_manifest(run, m)
         return run, m
 
@@ -320,26 +321,79 @@ class TestGatePin(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fake(self, stamp: bytes, name="labelgen") -> str:
+    START = b"0w\xaf\x0c\x92t\x08\x02A\xe1\xc1\x07\xe6\xd6\x18\xe6"  # Go's modinfo sentinels
+    END = b"\xf92C1\x86\x18 r\x00\x82B\x10A\x16\xd8\xf2"
+
+    @staticmethod
+    def uvarint(n: int) -> bytes:
+        out = b""
+        while True:
+            c = n & 0x7F
+            n >>= 7
+            out += bytes([c | (0x80 if n else 0)])
+            if not n:
+                return out
+
+    def blob(self, settings, path=RO.LABELGEN_MAIN) -> bytes:
+        """A Go >= 1.18 build-info blob (header, ptr size, inline flag, version, modinfo)."""
+        mod = (f"path\t{path}\nmod\tgithub.com/DiyazY/di-agent\t(devel)\t\n"
+               + "".join(f"build\t{k}={v}\n" for k, v in settings)).encode()
+        mod = self.START + mod + self.END
+        head = b"\xff Go buildinf:" + bytes([8, 2])
+        head += b"\0" * (32 - len(head))
+        return head + self.uvarint(8) + b"go1.26.5" + self.uvarint(len(mod)) + mod
+
+    def clean(self, **over):
+        st = [("-buildmode", "exe"), ("-compiler", "gc"), ("CGO_ENABLED", "1"), ("GOARCH", "arm64"),
+              ("GOOS", "darwin"), ("GOARM64", "v8.0"), ("vcs", "git"), ("vcs.revision", self.commit),
+              ("vcs.time", "2026-12-04T07:47:37Z"), ("vcs.modified", "false")]
+        d = dict(st)
+        d.update(over)
+        return [(k, v) for k, v in d.items() if v is not None]
+
+    def fake(self, body: bytes, name="labelgen") -> str:
         p = Path(self.tmp.name) / name
-        p.write_bytes(b"\x7fELF..." + stamp + b"...")
+        p.write_bytes(b"\x7fELF...code..." + body + b"...")
         p.chmod(0o755)
         return str(p)
 
     def test_pinned_only_for_a_clean_build_of_the_commit(self):
-        ok = self.fake(b"build\tvcs.revision=" + self.commit.encode() + b"\nbuild\tvcs.modified=false\n")
-        info = RO.labelgen_info(ok)
-        self.assertEqual((info["vcs_revision"], info["vcs_modified"], info["pinned"]), (self.commit, False, True))
+        info = RO.labelgen_info(self.fake(self.blob(self.clean())))
+        self.assertEqual((info["vcs_revision"], info["vcs_modified"], info["pinned"], info["pin_problems"]),
+                         (self.commit, False, True, []))
         self.assertTrue(RO.require_pinned(info))
-        for name, stamp in {"other commit": b"build\tvcs.revision=" + b"0" * 40 + b"\nbuild\tvcs.modified=false\n",
-                            "modified": b"build\tvcs.revision=" + self.commit.encode() + b"\nbuild\tvcs.modified=true\n",
-                            "no stamp": b"", "no modified flag": b"build\tvcs.revision=" + self.commit.encode() + b"\n"}.items():
-            info = RO.labelgen_info(self.fake(stamp, name.replace(" ", "-")))
+        stamp = b"build\tvcs.revision=" + self.commit.encode() + b"\nbuild\tvcs.modified=false\n"
+        bad = {
+            "other commit": self.blob(self.clean(**{"vcs.revision": "0" * 40})),
+            "modified": self.blob(self.clean(**{"vcs.modified": "true"})),
+            "no stamp": self.blob(self.clean(vcs=None, **{"vcs.revision": None, "vcs.modified": None})),
+            "no modified flag": self.blob(self.clean(**{"vcs.modified": None})),
+            "-ldflags": self.blob(self.clean() + [("-ldflags", '"-s -w"')]),
+            "-gcflags": self.blob(self.clean() + [("-gcflags", "all=-N")]),
+            "-tags": self.blob(self.clean() + [("-tags", "evil")]),
+            "GOEXPERIMENT": self.blob(self.clean() + [("GOEXPERIMENT", "x")]),
+            "another main package": self.blob(self.clean(), path="github.com/x/evil"),
+            "stamp twice in the blob": self.blob(self.clean() + [("vcs.revision", self.commit)]),
+            "two build-info blobs": self.blob(self.clean()) + self.blob(self.clean()),
+            # the regex of round 1 accepted this: an unstamped build with the stamp lines appended
+            "stamp appended outside the blob": self.blob(self.clean(vcs=None, **{"vcs.revision": None,
+                                                                                 "vcs.modified": None})) + stamp,
+            "stamp text without any blob": stamp,
+        }
+        for name, body in bad.items():
+            info = RO.labelgen_info(self.fake(body, name.replace(" ", "-")))
             with self.subTest(name):
-                self.assertFalse(info["pinned"])
+                self.assertFalse(info["pinned"], info["pin_problems"])
                 with self.assertRaises(RO.GateNotPinned):
                     RO.require_pinned(info)
                 self.assertFalse(RO.require_pinned(info, allow_unpinned=True))  # tests only: recorded as false
+
+    def test_reads_a_real_go_binary(self):
+        info = RO.labelgen_info(labelgen_bin())  # built in a worktree: no VCS stamp, so not pinned
+        self.assertEqual(info["main_path"], RO.LABELGEN_MAIN)
+        self.assertTrue(info["go_version"].startswith("go1."))
+        self.assertIn("-buildmode=exe", info["build_settings"])
+        self.assertFalse(info["pinned"])
 
 
 # --- tier 2 against labelgen ---------------------------------------------------------------
@@ -688,6 +742,36 @@ class TestGrpoRun(Tier2Fixture):
         man = json.loads((self.root / "swap" / MF.MANIFEST_NAME).read_text())
         self.assertEqual((man["status"], man["training"]["steps"]), ("failed", 1))
         self.assertGreater(man["gpu_hours"], 0)  # the hours are charged
+
+    def test_labelgen_is_resolved_once(self):
+        """--labelgen as a symlink re-pointed mid-run: the run keeps executing the file it hashed."""
+        run, _ = self.sft_run()
+        real = self.root / "lg" / "labelgen"
+        real.parent.mkdir()
+        shutil.copy2(self.bin, real)
+        broken = self.root / "lg" / "broken"
+        broken.write_text("#!/bin/sh\nexit 3\n")
+        broken.chmod(0o755)
+        link = self.root / "lg" / "current"
+        link.symlink_to(real)
+
+        def wrap(step):
+            def repoint(n):
+                if n == 2:
+                    tmp = self.root / "lg" / "tmp-link"
+                    tmp.symlink_to(broken)
+                    os.replace(tmp, link)  # as `ln -sfn` would
+                return step(n)
+            return repoint
+
+        model, tok = self.base()
+        argv = ["--config", self.config_file(self.grpo_raw(run, max_steps=3)), "--out", str(self.root / "link"),
+                "--labelgen", str(link), "--snapshots", SNAPSHOTS, "--explain-prompt", str(self.explain)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            GR.main(argv, model=model, tokenizer=tok, wrap_step=wrap, allow_unpinned_gate=True)
+        man = json.loads((self.root / "link" / MF.MANIFEST_NAME).read_text())
+        self.assertEqual((man["status"], man["training"]["steps"]), ("finished", 3))
+        self.assertEqual(man["data"]["labelgen"]["path"], str(real.resolve()))
 
     def test_zero_steps_is_never_finished(self):
         run, _ = self.sft_run()

@@ -31,8 +31,9 @@ binary and its tool schemas are verified again before the samples are written.
 ``train/dpo.py``'s preference-samples schema, which holds every episode as the loop ran it
 (budget-exhausted episodes with the loop's "No more tool calls" turn, episodes without an
 answer, empty tier-1 completions); the one draw it cannot hold, a ``<think>`` tag in content,
-is counted, and a sampling with any such draw does not finish (``allow_drops`` is a
-test-only injected override).
+fails the sampling at that draw (so few hours are spent on it; the attempt is failed and
+charged; ``allow_drops`` is a test-only injected override). A sampling that drew no item
+(the cap spent on setup) or wrote no sample is failed too, never finished.
 
 Budget. Plan, Matched budget: the cap is per arm, so every sampling attempt is the DPO arm's
 cost. Before the clock starts the sampler appends a ``started`` event to the arm's ledger in
@@ -45,7 +46,9 @@ file (``dpo.sampling_record_path``: ``<samples>.sampling.json``) holds its GPU-h
 samples' sha256, the adapter hash, seed, tier, ``gate_pinned``, the generation settings and
 the counts. ``dpo.py`` charges the sum of the ledger's ended attempts. An attempt that died
 without its ended event (a crash, a kill) blocks the arm until its hours are recorded with
-``--record-lost-attempt <id> --gpu-hours <h>``.
+``--record-lost-attempt <id> --gpu-hours <h>`` (h > 0; refused while that attempt's pid is
+alive on its host). ``--labelgen`` is resolved once (realpath): the file hashed, verified
+and executed is the same one.
 
 Defaults the plan does not fix (unregistered; recorded in the sampling record): K = 4
 samples per prompt, temperature 1.0 (the policy's own distribution, no top-k / top-p), at
@@ -139,6 +142,7 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
     if cfg.tier == 1:
         units = [(rec, q, f"{rec['id']}#{q}") for rec, q in RO.tier1_units(recs)]
     else:
+        labelgen = os.path.realpath(labelgen)  # resolved once: every process runs the file hashed and verified
         lg = RO.labelgen_info(labelgen)
         record["gate_pinned"] = RO.require_pinned(lg, allow_unpinned_gate)
         record["labelgen"] = lg
@@ -175,6 +179,12 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
                     row = _tier1_row(policy, tokenizer, unit, question, k, seed, counts)
                 else:
                     row = _tier2_row(policy, tokenizer, unit, k, seed, labelgen, snapshots, gate, cfg, counts)
+                if row is None and not allow_drops:
+                    # fail at the first such draw: no further hours are spent on a sampling that cannot finish
+                    raise D.SampleError(f"draw {counts['drawn']} ({key}, sample {k}): {distill.THINK_TAG} in content; "
+                                        f"{counts['dropped']['think_tag']} such draw(s) of {counts['drawn']} drawn. A "
+                                        "sampling that drops draws does not finish (the dropped set would bias the "
+                                        "pairs); thinking in DPO samples is open decision D-19(ii)")
                 if row is not None:
                     row.update(source_adapter_sha256=adapter_hash, seed=cfg.seed)
                     rows.append(row)
@@ -183,10 +193,10 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
         counts["written"] = len(rows)
         if lg is not None:
             RO.verify_labelgen(lg, record["registries"])  # the gate used is the one recorded
-        dropped = sum(counts["dropped"].values())
-        if dropped and not allow_drops:
-            raise D.SampleError(f"{dropped} draws could not be written ({counts['dropped']}); a sampling that drops "
-                                "draws does not finish (the dropped set would bias the pairs)")
+        if done == 0 or not rows:
+            # like loop.run's NoStepsError: a sampling with nothing drawn is failed (hours charged), never finished
+            raise D.SampleError(f"the sampling drew {done} of {len(units)} items and wrote {len(rows)} samples "
+                                f"(stopped by {stopped_by}); it is failed, not finished")
         body = "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
         tmp = out.with_name(out.name + ".tmp")
         tmp.write_bytes(body)

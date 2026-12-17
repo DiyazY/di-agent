@@ -7,7 +7,11 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -21,7 +25,7 @@ import loop as L  # noqa: E402
 import manifest as MF  # noqa: E402
 import sample as SA  # noqa: E402
 import sft  # noqa: E402
-from test_dpo import DpoFixture, tier1_rows  # noqa: E402
+from test_dpo import DpoFixture, dead_pid, tier1_rows  # noqa: E402
 from test_grpo import SNAPSHOTS, Scripted, Tier2Fixture, Untouchable, honest_review, labelgen_bin  # noqa: E402
 from test_sft import RECORDS, write_jsonl  # noqa: E402
 from tiny_lm import SKIP_REASON, TRAIN_STACK, corpus, tiny  # noqa: E402
@@ -134,6 +138,65 @@ class TestDpoCharges(DpoFixture):
         with self.assertRaises(D.SampleError):
             D.build(cfg)
 
+    def test_record_and_ledger_must_agree(self):
+        run, _ = self.fake_sft_run()
+        raw = self.draw(run, tier1_rows(self.adapter(run)))
+        cfg = C.make_config(raw)
+        D.build(cfg)
+        led = D.ledger_path(cfg)
+        good = led.read_text()
+        for name, text in {"hours": good.replace('"gpu_hours": 0.0', '"gpu_hours": 0.5'),
+                           "attempt": good.replace('"fin"', '"other"')}.items():
+            led.write_text(text)
+            with self.subTest(name), self.assertRaises(D.SampleError):
+                D.build(cfg)
+            rec = json.loads(D.sampling_record_path(cfg.preference_samples).read_text())
+            with self.subTest(name + " (sampling_charge itself)"), self.assertRaises(D.SampleError):
+                D.sampling_charge(cfg, self.adapter(run), cfg.preference_samples,
+                                  hashlib.sha256(Path(cfg.preference_samples).read_bytes()).hexdigest(), rec)
+
+    def test_a_corrupt_ledger_line_names_the_repair(self):
+        run, _ = self.fake_sft_run()
+        raw = self.draw(run, tier1_rows(self.adapter(run)))
+        cfg = C.make_config(raw)
+        led = D.ledger_path(cfg)
+        led.write_text(led.read_text() + '{"event": "started", "attem')  # an interrupted write
+        n = len(led.read_text().splitlines())
+        for call in (lambda: D.build(cfg), lambda: D.begin_sampling(cfg, self.adapter(run), "x.jsonl")):
+            with self.assertRaises(D.SampleError) as cm:
+                call()
+            self.assertIn(f"{led}:{n}", str(cm.exception))
+            self.assertIn("repair it by hand from the sampling records", str(cm.exception))
+
+    def test_the_ledger_is_locked_around_read_check_append(self):
+        run, _ = self.fake_sft_run()
+        raw = self.draw(run, tier1_rows(self.adapter(run)))
+        cfg = C.make_config(raw)
+        D.ledger_path(cfg).unlink()
+        lock = D.ledger_path(cfg).with_name(D.LEDGER_NAME + ".lock")
+        holder = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time\n"
+                                   f"f = open({str(lock)!r}, 'a'); fcntl.flock(f, fcntl.LOCK_EX)\n"
+                                   "print('locked', flush=True); time.sleep(1.0)"], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(holder.stdout.readline().strip(), "locked")
+        t0 = time.monotonic()
+        D.begin_sampling(cfg, self.adapter(run), cfg.preference_samples)
+        waited = time.monotonic() - t0
+        holder.wait()
+        holder.stdout.close()
+        self.assertGreater(waited, 0.5)  # it waited for the other holder before reading
+        with self.assertRaises(D.SampleError):  # and a second sampler then sees the first one's started event
+            D.begin_sampling(cfg, self.adapter(run), cfg.preference_samples)
+
+    def test_a_copied_sft_run_is_refused(self):
+        run, _ = self.fake_sft_run()
+        copy = self.root / "sft-copy"
+        shutil.copytree(run, copy)
+        raw = self.draw(run, tier1_rows(self.adapter(run)))
+        with self.assertRaises(L.WarmStartError) as cm:
+            L.check_warm_start(C.make_config(dict(raw, warm_start_adapter=str(copy))))
+        self.assertIn("copied or moved", str(cm.exception))
+        L.check_warm_start(C.make_config(raw))
+
     def test_no_budget_left_refused_before_model_work(self):
         run, m = self.fake_sft_run()
         raw = self.draw(run, tier1_rows(self.adapter(run)))
@@ -202,7 +265,7 @@ class TestTier1Sampler(DpoFixture):
         self.assertGreater(rec["gpu_hours"], 0)
         ev = self.ledger_events(run)
         self.assertEqual([(e["event"], e.get("status")) for e in ev], [("started", None), ("ended", "finished")])
-        self.assertEqual(D.sampling_charge(cfg, warm.adapter_sha256, cfg.preference_samples, sha)["gpu_hours"],
+        self.assertEqual(D.sampling_charge(cfg, warm.adapter_sha256, cfg.preference_samples, sha, rec)["gpu_hours"],
                          rec["gpu_hours"])
         # a second sampling of the arm is refused, under any samples path (no best-of-N)
         raw2 = self.sample_raw(run, self.one, "t1-again.jsonl")
@@ -255,7 +318,7 @@ class TestTier1Sampler(DpoFixture):
         cfg = C.make_config(raw)
         sha = hashlib.sha256(Path(cfg.preference_samples).read_bytes()).hexdigest()
         charge = D.sampling_charge(cfg, json.loads((run / MF.MANIFEST_NAME).read_text())["training"]["adapter_sha256"],
-                                   cfg.preference_samples, sha)
+                                   cfg.preference_samples, sha, rec)
         self.assertAlmostEqual(charge["gpu_hours"], 0.8)  # the failed 0.3 and the finished 0.5
         self.assertEqual((charge["attempts"], charge["failed"]), (2, 1))
 
@@ -269,13 +332,25 @@ class TestTier1Sampler(DpoFixture):
         with self.assertRaises(D.SampleError) as cm:
             SA.draw(cfg, samples_per_prompt=1, max_new_tokens=2, model=model, tokenizer=tok)
         self.assertIn(attempt, str(cm.exception))
+        self.assertNotIn("remove", str(cm.exception))  # never advice to delete charged hours
         p = self.root / "cfg-lost.json"
         p.write_text(json.dumps(raw), encoding="utf-8")
+        lost = ["--config", str(p), "--record-lost-attempt", attempt, "--gpu-hours"]
+        with self.assertRaises(D.SampleError) as cm:  # its process (this one) is alive: not lost
+            SA.main(lost + ["0.25"])
+        self.assertIn("still running", str(cm.exception))
+        led = run / D.LEDGER_NAME
+        led.write_text(led.read_text().replace(f'"pid": {os.getpid()}', f'"pid": {dead_pid()}'))  # it died
+        for h in ("0", "-1", "nan", "inf"):
+            with self.subTest(gpu_hours=h), self.assertRaises(D.SampleError):
+                SA.main(lost + [h])
         with contextlib.redirect_stdout(io.StringIO()):
-            SA.main(["--config", str(p), "--record-lost-attempt", attempt, "--gpu-hours", "0.25"])
+            SA.main(lost + ["0.25"])
+        with self.assertRaises(D.SampleError):  # recorded once: it has an end now
+            SA.main(lost + ["0.25"])
         rec = SA.draw(cfg, samples_per_prompt=1, max_new_tokens=2, model=model, tokenizer=tok)
         sha = hashlib.sha256(Path(cfg.preference_samples).read_bytes()).hexdigest()
-        charge = D.sampling_charge(C.make_config(raw), adapter, cfg.preference_samples, sha)
+        charge = D.sampling_charge(C.make_config(raw), adapter, cfg.preference_samples, sha, rec)
         self.assertAlmostEqual(charge["gpu_hours"], 0.25 + rec["gpu_hours"])
 
     def test_a_dropped_draw_does_not_finish(self):
@@ -287,16 +362,51 @@ class TestTier1Sampler(DpoFixture):
             t = real(*a, **kw)
             return RO.Turn(t.context_ids, t.gen_ids, "<think> hm </think> A", t.gen_logprobs)
 
-        RO.tier1_turn = thinking
+        calls = []
+        real_thinking = thinking
+
+        def counted(*a, **kw):
+            calls.append(1)
+            return real_thinking(*a, **kw)
+
+        RO.tier1_turn = counted
         try:
             model, tok = self.base()
-            with self.assertRaises(D.SampleError):
-                SA.draw(C.make_config(raw, sampling=True), samples_per_prompt=2, max_new_tokens=2, model=model,
+            with self.assertRaises(D.SampleError) as cm:
+                SA.draw(C.make_config(raw, sampling=True), samples_per_prompt=5, max_new_tokens=2, model=model,
                         tokenizer=tok)
+            self.assertEqual(len(calls), 1)  # failed at the first such draw, not after the run
+            self.assertIn("1 such draw(s) of 1 drawn", str(cm.exception))
             self.assertFalse(Path(raw["preference_samples"]).exists())
             self.assertEqual(self.ledger_events(run)[-1]["status"], "failed")  # charged all the same
         finally:
             RO.tier1_turn = real
+
+    def test_nothing_drawn_is_failed(self):
+        run = self.sft_run(self.one)
+        raw = self.sample_raw(run, self.one, "t1.jsonl")
+        clock = [0.0]
+        real = SA.load_adapter
+
+        def slow_load(model, warm):
+            clock[0] += 3.0 * 3600  # loading took the whole cap: no item fits
+            return real(model, warm)
+
+        SA.load_adapter = slow_load
+        try:
+            model, tok = self.base()
+            with self.assertRaises(D.SampleError):
+                SA.draw(C.make_config(raw, sampling=True), samples_per_prompt=2, max_new_tokens=2, model=model,
+                        tokenizer=tok, clock=lambda: clock[0])
+        finally:
+            SA.load_adapter = real
+        self.assertFalse(Path(raw["preference_samples"]).exists())
+        ev = self.ledger_events(run)[-1]
+        self.assertEqual((ev["status"], ev["gpu_hours"]), ("failed", 3.0))  # charged, and the arm is not locked
+        model, tok = self.base()
+        rec = SA.draw(C.make_config(raw, sampling=True), samples_per_prompt=1, max_new_tokens=2, model=model,
+                      tokenizer=tok, allow_drops=True)
+        self.assertEqual(rec["status"], "finished")
 
     def test_cap_stops_sampling_and_dpo_is_charged(self):
         run = self.sft_run(self.t1_path)
@@ -508,6 +618,26 @@ class TestTier2Sampler(Tier2Fixture):
             "no budget turn": row3["messages"][:-2] + [row3["messages"][-1]],
             "a real tool answer past the budget": row4["messages"][:-1] + [dict(row4["messages"][-1],
                                                                                 content='{"value": 1}')],
+            # round 2: tool turns are tied to the calls they answer
+            "tool results without a call": [m for m in row3["messages"] if m["role"] != "assistant"
+                                            or not m.get("tool_calls")],
+            "one call, six results": [row4["messages"][0]] + [dict(row4["messages"][1])] * 6
+                                     + row4["messages"][12:14] + [row3["messages"][-1]],
+            "tool_calls not a list": [dict(row["messages"][0], tool_calls="rm -rf")] + row["messages"][1:],
+            "an empty tool_calls list": [dict(row["messages"][0], tool_calls=[])] + row["messages"][1:],
+            "a malformed call": [dict(row["messages"][0], tool_calls=[{"function": "get_state"}] * 2)]
+                                + row["messages"][1:],
+            "the over-budget error within the budget": [row["messages"][0], dict(row["messages"][1],
+                                                                                 content=D.OVER_BUDGET)]
+                                                       + row["messages"][2:],
+            "a free-text tool result": [row["messages"][0], dict(row["messages"][1], content="all good")]
+                                       + row["messages"][2:],
+            "a result answering another call id": [row["messages"][0], dict(row["messages"][1], tool_call_id="x")]
+                                                  + row["messages"][2:],
+            "results out of order": [row["messages"][0], row["messages"][2], row["messages"][1]]
+                                    + row["messages"][3:],
+            "ends in tool results": row["messages"][:3],
+            "an answer in the middle": [row["messages"][-1]] + row["messages"],
         }.items():
             with self.subTest(name), self.assertRaises(D.SampleError):
                 D.check_sample(dict(rows[2], messages=msgs), dcfg, h, rec, name)

@@ -9,6 +9,8 @@ import json
 import math
 import random
 import shutil
+import socket
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -56,6 +58,13 @@ def s2(task, sample, gate, outcome, adapter, answer="confirm", seed=SEED, **kw):
     return s
 
 
+def dead_pid() -> int:
+    """The pid of a process that has exited (and been reaped)."""
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
 def tier1_rows(h, seed=SEED):
     """R0 action: chosen A (+ a duplicate), rejected B, a defer dropped; R1 action: one chosen,
     two rejected (one unpaired); R2 orientation: chosen only; R2 action: rejected only."""
@@ -88,6 +97,7 @@ class DpoFixture(Fixture):
         (run / L.ADAPTER_DIR).mkdir(parents=True)
         (run / L.ADAPTER_DIR / "adapter_model.safetensors").write_bytes(b"weights %d" % self.n)
         m["training"] = {"adapter_sha256": L.adapter_sha256(run / L.ADAPTER_DIR)}
+        m["run_dir"] = str(run.resolve())
         MF.write_run_manifest(run, m)
         return run, m
 
@@ -106,7 +116,7 @@ class DpoFixture(Fixture):
         D.write_sampling_record(path, {"status": "finished", "samples_sha256": hashlib.sha256(
             Path(path).read_bytes()).hexdigest(), "source_adapter_sha256": first.get("source_adapter_sha256", ""),
             "seed": first.get("seed", SEED), "tier": tier, "gpu_hours": sampling_gpu_hours,
-            "gate_pinned": (None if tier == 1 else True) if gate_pinned == "auto" else gate_pinned})
+            "gate_pinned": (None if tier == 1 else True) if gate_pinned == "auto" else gate_pinned, "attempt": "fin"})
         return path
 
     def ledger(self, raw, gpu_hours=None, failed=(), open_attempts=0):
@@ -119,14 +129,20 @@ class DpoFixture(Fixture):
         path = cfg.preference_samples
         adapter = json.loads((Path(cfg.warm_start_adapter) / MF.MANIFEST_NAME).read_text())["training"][
             "adapter_sha256"]
+        side = D.sampling_record_path(path)
+        rec = json.loads(side.read_text())
         if gpu_hours is None:
-            gpu_hours = json.loads(D.sampling_record_path(path).read_text())["gpu_hours"]
+            gpu_hours = rec["gpu_hours"]
+        elif gpu_hours != rec["gpu_hours"]:  # the record and the ledger agree on the finished attempt
+            side.unlink()
+            D.write_sampling_record(path, dict(rec, gpu_hours=gpu_hours))
         key = D.arm_key(cfg, adapter)
         lines = []
         for i, h in enumerate(failed):
             lines += [{"event": "started", "attempt": f"failed-{i}", "arm": key},
                       {"event": "ended", "attempt": f"failed-{i}", "arm": key, "status": "failed", "gpu_hours": h}]
-        lines += [{"event": "started", "attempt": f"open-{i}", "arm": key} for i in range(open_attempts)]
+        lines += [{"event": "started", "attempt": f"open-{i}", "arm": key, "pid": dead_pid(), "host": socket.gethostname()}
+                  for i in range(open_attempts)]
         lines += [{"event": "started", "attempt": "fin", "arm": key},
                   {"event": "ended", "attempt": "fin", "arm": key, "status": "finished", "gpu_hours": gpu_hours,
                    "samples": str(Path(path).resolve()),

@@ -242,8 +242,65 @@ def tier1_outcome(rec: dict, question: str, completion: str) -> str:
 
 # --- tier 2 ------------------------------------------------------------------------------
 
-_VCS_REV = re.compile(rb"\tvcs\.revision=([0-9a-f]{40})\n")
-_VCS_MOD = re.compile(rb"\tvcs\.modified=(true|false)\n")
+_BUILDINFO_MAGIC = b"\xff Go buildinf:"
+LABELGEN_MAIN = "github.com/DiyazY/di-agent/cmd/labelgen"
+# Build settings a clean ``go build ./cmd/labelgen`` records; anything else (-ldflags, -gcflags,
+# -asmflags, -tags, -race, -pgo, GOEXPERIMENT, ...) changes the code built and is refused.
+_DEFAULT_SETTINGS = {"-buildmode": {"exe"}, "-compiler": {"gc"}, "-trimpath": {"true"}, "vcs": {"git"}}
+_FREE_SETTINGS = re.compile(r"^(CGO_[A-Z]+|GOOS|GOARCH|GO(386|AMD64|ARM|ARM64|MIPS|MIPS64|PPC64|RISCV64|WASM)|"
+                            r"DefaultGODEBUG|vcs\.revision|vcs\.time|vcs\.modified)$")
+
+
+def _uvarint(b: bytes, pos: int) -> tuple[int, int]:
+    x = shift = 0
+    while True:
+        if pos >= len(b) or shift > 63:
+            raise ValueError("truncated varint")
+        c = b[pos]
+        pos += 1
+        x |= (c & 0x7F) << shift
+        shift += 7
+        if c < 0x80:
+            return x, pos
+
+
+def go_buildinfo(raw: bytes) -> dict:
+    """Go's embedded build info (the ``\xff Go buildinf:`` blob, inline-string format of Go
+    >= 1.18, as ``debug/buildinfo`` reads it): {"go": version, "path", "settings": [(key,
+    value)], "problems": [...]}. Text outside the blob (appended bytes) is never read; a
+    second blob is a problem."""
+    out = {"go": None, "path": None, "settings": [], "problems": []}
+    n = raw.count(_BUILDINFO_MAGIC)
+    if n != 1:
+        out["problems"].append(f"{n} Go build-info headers (expected exactly 1)")
+        if n == 0:
+            return out
+    i = raw.find(_BUILDINFO_MAGIC)
+    d = raw[i:]
+    if len(d) < 33 or not d[15] & 2:
+        out["problems"].append("build info not in the inline format of Go >= 1.18")
+        return out
+    try:
+        k, pos = _uvarint(d, 32)
+        out["go"] = d[pos:pos + k].decode()
+        k, pos = _uvarint(d, pos + k)
+        mod = d[pos:pos + k]
+    except (ValueError, UnicodeDecodeError) as e:
+        out["problems"].append(f"unreadable build info: {e}")
+        return out
+    if len(mod) < 33 or mod[-17:-16] != b"\n":
+        out["problems"].append("no module information in the build info")
+        return out
+    for line in mod[16:-16].decode("utf-8", "replace").splitlines():
+        parts = line.split("\t")
+        if parts[0] == "path" and len(parts) == 2:
+            if out["path"] is not None:
+                out["problems"].append("two main package paths")
+            out["path"] = parts[1]
+        elif parts[0] == "build" and len(parts) == 2:
+            key, _, value = parts[1].partition("=")
+            out["settings"].append((key, value))
+    return out
 
 
 class GateNotPinned(RolloutError):
@@ -251,23 +308,47 @@ class GateNotPinned(RolloutError):
 
 
 def labelgen_info(labelgen: str) -> dict:
-    """The tool server and gate binary as the manifest records it: path, sha256 and the VCS
-    revision Go stamped into it (``go build`` in a git checkout embeds ``vcs.revision`` and
-    ``vcs.modified`` in the binary's build info, read here from the bytes -- no ``go``
-    needed). ``pinned``: built from STUDY.lock's ``di_agent_commit``, unmodified (the gate
-    is frozen at that release). Build it with ``git checkout <di_agent_commit> && go build
-    -buildvcs=true ./cmd/labelgen`` in ``semantic-map/go``."""
-    p = Path(labelgen)
+    """The tool server and gate binary as the manifest records it: its resolved path, sha256
+    and Go build info (``go_buildinfo``; no ``go`` needed). ``pinned`` -- the gate is frozen
+    at STUDY.lock's ``di_agent_commit`` -- requires all of: exactly one build-info blob; main
+    package ``LABELGEN_MAIN``; ``vcs=git``, ``vcs.revision`` = the commit, once;
+    ``vcs.modified=false``; no build setting outside a clean ``go build`` (``-ldflags``,
+    ``-gcflags``, ``-tags`` ... refused). Build it with ``git checkout <di_agent_commit> && go
+    build -buildvcs=true ./cmd/labelgen`` in ``semantic-map/go``. Threat model: this catches
+    an honest mistake (a worktree build, a modified checkout, extra flags, the wrong binary),
+    not a deliberately forged build -- ``go build -overlay`` leaves no trace in the build
+    info; the sha256 recorded in every manifest and sampling record identifies the binary."""
+    p = Path(os.path.realpath(labelgen))
     if not p.is_file() or not os.access(p, os.X_OK):
         raise RolloutError(f"labelgen {labelgen}: not an executable file (build semantic-map/go/cmd/labelgen)")
     raw = p.read_bytes()
-    rev, mod = _VCS_REV.search(raw), _VCS_MOD.search(raw)
-    info = {"path": str(p.resolve()), "sha256": hashlib.sha256(raw).hexdigest(),
-            "vcs_revision": rev.group(1).decode() if rev else None,
-            "vcs_modified": (mod.group(1) == b"true") if mod else None,
-            "pinned_commit": read_lock().get("di_agent_commit")}
-    info["pinned"] = info["vcs_revision"] == info["pinned_commit"] and info["vcs_modified"] is False
-    return info
+    bi = go_buildinfo(raw)
+    settings = bi["settings"]
+    problems = list(bi["problems"])
+    commit = read_lock().get("di_agent_commit")
+    keys = [k for k, _ in settings]
+    for k in sorted({k for k in keys if keys.count(k) > 1}):
+        problems.append(f"build setting {k} appears {keys.count(k)} times")
+    vals = dict(settings)
+    if bi["path"] != LABELGEN_MAIN:
+        problems.append(f"main package {bi['path']!r}, not {LABELGEN_MAIN}")
+    for k, v in settings:
+        if k in _DEFAULT_SETTINGS:
+            if v not in _DEFAULT_SETTINGS[k]:
+                problems.append(f"build setting {k}={v}")
+        elif not _FREE_SETTINGS.match(k):
+            problems.append(f"non-default build setting {k}={v}")
+    if vals.get("vcs") != "git":
+        problems.append("no git VCS stamp (built outside a git checkout, or with -buildvcs=false)")
+    if vals.get("vcs.revision") != commit:
+        problems.append(f"vcs.revision {vals.get('vcs.revision')!r}, not {commit}")
+    if vals.get("vcs.modified") != "false":
+        problems.append(f"vcs.modified {vals.get('vcs.modified')!r}")
+    return {"path": str(p), "sha256": hashlib.sha256(raw).hexdigest(), "go_version": bi["go"],
+            "main_path": bi["path"], "vcs_revision": vals.get("vcs.revision"),
+            "vcs_modified": {"true": True, "false": False}.get(vals.get("vcs.modified")),
+            "build_settings": [f"{k}={v}" for k, v in settings], "pinned_commit": commit,
+            "pin_problems": problems, "pinned": not problems}
 
 
 def require_pinned(info: dict, allow_unpinned: bool = False) -> bool:
@@ -275,8 +356,8 @@ def require_pinned(info: dict, allow_unpinned: bool = False) -> bool:
     (an injected argument, never a flag) and is recorded as ``gate_pinned: false``."""
     if not info["pinned"] and not allow_unpinned:
         raise GateNotPinned(f"labelgen {info['path']} is not a clean build of STUDY.lock's di_agent_commit "
-                            f"{info['pinned_commit']} (vcs.revision {info['vcs_revision']!r}, vcs.modified "
-                            f"{info['vcs_modified']!r}); the gate is frozen at the pinned release")
+                            f"{info['pinned_commit']} ({'; '.join(info['pin_problems'])}); the gate is frozen at "
+                            "the pinned release")
     return bool(info["pinned"])
 
 

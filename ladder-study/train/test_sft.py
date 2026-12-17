@@ -151,6 +151,7 @@ class TestRun(Fixture):
         self.assertEqual(set(man["budget"]), {"cap_gpu_hours", "warm_start_gpu_hours", "run_cap_gpu_hours", "overran",
                                               "pre_charged_gpu_hours"})
         self.assertEqual(man["budget"]["pre_charged_gpu_hours"], 0.0)
+        self.assertEqual(man["run_dir"], str(out.resolve()))  # a warm start checks where it is read from
         self.assertIsNone(man["teacher_version_id"])
         self.assertIsNotNone(man["prompt_sha256"])
         # every target is the gold letter and the end of turn; the prompt is masked

@@ -19,7 +19,8 @@ gold-label SFT checkpoint (never from the distilled model), and their cap = cap 
 warm start's hours." The config's ``warm_start_adapter`` names that SFT run's output
 directory; ``check_warm_start`` reads its manifest before the out dir is claimed or a
 model is touched and refuses anything but a finished ``sft`` run of the same tier,
-student pin, seed, LoRA r/alpha and cap, trained on the same train-data bytes, whose
+student pin, seed, LoRA r/alpha and cap, read from the directory it was written to
+(its manifest's ``run_dir``: a copied or moved run is refused), trained on the same train-data bytes, whose
 ``gpu_hours`` equal the config's ``warm_start_gpu_hours`` exactly (copy the manifest's
 value; no tolerance) and whose adapter files hash to the ``adapter_sha256`` its manifest
 recorded. The policy then continues from that adapter (trainable, no fresh LoRA), and
@@ -315,6 +316,10 @@ def check_warm_start(cfg: TrainConfig, read_hashes: Optional[dict] = None) -> Wa
                              "gold-label SFT checkpoint, never from another technique's")
     if m["status"] != "finished":
         raise WarmStartError(f"{where}: status {m['status']!r}; only a finished SFT run has a checkpoint")
+    if m.get("run_dir") != str(run_dir.resolve()):
+        raise WarmStartError(f"{where}: its manifest records run_dir {m.get('run_dir')!r}, but it is read from "
+                             f"{run_dir.resolve()}; a copied or moved SFT run is refused (its sampling ledger and "
+                             "identity live in the directory the run wrote)")
     pin = cfg.student_pin
     mc = m.get("config") or {}
     checks = (("tier", m["tier"], cfg.tier), ("seed", m["seed"], cfg.seed),
@@ -392,8 +397,8 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
 
     The budget clock starts here, before the student is loaded, wrapped and the data
     encoded: GPU-hours are wall time while the run holds its GPUs, busy or not, so setup
-    counts against the cap (a setup that already passes it leaves zero steps, recorded as
-    an overrun). ``pre_charged_gpu_hours`` is GPU time the arm spent before this run (a DPO
+    counts against the cap (a setup that already passes it leaves zero steps: ``NoStepsError``
+    is raised and the manifest is ``failed``, with the hours charged and the overrun recorded). ``pre_charged_gpu_hours`` is GPU time the arm spent before this run (a DPO
     arm's preference sampling): charged to the budget before step 1
     (``GpuBudget.pre_charge``) and recorded under the manifest's ``budget``."""
     require_torch()
@@ -458,6 +463,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
                              "lora_dropout": LORA_DROPOUT, "optimizer": "AdamW", "lr_schedule": "constant",
                              "n_examples": len(data), "adapter_sha256": adapter_hash}
             m["budget"]["pre_charged_gpu_hours"] = budget.pre_charged_hours
+            m["run_dir"] = str(out.resolve())  # a warm start checks it: a copied or moved run is refused
             if warm is not None:
                 m["warm_start"] = warm.record()
             if data_report is not None:

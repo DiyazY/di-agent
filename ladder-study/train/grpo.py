@@ -59,6 +59,7 @@ import argparse
 import contextlib
 import json
 import math
+import os
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -257,6 +258,8 @@ def main(argv=None, **inject) -> int:
         check_input_path(a.explain_prompt, "the explain prompt")
     explain = Path(a.explain_prompt).read_text(encoding="utf-8") if a.explain_prompt else None
     hashes: dict = {}
+    # resolved once: the tool server, the schemas and the gate all run this file, the one hashed and verified
+    a.labelgen = os.path.realpath(a.labelgen)
     prompts, rep = build(cfg, explain, a.labelgen, a.snapshots, read_hashes=hashes,
                          allow_unpinned_gate=inject.pop("allow_unpinned_gate", False))  # tests only
     run_id = a.run_id or L.default_run_id(cfg)
