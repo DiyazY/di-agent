@@ -1,0 +1,285 @@
+"""Task 1.6: distillation from teacher traces on the train split, two variants.
+
+    python ladder-study/train/distill.py --config <config.json> --out <run dir> \
+        [--explain-prompt <explain-v2 filled .md>] [--run-id ID]
+
+The config names ``distill_variant`` (``answer`` | ``reasoning``) and ``teacher_traces``.
+Pre-registered rejection rule (plan Task 1.6): a trace is kept only when its gate
+passed and its decision is correct. Before that, the whole file is refused when any
+trace names an item that is not in the config's training files, comes from a teacher
+other than STUDY.lock's ``teacher_version_id``, is of another tier than the config, has
+an unknown or missing field, or repeats an (item, question, variant).
+
+Teacher-traces JSONL, one trace per line, exactly these keys:
+
+==================== =========================================================================
+``item_id``          id of a record in the config's ``train_data`` (tier 1: a tier-1 record id;
+                     tier 2: a tier-2 task id, ``…/review`` or ``…/explain/<template>``)
+``tier``             1 or 2, the config's tier
+``variant``          ``answer`` or ``reasoning``: the arm the trace was generated for; only
+                     traces of the config's ``distill_variant`` are used, the rest counted
+``question``         tier 1: ``action`` or ``orientation`` (the decider's two questions);
+                     tier 2: absent
+``completion``       tier 1: the teacher's final answer text (reasoning not included)
+``reasoning``        tier 1: the teacher's reasoning text, or null
+``messages``         tier 2: the episode after the system and user message -- assistant
+                     turns ``{"role": "assistant", "content", "tool_calls"?, "reasoning"?}``
+                     and tool results ``{"role": "tool", "content", "tool_call_id"}``, ending
+                     in an assistant answer without tool calls
+``tools``            tier 2: the tool schemas the episode offered (``labelgen tools -schemas``)
+``gate_passed``      tier 2: the gate's verdict on the answer (bool); tier 1: null -- tier 1
+                     has no gate, so its rejection rests on ``decision_correct`` alone
+``decision_correct`` bool, scored by the harness against the record
+``teacher_version_id`` the teacher's version id (must equal STUDY.lock's)
+==================== =========================================================================
+
+Prompts are rebuilt from the training record by the evaluation's own code, never taken
+from the trace: tier 1 as ``sft.decide_messages`` (``pilot/prompts.py``), tier 2 as
+``pilot/tier2_llm.task_prompts`` with the ``cite`` variant (review: ``reasonSystem`` +
+citation addendum, user = the rendering; Explain: the filled explain-v2 prompt passed
+with ``--explain-prompt`` + the value addendum, user = the question). Reasoning lives
+only in ``reasoning`` fields; a ``<think>`` tag in any content is refused, so the
+``answer`` variant cannot leak it. ``answer`` drops every reasoning field and renders
+with thinking off; ``reasoning`` keeps it (passed to the chat template as
+``reasoning_content``), renders with thinking on, and requires reasoning in the trace.
+For tier 1 the trace's ``decision_correct`` is cross-checked against the gold letter
+(``sft.action_letter`` / ``sft.orientation_letter`` via ``tier1_llm.parse_letter``);
+an inconsistent trace refuses the file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+STUDY = HERE.parent
+for _d in (HERE, STUDY / "pilot"):
+    if str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
+
+import prompts as P  # noqa: E402
+import sft  # noqa: E402
+from config import DISTILL_VARIANTS, ConfigError, TrainConfig, load_config, read_lock  # noqa: E402
+from loop import Conversation  # noqa: E402
+from tier1_llm import parse_letter  # noqa: E402
+from tier2_llm import task_prompts  # noqa: E402
+
+TRACE_KEYS_1 = {"item_id", "tier", "variant", "question", "completion", "reasoning", "gate_passed",
+                "decision_correct", "teacher_version_id"}
+TRACE_KEYS_2 = {"item_id", "tier", "variant", "messages", "tools", "gate_passed", "decision_correct",
+                "teacher_version_id"}
+THINK_TAG = "<think>"
+
+
+class TraceError(ValueError):
+    """A teacher-traces file distillation must not train on."""
+
+
+def _bool(v, name: str, where: str) -> bool:
+    if not isinstance(v, bool):
+        raise TraceError(f"{where}: {name} must be true or false, got {v!r}")
+    return v
+
+
+def _no_think(text, where: str) -> None:
+    if isinstance(text, str) and THINK_TAG in text:
+        raise TraceError(f"{where}: {THINK_TAG} in content; reasoning goes in the reasoning field")
+
+
+def read_traces(path: str) -> list[dict]:
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    raise TraceError(f"{path}:{n}: not JSON: {e}") from e
+    return out
+
+
+def check_trace(t: dict, tier: int, where: str) -> None:
+    if not isinstance(t, dict):
+        raise TraceError(f"{where}: a trace is a JSON object")
+    want = TRACE_KEYS_1 if tier == 1 else TRACE_KEYS_2
+    if set(t) != want:
+        raise TraceError(f"{where}: keys {sorted(t)}; a tier-{tier} trace has exactly {sorted(want)}")
+    if type(t["tier"]) is not int or t["tier"] != tier:
+        raise TraceError(f"{where}: tier {t['tier']!r} in a tier-{tier} config")
+    if t["variant"] not in DISTILL_VARIANTS:
+        raise TraceError(f"{where}: variant must be one of {DISTILL_VARIANTS}")
+    if not isinstance(t["item_id"], str) or not t["item_id"]:
+        raise TraceError(f"{where}: item_id must be a non-empty string")
+    if not isinstance(t["teacher_version_id"], str) or not t["teacher_version_id"]:
+        raise TraceError(f"{where}: teacher_version_id must be a non-empty string")
+    _bool(t["decision_correct"], "decision_correct", where)
+    if tier == 1:
+        if t["gate_passed"] is not None:
+            raise TraceError(f"{where}: tier 1 has no gate; gate_passed must be null")
+        if t["question"] not in ("action", "orientation"):
+            raise TraceError(f"{where}: question must be action or orientation")
+        if not isinstance(t["completion"], str) or not t["completion"].strip():
+            raise TraceError(f"{where}: completion must be non-empty text")
+        if t["reasoning"] is not None and not isinstance(t["reasoning"], str):
+            raise TraceError(f"{where}: reasoning must be text or null")
+        _no_think(t["completion"], where)
+        _no_think(t["reasoning"], where)
+        return
+    _bool(t["gate_passed"], "gate_passed", where)
+    if not isinstance(t["tools"], list) or not t["tools"]:
+        raise TraceError(f"{where}: tools must be the non-empty list of tool schemas offered")
+    msgs = t["messages"]
+    if not isinstance(msgs, list) or not msgs:
+        raise TraceError(f"{where}: messages must be a non-empty list")
+    for i, m in enumerate(msgs):
+        w = f"{where}: messages[{i}]"
+        if not isinstance(m, dict) or m.get("role") not in ("assistant", "tool"):
+            raise TraceError(f"{w}: only assistant and tool turns follow the system and user message")
+        if m["role"] == "tool":
+            if set(m) != {"role", "content", "tool_call_id"} or not isinstance(m["content"], str):
+                raise TraceError(f"{w}: a tool turn is {{role, content, tool_call_id}}")
+        else:
+            if not set(m) <= {"role", "content", "tool_calls", "reasoning"} or not isinstance(m.get("content", ""), str):
+                raise TraceError(f"{w}: an assistant turn is {{role, content, tool_calls?, reasoning?}}")
+            if m.get("reasoning") is not None and not isinstance(m["reasoning"], str):
+                raise TraceError(f"{w}: reasoning must be text")
+            _no_think(m.get("content"), w)
+            _no_think(m.get("reasoning"), w)
+    last = msgs[-1]
+    if last["role"] != "assistant" or last.get("tool_calls") or not (last.get("content") or "").strip():
+        raise TraceError(f"{where}: the episode must end in an assistant answer without tool calls")
+
+
+def select(traces: list[dict], records: dict[str, dict], cfg: TrainConfig, lock_teacher: str) -> tuple[list, dict]:
+    """Validate the whole file (refusing it on any bad trace), then keep the traces of
+    the config's variant that pass the rejection rule. Returns (kept, report)."""
+    seen = set()
+    for n, t in enumerate(traces, 1):
+        where = f"trace {n}"
+        check_trace(t, cfg.tier, where)
+        if t["item_id"] not in records:
+            raise TraceError(f"{where}: item {t['item_id']!r} is not a trainable item of the config's training files")
+        if t["teacher_version_id"] != lock_teacher:
+            raise TraceError(f"{where}: teacher_version_id {t['teacher_version_id']!r} is not STUDY.lock's "
+                             f"{lock_teacher!r}")
+        key = (t["item_id"], t.get("question"), t["variant"])
+        if key in seen:
+            raise TraceError(f"{where}: {key} traced twice")
+        seen.add(key)
+        if cfg.tier == 1:
+            check_tier1_correctness(t, records[t["item_id"]], where)
+    rep = {"traces": len(traces), "other_variant": 0, "gate_failed": 0, "wrong": 0, "kept": 0}
+    kept = []
+    for t in traces:
+        if t["variant"] != cfg.distill_variant:
+            rep["other_variant"] += 1
+        elif cfg.tier == 2 and not t["gate_passed"]:
+            rep["gate_failed"] += 1
+        elif not t["decision_correct"]:
+            rep["wrong"] += 1
+        else:
+            kept.append(t)
+    rep["kept"] = len(kept)
+    if not kept:
+        raise TraceError(f"no trace survives the rejection rule ({rep})")
+    return kept, rep
+
+
+def check_tier1_correctness(t: dict, rec: dict, where: str) -> None:
+    if t["question"] == "orientation" and not rec["undirected"]:
+        raise TraceError(f"{where}: an orientation trace for a directed candidate")
+    gold = sft.action_letter(rec) if t["question"] == "action" else sft.orientation_letter(rec)
+    n_opts = len(P.ACTION_OPTIONS) if t["question"] == "action" else 3
+    got = parse_letter(t["completion"], n_opts)
+    if (got == gold) != t["decision_correct"]:
+        raise TraceError(f"{where}: decision_correct={t['decision_correct']} but the answer letter is {got!r} "
+                         f"and the gold letter {gold!r}")
+
+
+def _thinking(variant: str) -> dict:
+    return {"enable_thinking": variant == "reasoning"}
+
+
+def tier1_conversation(t: dict, rec: dict, variant: str) -> Conversation:
+    msgs = sft.decide_messages(rec, t["question"])
+    turn = {"role": "assistant", "content": t["completion"]}
+    if variant == "reasoning":
+        if not (t["reasoning"] or "").strip():
+            raise TraceError(f"{t['item_id']}#{t['question']}: a reasoning-variant trace without reasoning")
+        turn["reasoning_content"] = t["reasoning"]
+    return Conversation(f"{t['item_id']}#{t['question']}", tuple(msgs + [turn]), template_kwargs=_thinking(variant))
+
+
+def tier2_conversation(t: dict, rec: dict, variant: str, explain_prompt: str | None) -> Conversation:
+    if rec.get("task", "review") == "explain" and not explain_prompt:
+        raise TraceError(f"{t['item_id']}: an Explain task needs --explain-prompt (the filled explain-v2 prompt)")
+    system, user, _ = task_prompts(rec, "cite", explain_prompt or "")
+    turns = []
+    any_reasoning = False
+    for m in t["messages"]:
+        m = dict(m)
+        r = m.pop("reasoning", None)
+        if m["role"] == "assistant":
+            m.setdefault("content", "")
+            if variant == "reasoning" and r and r.strip():
+                m["reasoning_content"] = r
+                any_reasoning = True
+        turns.append(m)
+    if variant == "reasoning" and not any_reasoning:
+        raise TraceError(f"{t['item_id']}: a reasoning-variant trace without reasoning")
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}] + turns
+    return Conversation(t["item_id"], tuple(msgs), tools=tuple(t["tools"]), template_kwargs=_thinking(variant))
+
+
+def build(cfg: TrainConfig, explain_prompt: str | None = None, lock_path=None) -> tuple[list, dict, str]:
+    """(conversations, data report, teacher version id); raises before any model work."""
+    if cfg.technique != "distill":
+        raise ConfigError(f"distill.py runs distill configs, not {cfg.technique}")
+    lock = read_lock(lock_path) if lock_path else read_lock()
+    teacher = lock.get("teacher_version_id")
+    if not teacher:
+        raise ConfigError("STUDY.lock pins no teacher_version_id")
+    recs = sft.read_records(cfg)
+    if cfg.tier == 1:
+        recs = [r for r in recs if sft.check_tier1_record(r)]
+    records = {r["id"]: r for r in recs}
+    kept, rep = select(read_traces(cfg.teacher_traces), records, cfg, teacher)
+    if cfg.tier == 1:
+        convs = [tier1_conversation(t, records[t["item_id"]], cfg.distill_variant) for t in kept]
+    else:
+        convs = [tier2_conversation(t, records[t["item_id"]], cfg.distill_variant, explain_prompt) for t in kept]
+    return convs, rep, teacher
+
+
+def prompt_text(cfg: TrainConfig, explain_prompt: str | None) -> str:
+    if cfg.tier == 1:
+        return sft.prompt_text()
+    parts = [P.REASON_PROMPT + "/text-v2", P.REASON_SYSTEM + P.REVIEW_CITE_ADDENDUM]
+    if explain_prompt:
+        parts.append(explain_prompt + P.EXPLAIN_VALUE_ADDENDUM)
+    return "\n".join(parts)
+
+
+def main(argv=None, **inject) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--explain-prompt", help="the filled explain-v2 prompt (tier 2 with Explain tasks)")
+    ap.add_argument("--run-id")
+    a = ap.parse_args(argv)
+    cfg = load_config(a.config)
+    explain = Path(a.explain_prompt).read_text(encoding="utf-8") if a.explain_prompt else None
+    data, rep, teacher = build(cfg, explain)
+    import loop
+    res = loop.run(cfg, a.out, data, run_id=a.run_id, prompt_text=prompt_text(cfg, explain),
+                   teacher_version_id=teacher, data_report=rep, **inject)
+    print(f"{rep['kept']} of {rep['traces']} traces kept; {res.steps} steps, stopped by {res.stopped_by}; "
+          f"manifest {res.manifest_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

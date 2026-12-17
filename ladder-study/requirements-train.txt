@@ -1,0 +1,15 @@
+# ladder-study Stage-1 training (train/loop.py, sft.py, distill.py). Separate venv:
+#   /opt/homebrew/bin/python3.14 -m venv ladder-study/.venv-train
+#   ladder-study/.venv-train/bin/pip install -r ladder-study/requirements-train.txt
+# Installed and tested with Python 3.14.6 on macOS arm64 (CPU) on 2026-12-17.
+-r requirements.txt
+torch==2.16.0
+transformers==5.27.1
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface_hub==2.8.0
+# LoRA adapters; accelerate is peft's dependency
+peft==0.22.0
+accelerate==1.16.0
+# chat templates (apply_chat_template)
+Jinja2==3.1.6

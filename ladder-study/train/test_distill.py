@@ -1,0 +1,227 @@
+"""Distillation (Task 1.6): the trace schema, the rejection rule, the two variants, a run."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import math
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import budget as B  # noqa: E402
+import config as C  # noqa: E402
+import manifest as MF  # noqa: E402
+import distill as D  # noqa: E402
+import loop as L  # noqa: E402
+from test_sft import RECORDS, Fixture, t2_review, write_jsonl  # noqa: E402
+from tiny_lm import SKIP_REASON, TRAIN_STACK, corpus, tiny  # noqa: E402
+
+import prompts as P  # noqa: E402
+
+TEACHER = C.read_lock()["teacher_version_id"]
+R = RECORDS
+
+
+def tr1(rec, question, completion, correct, variant="answer", reasoning="the source drives the target", **kw):
+    t = {"item_id": rec["id"], "tier": 1, "variant": variant, "question": question, "completion": completion,
+         "reasoning": reasoning, "gate_passed": None, "decision_correct": correct, "teacher_version_id": TEACHER}
+    t.update(kw)
+    return t
+
+
+TOOLS = [{"type": "function", "function": {"name": "get_property", "parameters": {"type": "object"}}}]
+
+
+def tr2(task, gate, correct, variant="answer", **kw):
+    msgs = [{"role": "assistant", "content": "", "reasoning": "look up both ends",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "get_property", "arguments": '{"id":"m1"}'}}]},
+            {"role": "tool", "content": '{"value":0.5}', "tool_call_id": "c1"},
+            {"role": "assistant", "content": '{"suggested_action":"confirm"}', "reasoning": "it drives it"}]
+    t = {"item_id": task["id"], "tier": 2, "variant": variant, "messages": msgs, "tools": TOOLS,
+         "gate_passed": gate, "decision_correct": correct, "teacher_version_id": TEACHER}
+    t.update(kw)
+    return t
+
+
+# R[0] causal directed (gold A), R[1] confounded (gold B), R[2] undirected spurious/causal (A; orientation B)
+GOOD = [tr1(R[0], "action", "A", True), tr1(R[1], "action", "B", True), tr1(R[2], "orientation", "B", True),
+        tr1(R[1], "action", "A", False, variant="reasoning"),     # wrong: dropped
+        tr1(R[0], "action", "A", True, variant="reasoning"), tr1(R[2], "action", "A", True, variant="reasoning"),
+        tr1(R[4], "action", "B", False)]                          # wrong: dropped
+
+
+class DistillFixture(Fixture):
+    def traces(self, rows, name="traces.jsonl"):
+        return write_jsonl(self.root / "teacher" / name, rows)
+
+    def dcfg(self, rows=GOOD, variant="answer", tier=1, **kw):
+        data = [self.t1_path] if tier == 1 else [self.t2_path]
+        return C.make_config(self.raw(technique="distill", distill_variant=variant, teacher_traces=self.traces(rows),
+                                      tier=tier, train_data=data, **kw))
+
+
+class TestConfig(DistillFixture):
+    def test_distill_keys(self):
+        tp = self.traces(GOOD)
+        bad = [dict(technique="distill"),                                         # no variant, no traces
+               dict(technique="distill", distill_variant="answer"),               # no traces
+               dict(technique="distill", distill_variant="cot", teacher_traces=tp),
+               dict(distill_variant="answer"), dict(teacher_traces=tp),          # sft has neither
+               dict(technique="distill", distill_variant="answer", teacher_traces=self.t1_path),
+               dict(technique="distill", distill_variant="answer",
+                    teacher_traces=write_jsonl(self.root / "val/traces.jsonl", GOOD)),
+               dict(technique="distill", distill_variant="answer",
+                    teacher_traces=write_jsonl(self.root / "teacher/test_traces.jsonl", GOOD)),
+               dict(technique="distill", distill_variant="answer", teacher_traces=str(self.root / "missing.jsonl"))]
+        for kw in bad:
+            with self.subTest(kw=kw), self.assertRaises(C.ConfigError):
+                C.make_config(self.raw(**kw))
+        cfg = self.dcfg()
+        self.assertEqual((cfg.distill_variant, cfg.to_dict()["teacher_traces"]), ("answer", tp))
+
+    def test_manifest_teacher_and_traces(self):
+        cfg, sft_cfg = self.dcfg(), C.make_config(self.raw())
+        kw = dict(run_id="r1", started_at="2026-12-17T10:00:00+00:00", ended_at="2026-12-17T10:00:01+00:00",
+                  status="finished")
+        for c, teacher in ((cfg, None), (sft_cfg, TEACHER)):
+            b = B.GpuBudget.from_config(c)
+            b.start()
+            with self.subTest(technique=c.technique), self.assertRaises(ValueError):
+                MF.build_manifest(c, budget=b, teacher_version_id=teacher, **kw)
+        b = B.GpuBudget.from_config(cfg)
+        b.start()
+        m = MF.build_manifest(cfg, budget=b, teacher_version_id=TEACHER, **kw)
+        self.assertEqual([Path(d["path"]).name for d in m["datasets"]], ["train.jsonl", "traces.jsonl"])
+
+
+class TestRejection(DistillFixture):
+    def test_rule_keeps_only_gate_passed_and_correct(self):
+        convs, rep, teacher = D.build(self.dcfg(variant="answer"))
+        self.assertEqual(teacher, TEACHER)
+        self.assertEqual(rep, {"traces": 7, "other_variant": 3, "gate_failed": 0, "wrong": 1, "kept": 3})
+        self.assertEqual(sorted(c.item_id for c in convs),
+                         sorted([R[0]["id"] + "#action", R[1]["id"] + "#action", R[2]["id"] + "#orientation"]))
+        _, rep, _ = D.build(self.dcfg(variant="reasoning"))
+        self.assertEqual(rep, {"traces": 7, "other_variant": 4, "gate_failed": 0, "wrong": 1, "kept": 2})
+
+    def test_tier2_gate_failed_and_wrong_dropped(self):
+        tasks = [t2_review(r) for r in R[:3]]
+        rows = [tr2(tasks[0], True, True), tr2(tasks[1], False, True), tr2(tasks[2], True, False)]
+        convs, rep, _ = D.build(self.dcfg(rows, tier=2))
+        self.assertEqual(rep, {"traces": 3, "other_variant": 0, "gate_failed": 1, "wrong": 1, "kept": 1})
+        self.assertEqual([c.item_id for c in convs], [tasks[0]["id"]])
+
+    def test_whole_file_refused(self):
+        task = t2_review(R[0])
+        bad1 = {
+            "unknown item": tr1(dict(R[0], id="s-9999/x->y"), "action", "A", True),
+            "settled item": tr1(R[5], "action", "A", True),
+            "other teacher": tr1(R[0], "action", "A", True, teacher_version_id="someone-else"),
+            "tier-1 gate": tr1(R[0], "action", "A", True, gate_passed=True),
+            "extra key": dict(tr1(R[0], "action", "A", True), score=1),
+            "missing key": {k: v for k, v in tr1(R[0], "action", "A", True).items() if k != "reasoning"},
+            "think tag": tr1(R[0], "action", "<think>hm</think>A", True),
+            "claims correct, letter wrong": tr1(R[0], "action", "B", True),
+            "claims wrong, letter right": tr1(R[0], "action", "A", False),
+            "orientation of a directed candidate": tr1(R[0], "orientation", "A", True),
+            "tier 2 trace in a tier-1 config": tr2(task, True, True),
+            "bad variant": tr1(R[0], "action", "A", True, variant="cot"),
+        }
+        for name, row in bad1.items():
+            with self.subTest(name), self.assertRaises(D.TraceError):
+                D.build(self.dcfg(GOOD[:2] + [row]))
+        with self.assertRaises(D.TraceError):  # the same (item, question, variant) twice
+            D.build(self.dcfg(GOOD[:2] + [GOOD[0]]))
+        with self.assertRaises(D.TraceError):  # nothing survives
+            D.build(self.dcfg([GOOD[3]], variant="reasoning"))
+        bad2 = {"no final answer": dict(tr2(task, True, True), messages=tr2(task, True, True)["messages"][:2]),
+                "user turn inside": dict(tr2(task, True, True),
+                                         messages=[{"role": "user", "content": "x"}] + tr2(task, True, True)["messages"]),
+                "gate null": tr2(task, None, True), "no tools": tr2(task, True, True, tools=[])}
+        for name, row in bad2.items():
+            with self.subTest(name), self.assertRaises(D.TraceError):
+                D.build(self.dcfg([tr2(task, True, True), row], tier=2))
+
+
+class TestVariants(DistillFixture):
+    def test_answer_strips_reasoning_reasoning_keeps_it(self):
+        ans = {c.item_id: c for c in D.build(self.dcfg(variant="answer"))[0]}
+        rea = {c.item_id: c for c in D.build(self.dcfg(variant="reasoning"))[0]}
+        k = R[0]["id"] + "#action"
+        self.assertEqual(ans[k].messages[-1], {"role": "assistant", "content": "A"})
+        self.assertEqual(rea[k].messages[-1], {"role": "assistant", "content": "A",
+                                               "reasoning_content": "the source drives the target"})
+        self.assertEqual((ans[k].template_kwargs, rea[k].template_kwargs),
+                         ({"enable_thinking": False}, {"enable_thinking": True}))
+        self.assertEqual(ans[k].messages[:-1], rea[k].messages[:-1])  # same evaluation prompt
+        with self.assertRaises(D.TraceError):  # a reasoning arm needs reasoning
+            D.build(self.dcfg([tr1(R[0], "action", "A", True, variant="reasoning", reasoning=None)], variant="reasoning"))
+
+    def test_tier2_prompt_and_turns(self):
+        task = t2_review(R[0])
+        for variant in ("answer", "reasoning"):
+            (c,), _, _ = D.build(self.dcfg([tr2(task, True, True, variant=variant)], variant=variant, tier=2))
+            self.assertEqual(c.messages[0], {"role": "system", "content": P.REASON_SYSTEM + P.REVIEW_CITE_ADDENDUM})
+            self.assertEqual(c.messages[1], {"role": "user", "content": task["rendering"]})
+            self.assertEqual(c.tools, tuple(TOOLS))
+            has = [("reasoning_content" in m) for m in c.messages if m["role"] == "assistant"]
+            self.assertEqual(has, [variant == "reasoning"] * 2)
+            self.assertFalse(any("reasoning" in m for m in c.messages))
+
+    def test_explain_needs_the_explain_prompt(self):
+        ex = dict(t2_review(R[0]), id=R[0]["scenario"] + ".t000300/explain/property_value", task="explain",
+                  registry="explain", question="What is the current value of the property m1?")
+        write_jsonl(Path(self.t2_path), [t2_review(R[0]), ex])
+        cfg = self.dcfg([tr2(ex, True, True)], tier=2)
+        with self.assertRaises(D.TraceError):
+            D.build(cfg)
+        (c,), _, _ = D.build(cfg, explain_prompt="EXPLAIN PROMPT")
+        self.assertEqual(c.messages[0]["content"], "EXPLAIN PROMPT" + P.EXPLAIN_VALUE_ADDENDUM)
+        self.assertEqual(c.messages[1]["content"], ex["question"])
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestRun(DistillFixture):
+    def run_main(self, cfg_kw, rows, out):
+        cfg_path = self.config_file(technique="distill", teacher_traces=self.traces(rows), **cfg_kw)
+        data = D.build(C.load_config(cfg_path))[0]
+        model, tok = tiny(corpus(data))
+        with contextlib.redirect_stdout(io.StringIO()):
+            D.main(["--config", cfg_path, "--out", str(out)], model=model, tokenizer=tok)
+        return data, tok, json.loads((out / "manifest.json").read_text())
+
+    def test_reasoning_variant_five_steps(self):
+        data, tok, man = self.run_main({"distill_variant": "reasoning"}, GOOD, self.root / "run")
+        self.assertEqual((man["status"], man["training"]["steps"]), ("finished", 5))
+        self.assertTrue(math.isfinite(man["training"]["final_loss"]))
+        self.assertEqual(man["teacher_version_id"], TEACHER)
+        self.assertEqual(man["data"]["kept"], 2)
+        self.assertIn("budget", man)
+        self.assertEqual(man["config"]["distill_variant"], "reasoning")
+        self.assertEqual(len(man["datasets"]), 2)  # train split and the teacher traces, both hashed
+        # the reasoning is a target; the prompt is not
+        ex = L.encode(tok, data[0])
+        target = tok.decode([t for t, lab in zip(ex.input_ids, ex.labels) if lab != L.IGNORE_INDEX])
+        self.assertTrue(target.startswith("<think> the source drives the target </think>"), target)
+
+    def test_tier2_answer_variant_masks_tool_results(self):
+        task = t2_review(R[0])
+        data, tok, man = self.run_main({"distill_variant": "answer", "tier": 2, "train_data": [self.t2_path]},
+                                       [tr2(task, True, True)], self.root / "run2")
+        self.assertEqual(man["training"]["steps"], 5)
+        ex = L.encode(tok, data[0])
+        target = tok.decode([t for t, lab in zip(ex.input_ids, ex.labels) if lab != L.IGNORE_INDEX])
+        self.assertIn("get_property", target)                 # the tool call is a target
+        self.assertIn('{"suggested_action":"confirm"}', target)  # and the answer
+        self.assertNotIn('{"value":0.5}', target)              # the tool result is not
+        self.assertNotIn("look up both ends", target)          # nor the stripped reasoning
+
+
+if __name__ == "__main__":
+    unittest.main()
