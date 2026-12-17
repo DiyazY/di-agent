@@ -27,7 +27,8 @@ server would, and samples the next assistant turn from the policy. Every tool ca
 one ``labelgen tools -snapshot <snapshots>/<snapshot_id>.json -registry <registry>
 -transcript <file>`` process per episode (``tier2_llm.ToolServer``), whose answer line is
 the tool message byte for byte; the transcript it writes is the prediction's
-``transcript`` for the gate. The tools offered are ``labelgen tools -schemas`` for the
+``transcript`` for the gate; a tool server that exits non-zero (or dies) fails the episode
+(``ToolServerError``) instead of being scored as model behaviour. The tools offered are ``labelgen tools -schemas`` for the
 record's registry, refused unless their names are exactly STUDY.lock's for that registry
 (``dpo.registry_tool_names``). Prompts are ``tier2_llm.task_prompts`` with the ``cite``
 variant (review: ``reasonSystem`` + citation addendum; Explain: the filled explain-v2
@@ -44,10 +45,17 @@ Scoring. ``score_tier2`` reads only ``gate_passed`` and the outcome from
 ``train/reward.py::rl_reward`` scores it). The gate's violations are never returned,
 logged or stored.
 
+Gate. ``labelgen_info`` reads the binary's Go build stamp; ``require_pinned`` refuses a
+binary that is not a clean build of STUDY.lock's ``di_agent_commit`` (tests opt out with an
+injected argument, recorded as ``gate_pinned: false``); ``verify_labelgen`` re-hashes the
+binary and re-reads its tool schemas, so a run fails if either changed under it.
+
 Each turn keeps its context tokens (everything rendered before it: system, user, earlier
 turns as the template re-renders them, tool messages) and the tokens the policy generated;
 a policy-gradient or likelihood loss is taken on the generated tokens only, so tool
-messages (which are only ever in a later turn's context) are never trained on.
+messages (which are only ever in a later turn's context) are never trained on. ``HfPolicy``
+also keeps each generated token's log-probability under the sampling distribution
+(``Turn.gen_logprobs``: logits / temperature).
 """
 
 from __future__ import annotations
@@ -56,7 +64,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -80,7 +87,7 @@ import prompts as P  # noqa: E402
 import reward as RW  # noqa: E402
 import sft  # noqa: E402
 import tier2_llm as T2  # noqa: E402
-from config import read_lock  # noqa: E402
+from config import check_input_path, read_lock  # noqa: E402
 
 THINKING_OFF = {"enable_thinking": False}
 VARIANT = "cite"  # tier-2 prompts as the pilot's cite variant (the citation format the gate checks)
@@ -89,6 +96,10 @@ BUDGET_ERROR = "kept calling tools after the budget"  # tier2_llm.run_episode's
 
 class RolloutError(ValueError):
     """A rollout that cannot be set up as the evaluation would run it."""
+
+
+class ToolServerError(RuntimeError):
+    """The episode's ``labelgen tools`` process died or exited non-zero: the episode is not scored."""
 
 
 def derive_seed(*parts) -> int:
@@ -134,19 +145,22 @@ class HfPolicy:
         was_training = model.training
         model.eval()
         new: list[int] = []
+        lps: list[float] = []
         try:
             with torch.no_grad():
                 out = model(input_ids=torch.tensor([list(context_ids)], device=device), use_cache=True)
                 for _ in range(self.max_new_tokens):
-                    probs = torch.softmax(out.logits[0, -1].float() / self.temperature, dim=-1)
-                    t = int(torch.multinomial(probs, 1, generator=gen))
+                    logp = torch.log_softmax(out.logits[0, -1].float() / self.temperature, dim=-1)
+                    t = int(torch.multinomial(logp.exp(), 1, generator=gen))
                     new.append(t)
+                    lps.append(float(logp[t]))
                     if t in self.stop:
                         break
                     out = model(input_ids=torch.tensor([[t]], device=device), cache=out.cache, use_cache=True)
         finally:
             model.train(was_training)
         body = new[:-1] if new and new[-1] in self.stop else new
+        self.last_logprobs = tuple(lps)  # log p(token) under the sampling distribution (logits / temperature)
         return new, self.tokenizer.decode(body, skip_special_tokens=False)
 
 
@@ -162,6 +176,11 @@ class Turn:
     context_ids: tuple
     gen_ids: tuple
     text: str
+    gen_logprobs: tuple = ()  # the sampler's log p of each generated token (HfPolicy), at its temperature
+
+
+def _turn(policy, ctx, gen, text) -> Turn:
+    return Turn(tuple(ctx), tuple(gen), text, tuple(getattr(policy, "last_logprobs", ()) or ()))
 
 
 # --- tool calls --------------------------------------------------------------------------
@@ -208,7 +227,7 @@ def tier1_units(records: list) -> list:
 def tier1_turn(policy, tokenizer, rec: dict, question: str, seed: int) -> Turn:
     ctx = context_ids(tokenizer, sft.decide_messages(rec, question))
     gen, text = policy.generate(ctx, seed)
-    return Turn(tuple(ctx), tuple(gen), text)
+    return _turn(policy, ctx, gen, text)
 
 
 def tier1_outcome(rec: dict, question: str, completion: str) -> str:
@@ -223,36 +242,64 @@ def tier1_outcome(rec: dict, question: str, completion: str) -> str:
 
 # --- tier 2 ------------------------------------------------------------------------------
 
+_VCS_REV = re.compile(rb"\tvcs\.revision=([0-9a-f]{40})\n")
+_VCS_MOD = re.compile(rb"\tvcs\.modified=(true|false)\n")
+
+
+class GateNotPinned(RolloutError):
+    """A labelgen binary that cannot be shown to be the pinned release (STUDY.lock di_agent_commit)."""
+
+
 def labelgen_info(labelgen: str) -> dict:
-    """The tool server and gate binary as the manifest records it: path, sha256 and, when
-    ``go`` can read its build info, the VCS revision it was built from (the gate is frozen at
-    STUDY.lock's ``di_agent_commit``; ``pinned`` says whether this binary is that build)."""
+    """The tool server and gate binary as the manifest records it: path, sha256 and the VCS
+    revision Go stamped into it (``go build`` in a git checkout embeds ``vcs.revision`` and
+    ``vcs.modified`` in the binary's build info, read here from the bytes -- no ``go``
+    needed). ``pinned``: built from STUDY.lock's ``di_agent_commit``, unmodified (the gate
+    is frozen at that release). Build it with ``git checkout <di_agent_commit> && go build
+    -buildvcs=true ./cmd/labelgen`` in ``semantic-map/go``."""
     p = Path(labelgen)
     if not p.is_file() or not os.access(p, os.X_OK):
         raise RolloutError(f"labelgen {labelgen}: not an executable file (build semantic-map/go/cmd/labelgen)")
-    info = {"path": str(p.resolve()), "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
-            "vcs_revision": None, "vcs_modified": None}
-    go = shutil.which("go")
-    if go:
-        out = subprocess.run([go, "version", "-m", str(p)], capture_output=True, text=True).stdout
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0] == "build" and parts[1].startswith("vcs.revision="):
-                info["vcs_revision"] = parts[1].split("=", 1)[1]
-            elif len(parts) >= 2 and parts[0] == "build" and parts[1].startswith("vcs.modified="):
-                info["vcs_modified"] = parts[1].split("=", 1)[1] == "true"
-    info["pinned"] = (info["vcs_revision"] == read_lock().get("di_agent_commit") and info["vcs_modified"] is False)
+    raw = p.read_bytes()
+    rev, mod = _VCS_REV.search(raw), _VCS_MOD.search(raw)
+    info = {"path": str(p.resolve()), "sha256": hashlib.sha256(raw).hexdigest(),
+            "vcs_revision": rev.group(1).decode() if rev else None,
+            "vcs_modified": (mod.group(1) == b"true") if mod else None,
+            "pinned_commit": read_lock().get("di_agent_commit")}
+    info["pinned"] = info["vcs_revision"] == info["pinned_commit"] and info["vcs_modified"] is False
     return info
+
+
+def require_pinned(info: dict, allow_unpinned: bool = False) -> bool:
+    """Refuse a gate that is not the pinned release; ``allow_unpinned`` is for tests only
+    (an injected argument, never a flag) and is recorded as ``gate_pinned: false``."""
+    if not info["pinned"] and not allow_unpinned:
+        raise GateNotPinned(f"labelgen {info['path']} is not a clean build of STUDY.lock's di_agent_commit "
+                            f"{info['pinned_commit']} (vcs.revision {info['vcs_revision']!r}, vcs.modified "
+                            f"{info['vcs_modified']!r}); the gate is frozen at the pinned release")
+    return bool(info["pinned"])
+
+
+def verify_labelgen(info: dict, registries) -> None:
+    """Re-hash the binary and re-read its tool schemas (L3): the gate and tools used are the
+    ones recorded at the start, or the run fails."""
+    now = hashlib.sha256(Path(info["path"]).read_bytes()).hexdigest()
+    if now != info["sha256"]:
+        raise RolloutError(f"labelgen {info['path']} changed during the run ({info['sha256']} -> {now})")
+    for reg in registries:
+        if offered_tools(info["path"], reg, fresh=True) != _schemas[(info["path"], reg)]:
+            raise RolloutError(f"labelgen {info['path']}: the {reg!r} tool schemas changed during the run")
 
 
 _schemas: dict = {}
 
 
-def offered_tools(labelgen: str, registry: str) -> tuple:
+def offered_tools(labelgen: str, registry: str, fresh: bool = False) -> tuple:
     """``labelgen tools -schemas -registry <registry>``, refused unless the names are
-    STUDY.lock's for that registry."""
+    STUDY.lock's for that registry. Cached per (binary, registry); ``fresh`` re-reads them
+    without touching the cache."""
     key = (str(Path(labelgen).resolve()), registry)
-    if key not in _schemas:
+    if fresh or key not in _schemas:
         out = subprocess.run([labelgen, "tools", "-schemas", "-registry", registry], capture_output=True, text=True,
                              check=True).stdout
         tools = json.loads(out)
@@ -260,6 +307,8 @@ def offered_tools(labelgen: str, registry: str) -> tuple:
         want = sorted(dpo.registry_tool_names(registry))
         if names != want:
             raise RolloutError(f"labelgen offers {names} for registry {registry!r}; STUDY.lock pins {want}")
+        if fresh:
+            return tuple(tools)
         _schemas[key] = tuple(tools)
     return _schemas[key]
 
@@ -281,6 +330,7 @@ def tier2_prompt(rec: dict, explain_prompt: Optional[str], labelgen: str, snapsh
         raise RolloutError(f"{rec.get('id')}: not a tier-2 review or Explain task record")
     if rec.get("task", "review") == "explain" and not explain_prompt:
         raise RolloutError(f"{rec['id']}: an Explain task needs --explain-prompt (the filled explain-v2 prompt)")
+    check_input_path(snapshots, "the snapshots directory", is_dir=True)  # held-out refusal, as config.py's
     system, user, max_calls = T2.task_prompts(rec, VARIANT, explain_prompt or "")
     registry = rec.get("registry") or "review"  # as pilot/tier2_llm.py defaults it
     sid = rec.get("snapshot_id")
@@ -319,7 +369,7 @@ def run_tier2(policy, tokenizer, prompt: Tier2Prompt, labelgen: str, seed: int) 
         ctx = context_ids(tokenizer, msgs, tools)
         gen, text = policy.generate(ctx, derive_seed(seed, "turn", len(turns)))
         content, calls = parse_tool_calls(text, len(turns))
-        turns.append(Turn(tuple(ctx), tuple(gen), text))
+        turns.append(_turn(policy, ctx, gen, text))
         state["content"] = content
         msg = {"role": "assistant", "content": content}
         if calls:
@@ -333,8 +383,13 @@ def run_tier2(policy, tokenizer, prompt: Tier2Prompt, labelgen: str, seed: int) 
             ep = T2.run_episode(prompt.system, prompt.user, list(prompt.tools), server.call, chat, prompt.max_calls)
         finally:
             server.close()
+            rc = server.p.wait(timeout=10)
+            err = server.p.stderr.read()[:300] if rc else ""
             for pipe in (server.p.stdout, server.p.stderr):
                 pipe.close()
+        if rc != 0:
+            # an infrastructure fault, not model behaviour: the episode is not scored
+            raise ToolServerError(f"{prompt.item_id}: labelgen tools exited {rc}: {err}")
         transcript = common.read_jsonl(tr_path, check=False) if os.path.exists(tr_path) else []
     msgs = json.loads(json.dumps(state["msgs"][2:]))
     if ep.get("error") != BUDGET_ERROR:  # the final turn (an answer, or an empty one) is not in the loop's list

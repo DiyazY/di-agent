@@ -15,8 +15,8 @@ The Stage-1 training code (plan Tasks 1.4–1.8). The framework-free modules hol
 | `distill.py` | Teacher-traces JSONL (schema in the module docstring) → rejection rule (keep gate passed and decision correct; tier 1 has no gate, so `gate_passed` is null there and `decision_correct` is cross-checked against the gold letter) → the config's variant: `answer` renders thinking off and trains, at tier 1, exactly the decider-readable letter (unreadable completions dropped and counted), at tier 2 the episode without its reasoning fields; `reasoning` keeps the full completion and its reasoning as `reasoning_content`, thinking on. The file is refused on an unknown item id, another teacher than `STUDY.lock`'s, a `<think>` tag in content, a repeated trace or a malformed field. Tier 2 prompts from `pilot/tier2_llm.task_prompts` (`cite`); Explain needs `--explain-prompt` | Task 1.6 |
 | `dpo.py` | Preference-samples JSONL (schema in the module docstring; drawn from the warm start's adapter, hash-matched, items in the config's train files, same tier and seed, hashed at read) → pairs: tier 2 chosen = gate passed and correct, rejected = gate failed or wrong, gate-passed undecided dropped; tier 1 chosen = correct, rejected = wrong, undecided dropped; distinct completions per side, seeded shuffle, zipped (min(#chosen, #rejected) pairs per item, each completion once). Counts (samples, chosen, rejected, items, items with a pair, pairs, dropped by reason, items without a pair by reason) go to the manifest's `data`. Loss: sigmoid DPO with `dpo_beta`, log-probs summed over completion tokens only (`encode`'s labels); the reference is the frozen SFT policy, its log-probs precomputed before step 1 inside the budget clock | Task 1.7 |
 | `rollout.py` | Shared by the sampler and GRPO. `HfPolicy`: pure temperature sampling, one sequence at a time, KV-cached, a `torch.Generator` seeded per draw (`derive_seed`: arm seed + the draw's coordinates), thinking off, stop at eos (kept in the generated tokens). Tier 1: the decider's question (`sft.decide_messages`), one turn, `tier1_outcome` read as the decider reads it. Tier 2: `pilot/tier2_llm.run_episode` itself (tool budget 6, 10 for Explain, the "No more tool calls" turn without tools), one `labelgen tools -snapshot … -registry … -transcript …` process per episode (tool message = the server's answer line byte for byte), tools from `labelgen tools -schemas` refused unless their names are STUDY.lock's (`dpo.registry_tool_names`), prompts `tier2_llm.task_prompts` (`cite`); Qwen3 (hermes) `<tool_call>{json}</tool_call>` parsing. Each turn keeps (context tokens, generated tokens): losses see generated tokens only, tool messages are context. `score_tier2`: gate verdict and outcome from `score_item`, never violations | Tasks 1.7, 1.8 |
-| `sample.py` | Task 1.7's preference samples from the SFT checkpoint: reads the DPO arm's config with `sampling=True` (its `preference_samples` is the file written), `check_warm_start` before any model work, the adapter loaded for inference and hashed from its files; K draws per train item (tier 1: each decider question; tier 2: each task, scored by `score_item` + the redacted gate); rows in `dpo.py`'s schema, draws the schema cannot hold dropped and counted (empty, `<think>`, tier 2 budget-exhausted or no answer); items through `run_steps` under the DPO arm's budget (stops at the cap); writes the sampling record `<samples>.sampling.json` (GPU-hours, samples sha256, adapter hash, seed, tier, generation settings, labelgen, counts) | Task 1.7 |
-| `grpo.py` | Task 1.8, tier 2 (**tier 1 refused naming D-18** before any data or model work). Warm start via `check_warm_start`, cap − warm start; per step: `batch` prompts × G episodes (`rollout.run_tier2`), reward `rl_reward` only, group-relative advantage (population std, `ADV_EPS` 1e-4; all-equal group → 0), reference log-probs from the frozen SFT adapter (weights kept aside, swapped in), loss = mean over completions of mean over generated tokens of −A·ratio + β·k3 KL, one AdamW update (μ = 1, no clip); everything inside the budget clock; `SampleDumper` every `sample_dump_every` steps; `grpo_log.jsonl` (mean reward, zero-variance groups); manifest `data`: labelgen path, sha256, build revision, registries + tools, snapshots, reward | Task 1.8 |
+| `sample.py` | Task 1.7's preference samples from the SFT checkpoint: reads the DPO arm's config with `sampling=True` (its `preference_samples` is the file written), `check_warm_start` before any model work, the adapter loaded for inference and hashed from its files; K draws per train item (tier 1: each decider question; tier 2: each task, scored by `score_item` + the redacted gate); rows in `dpo.py`'s schema, every episode kept as the loop ran it (a `<think>` draw fails the sampling); the pinned gate required; items through `run_steps` under the DPO arm's budget (stops at the cap); `started`/`ended` events in the arm's sampling ledger in the SFT run (one finished sampling per arm; `--record-lost-attempt` for a crash); writes the sampling record `<samples>.sampling.json` (GPU-hours, samples sha256, adapter hash, seed, tier, `gate_pinned`, generation settings, labelgen, counts) | Task 1.7 |
+| `grpo.py` | Task 1.8, tier 2 (**tier 1 refused naming D-18** before any data or model work). Warm start via `check_warm_start`, cap − warm start; per step: `batch` prompts × G episodes (`rollout.run_tier2`), reward `rl_reward` only (pinned gate required, re-verified every step), group-relative advantage (population std, `ADV_EPS` 1e-4; all-equal group → 0), reference log-probs from the frozen SFT adapter (weights kept aside, swapped in), loss (log-probs at the sampling temperature) = mean over completions of mean over generated tokens of −A·ratio + β·k3 KL, one AdamW update (μ = 1, no clip); everything inside the budget clock; `SampleDumper` every `sample_dump_every` steps; `grpo_log.jsonl` (mean reward, zero-variance groups); manifest `data`: labelgen path, sha256, build revision, registries + tools, snapshots, reward | Task 1.8 |
 | `tiny_lm.py` | test helper: a 2-layer random `Qwen3ForCausalLM` and an offline word-level tokenizer with a Qwen-like chat template; no download | tests |
 
 Training paths are checked by name only: a hard link or a copy of a val file under a train name is not caught here; data identity is checked by the harness and by the sha256 of every dataset file that `track` records in the manifest.
@@ -87,12 +87,20 @@ DPO (Task 1.7), choices the plan does not fix:
   tools by name (STUDY.lock `tier2_tools` / `explain_served_from_snapshots`), the same schemas for every sample of an
   item. A pair whose sides still encode to the same tokens fails in `dpo_step`, inside the budget. Completions are trained thinking off (tier 1 as the decider runs; tier 2 as the `answer`
   distillation variant), and samples carry no reasoning fields.
-- The samples file needs its sampling record (`<samples>.sampling.json`, written by `sample.py`): a finished record
-  whose `samples_sha256` is the bytes DPO read, whose adapter, seed and tier are the arm's. Its `gpu_hours` are
-  charged to the DPO run before step 1 (`loop.run(pre_charged_gpu_hours=…)` → `GpuBudget.pre_charge`): the DPO arm
-  gets cap − warm start − sampling, recorded as `budget.pre_charged_gpu_hours` and `data.sampling`; the manifest's
-  `gpu_hours` include them. `budget.run_steps` always takes the first step (its length is unknown), so sampling that
-  left less than one step of the cap gives one step and an overrun, recorded as such.
+- Sampling cost is charged per arm, every attempt: the sampling ledger `<SFT run>/sampling-ledger.jsonl` (fixed per
+  seed, so another samples path is no fresh account) holds `started` / `ended` events per sampling attempt, keyed by
+  the arm (tier, seed, student pin, warm-start adapter sha256, cap). `sample.py` writes `started` before its clock and
+  `ended` (finished | failed + GPU-hours) when it stops, and refuses to start while the arm has an unended or a
+  finished attempt (no best-of-N). DPO refuses while an attempt has no end (record its hours with `sample.py
+  --record-lost-attempt <id> --gpu-hours <h>`), requires exactly one finished attempt naming this samples file with
+  these bytes, and charges the SUM of all ended attempts before step 1 (`loop.run(pre_charged_gpu_hours=…)` →
+  `GpuBudget.pre_charge`), recorded as `budget.pre_charged_gpu_hours` and `data.sampling_ledger`; the manifest's
+  `gpu_hours` include them. A DPO arm with nothing left (cap − warm − sampling <= 0) is refused before model work.
+  `budget.run_steps` always takes the first step (its length is unknown), so sampling that left less than one step
+  gives one step and an overrun, recorded as such. A run that ends with zero steps (any technique) raises
+  `loop.NoStepsError` and writes a `failed` manifest, never `finished`.
+- The samples file also needs the sampler's record (`<samples>.sampling.json`): finished, matching the bytes, the
+  warm start's adapter, seed and tier; at tier 2 `gate_pinned` must be true (tier 1: null).
 
 Tier-2 DPO is coded and tested at the pair level, but cannot run until tier-2 SFT exists (D-19).
 
@@ -103,12 +111,14 @@ Sampling (`sample.py`), choices the plan does not fix (unregistered; recorded in
 - Tier-1 outcome: correct iff the decider's first-word letter (`distill.strict_letter`) is the gold letter; no
   readable letter or the action question's C (defer) is undecided; another letter is wrong (the orientation
   question's C, unclear, is wrong where it is not the gold letter).
-- Draws `dpo.py`'s schema cannot hold are dropped and counted, never altered: empty completions, `<think>` in
-  content, and at tier 2 episodes that exhausted the tool budget (the "No more tool calls" user turn is neither an
-  assistant nor a tool turn) or ended without an answer. Those tier-2 drops remove samples that would mostly be
-  rejected ones; the counts are in the sampling record.
-- A failed sampler writes `<samples>.sampling-failed-<UTC time>.json` (with the GPU-hours it spent) and no samples
-  file; those hours are not charged to any run automatically.
+- `dpo.py`'s tier-2 schema holds every episode as the loop ran it: past the budget the loop's over-budget tool
+  errors, the fixed "No more tool calls. Answer now with the JSON object." user turn (exactly that text, right after
+  the budget's tool results), then one answer or tool calls answered by the error; an empty final answer (no answer:
+  the gate fails it). Tier-1 completions may be empty (never correct). The one draw the schema cannot hold, `<think>`
+  in content, is counted, and a sampling with any such draw fails (recorded as a failed attempt, hours charged);
+  `allow_drops` is a test-only injected override.
+- The gate must be the pinned release (see GRPO); `--snapshots` and `--explain-prompt` go through
+  `config.check_input_path` (the held-out path refusal of the data paths); `--max-new-tokens` < 1 is refused.
 
 GRPO (Task 1.8), choices the plan does not fix (unregistered; recorded in the manifest's config / data):
 - `grpo_group_size` G = 8, `grpo_temperature` 1.0, `grpo_kl_coef` 0.04 (DeepSeekMath's GRPO), `max_new_tokens` 1024
@@ -119,9 +129,16 @@ GRPO (Task 1.8), choices the plan does not fix (unregistered; recorded in the ma
   the chat template from their parsed content and tool calls (as a server does), not replayed as generated bytes.
 - The reference for the KL term is the SFT adapter's weights as loaded, swapped into the LoRA parameters for each
   reference pass (no second model in memory).
-- The gate is the `--labelgen` binary. Its sha256 and, when `go version -m` can read it, its `vcs.revision` are
-  recorded with `pinned` (= STUDY.lock's `di_agent_commit`, not modified); an unpinned build warns but is not
-  refused (a binary built in a worktree carries no VCS stamp).
+- The gate is the `--labelgen` binary. `rollout.labelgen_info` reads the Go build stamp from its bytes
+  (`vcs.revision`, `vcs.modified`; no `go` needed); `grpo.py` and `sample.py` refuse, before any model work, a binary
+  that is not a clean build of STUDY.lock's `di_agent_commit` (build it with `git checkout <di_agent_commit> && go
+  build -buildvcs=true ./cmd/labelgen`). Tests opt out only through an injected `allow_unpinned_gate` argument (no
+  flag, no env var), recorded as `gate_pinned: false` -- which DPO refuses. Every GRPO step (and the sampler before
+  it writes) re-hashes the binary and re-reads its tool schemas; a change fails the run (failed manifest, hours
+  charged). A `labelgen tools` process that exits non-zero fails the episode (`ToolServerError`), never scored.
+- Policy and reference log-probabilities are taken at the sampling temperature (logits / `grpo_temperature`), so the
+  update is on-policy for any T; `HfPolicy` keeps the sampling log-probs (`Turn.gen_logprobs`) and a test checks
+  they equal the recomputed ones.
 - Tier-1 GRPO is refused until D-18 fixes the tier-1 reward; tier-2 GRPO cannot run on real data until tier-2 SFT
   exists (D-19); its tests use a fabricated tier-2 SFT run (a random LoRA adapter on the tiny model).
 

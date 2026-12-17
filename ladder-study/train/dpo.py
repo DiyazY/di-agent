@@ -18,11 +18,21 @@ Preference samples JSONL, one sample per line, exactly these keys:
 ``tier``                  1 or 2, the config's tier
 ``question``              tier 1: ``action`` or ``orientation``; tier 2: absent
 ``sample``                integer >= 0: which draw of this (item, question) it is; repeats refused
-``completion``            tier 1: the sampled answer text (thinking off, as the decider runs)
+``completion``            tier 1: the sampled answer text (thinking off, as the decider runs;
+                          may be empty: the decider reads no letter, so never ``correct``)
 ``messages``              tier 2: the sampled episode after the system and user message --
                           ``{"role": "assistant", "content", "tool_calls"?}`` and tool results
-                          ``{"role": "tool", "content", "tool_call_id"}``, ending in an
-                          assistant answer without tool calls; no reasoning fields
+                          ``{"role": "tool", "content", "tool_call_id"}`` as the tool loop
+                          (``pilot/tier2_llm.run_episode``) built them; no reasoning fields.
+                          Past the tool budget (6 calls, 10 for Explain) the loop's own turns
+                          appear: over-budget calls answered ``{"error": "no more tool calls"}``,
+                          then once the user turn ``{"role": "user", "content": "No more tool
+                          calls. Answer now with the JSON object."}`` (exactly that text, right
+                          after the budget's tool results), then one assistant turn: the
+                          answer, or tool calls again (each answered by that error, and the
+                          episode ends there without an answer). Otherwise the episode ends in
+                          an assistant turn without tool calls, whose content may be empty
+                          (no answer: the gate fails it)
 ``tools``                 tier 2: the tool schemas the episode offered: by name exactly the
                           record's registry's (STUDY.lock ``tier2_tools`` for ``review``,
                           ``explain_served_from_snapshots`` for ``explain``), and identical
@@ -61,15 +71,28 @@ canonical order, shuffled by ``random.Random("dpo-pairs:<seed>:<item key>")``, z
 min(#chosen, #rejected) pairs per item, each completion in at most one pair; the rest are
 ``unpaired``. Deterministic given the seed and the file's content (not its line order).
 
-Sampling record. The samples file has a sidecar, ``<samples>.sampling.json``
-(``sampling_record_path``), written by ``train/sample.py``: at least ``status``
-(``finished``), ``samples_sha256`` (the sha256 of the samples file's bytes),
-``source_adapter_sha256``, ``seed``, ``tier`` and ``gpu_hours`` (what drawing the samples
-cost). Plan, Matched budget: the cap is per arm, so the sampling is the DPO arm's cost.
-``build`` refuses a samples file without a finished record that matches its bytes, the warm
-start's adapter and the arm's seed and tier; ``main`` charges the record's ``gpu_hours`` to
-the run's budget before step 1 (``loop.run(pre_charged_gpu_hours=…)``), so the DPO run gets
-cap − warm start − sampling. The record goes into the manifest's ``data.sampling``.
+Sampling cost (plan, Matched budget: the cap is per arm, so sampling is the DPO arm's
+cost, every attempt of it). The sampling ledger ``<warm start run>/sampling-ledger.jsonl``
+(``LEDGER_NAME``) lives in the SFT run directory, fixed per seed, so another samples path
+cannot start a fresh account. Each line is a ``started`` or ``ended`` event of one sampling
+attempt, keyed by the arm (``arm_key``: tier, seed, student pin, warm-start adapter sha256,
+cap). ``train/sample.py`` appends ``started`` before the clock starts and ``ended``
+(``finished`` | ``failed``, its GPU-hours; ``finished`` also names the samples file and its
+sha256) when it stops; it refuses to start while the arm has an attempt without an end or a
+finished attempt (no best-of-N). ``build`` refuses while an attempt has no end (a crash that
+wrote nothing: record its hours with ``sample.py --record-lost-attempt <id> --gpu-hours
+<h>``, or remove the arm's samples and its ledger lines and sample again from scratch --
+nothing is guessed), requires exactly one finished attempt naming this samples file with
+these bytes, and charges the SUM of every ended attempt's GPU-hours to the run's budget
+before step 1 (``loop.run(pre_charged_gpu_hours=…)``): the DPO run gets cap − warm start −
+all sampling, and is refused before any model work when that is <= 0.
+
+The samples file also has the sampler's record, ``<samples>.sampling.json``
+(``sampling_record_path``): ``status`` finished, ``samples_sha256``,
+``source_adapter_sha256``, ``seed``, ``tier``, ``gpu_hours``, ``gate_pinned`` (tier 2:
+must be true -- the gate is frozen at the pinned release; tier 1: null, no gate) and the
+generation settings; it must match the bytes read and goes into the manifest's
+``data.sampling`` with the ledger's totals.
 
 Prompts are rebuilt from the record by the evaluation's own code, as in ``distill.py``.
 Loss: standard (sigmoid) DPO, ``-log σ(β·((π_c − ρ_c) − (π_r − ρ_r)))``, with π / ρ the
@@ -85,8 +108,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
+import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
@@ -100,7 +126,8 @@ for _d in (HERE, STUDY / "pilot"):
 import distill  # noqa: E402
 import loop as L  # noqa: E402
 import sft  # noqa: E402
-from config import ConfigError, TrainConfig, load_config, read_lock  # noqa: E402
+import prompts as P  # noqa: E402
+from config import ConfigError, TrainConfig, check_input_path, load_config, read_lock  # noqa: E402
 
 SAMPLE_KEYS_1 = {"item_id", "tier", "question", "sample", "completion", "gate_passed", "outcome",
                  "source_adapter_sha256", "seed"}
@@ -141,7 +168,131 @@ class PreferencePair:
 # --- samples -------------------------------------------------------------------------
 
 SAMPLING_SUFFIX = ".sampling.json"
-SAMPLING_REQUIRED = ("status", "samples_sha256", "source_adapter_sha256", "seed", "tier", "gpu_hours")
+SAMPLING_REQUIRED = ("status", "samples_sha256", "source_adapter_sha256", "seed", "tier", "gpu_hours",
+                     "gate_pinned")
+LEDGER_NAME = "sampling-ledger.jsonl"
+OVER_BUDGET = json.dumps({"error": "no more tool calls"})  # pilot/tier2_llm.run_episode's tool message past the budget
+
+
+# --- the sampling ledger (module docstring, "Sampling cost") ---------------------------
+
+def arm_key(cfg: TrainConfig, adapter_hash: str) -> dict:
+    pin = cfg.student_pin
+    return {"technique": "dpo", "tier": cfg.tier, "seed": cfg.seed, "student_checkpoint_id": pin.repo,
+            "student_checkpoint_revision": pin.revision, "warm_start_adapter_sha256": adapter_hash,
+            "cap_gpu_hours": cfg.cap_gpu_hours}
+
+
+def ledger_path(cfg: TrainConfig) -> Path:
+    return Path(cfg.warm_start_adapter) / LEDGER_NAME
+
+
+def _hours(h, where: str) -> float:
+    if isinstance(h, bool) or not isinstance(h, (int, float)) or not math.isfinite(h) or h < 0:
+        raise SampleError(f"{where}: gpu_hours must be a finite number >= 0, got {h!r}")
+    return float(h)
+
+
+def read_ledger(cfg: TrainConfig, adapter_hash: str) -> dict:
+    """This arm's attempts: {attempt id: {"started": entry, "ended": entry | None}}."""
+    path = ledger_path(cfg)
+    key = arm_key(cfg, adapter_hash)
+    out: dict = {}
+    if not path.exists():
+        return out
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError as err:
+            raise SampleError(f"{path}:{n}: not JSON: {err}") from err
+        if not isinstance(e, dict) or e.get("event") not in ("started", "ended") or not isinstance(e.get("attempt"), str):
+            raise SampleError(f"{path}:{n}: a ledger line is a started or ended event of an attempt")
+        if e.get("arm") != key:
+            continue
+        a = out.setdefault(e["attempt"], {"started": None, "ended": None})
+        if a[e["event"]] is not None:
+            raise SampleError(f"{path}:{n}: attempt {e['attempt']} {e['event']} twice")
+        if e["event"] == "ended":
+            if a["started"] is None:
+                raise SampleError(f"{path}:{n}: attempt {e['attempt']} ended before it started")
+            if e.get("status") not in ("finished", "failed"):
+                raise SampleError(f"{path}:{n}: an ended attempt is finished or failed")
+            _hours(e.get("gpu_hours"), f"{path}:{n}")
+        a[e["event"]] = e
+    return out
+
+
+def _append(cfg: TrainConfig, entry: dict) -> None:
+    with open(ledger_path(cfg), "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _open_message(cfg: TrainConfig, open_ids) -> str:
+    return (f"{ledger_path(cfg)}: sampling attempt(s) {sorted(open_ids)} started and never ended (a crash that "
+            "wrote nothing); their GPU-hours are this arm's. Record each one's hours with `train/sample.py --config "
+            "<cfg> --record-lost-attempt <id> --gpu-hours <h>`, or remove this arm's samples and its ledger lines "
+            "and sample again from scratch")
+
+
+def begin_sampling(cfg: TrainConfig, adapter_hash: str, samples_path) -> str:
+    """The sampler's ``started`` event; refuses an arm with an unended or a finished attempt."""
+    attempts = read_ledger(cfg, adapter_hash)
+    open_ids = [k for k, a in attempts.items() if a["ended"] is None]
+    if open_ids:
+        raise SampleError(_open_message(cfg, open_ids))
+    done = [k for k, a in attempts.items() if a["ended"]["status"] == "finished"]
+    if done:
+        raise SampleError(f"{ledger_path(cfg)}: this arm has a finished sampling already ({done[0]}, "
+                          f"{attempts[done[0]]['ended']['samples']}); one sampling per arm (no best-of-N)")
+    attempt = uuid.uuid4().hex
+    _append(cfg, {"event": "started", "attempt": attempt, "arm": arm_key(cfg, adapter_hash),
+                  "samples": str(Path(samples_path).resolve()), "at": _now()})
+    return attempt
+
+
+def end_sampling(cfg: TrainConfig, adapter_hash: str, attempt: str, status: str, gpu_hours: float,
+                 samples_path=None, samples_sha256: str | None = None, note: str | None = None) -> None:
+    entry = {"event": "ended", "attempt": attempt, "arm": arm_key(cfg, adapter_hash), "status": status,
+             "gpu_hours": _hours(gpu_hours, "ended attempt"), "at": _now()}
+    if status == "finished":
+        entry.update(samples=str(Path(samples_path).resolve()), samples_sha256=samples_sha256)
+    if note:
+        entry["note"] = note
+    _append(cfg, entry)
+
+
+def record_lost_attempt(cfg: TrainConfig, adapter_hash: str, attempt: str, gpu_hours: float) -> None:
+    """The user's record of an attempt that never ended: failed, with the hours they give."""
+    attempts = read_ledger(cfg, adapter_hash)
+    if attempt not in attempts or attempts[attempt]["ended"] is not None:
+        raise SampleError(f"{ledger_path(cfg)}: {attempt} is not an unended attempt of this arm")
+    end_sampling(cfg, adapter_hash, attempt, "failed", gpu_hours, note="recorded by the user (lost attempt)")
+
+
+def sampling_charge(cfg: TrainConfig, adapter_hash: str, samples_path, samples_sha256: str) -> dict:
+    """What DPO charges for this arm's sampling (module docstring); raises ``SampleError``."""
+    attempts = read_ledger(cfg, adapter_hash)
+    open_ids = [k for k, a in attempts.items() if a["ended"] is None]
+    if open_ids:
+        raise SampleError(_open_message(cfg, open_ids))
+    done = [a["ended"] for a in attempts.values() if a["ended"]["status"] == "finished"]
+    if len(done) != 1:
+        raise SampleError(f"{ledger_path(cfg)}: {len(done)} finished samplings for this arm; DPO reads exactly one")
+    fin = done[0]
+    if fin.get("samples") != str(Path(samples_path).resolve()) or fin.get("samples_sha256") != samples_sha256:
+        raise SampleError(f"{ledger_path(cfg)}: the arm's finished sampling wrote {fin.get('samples')} "
+                          f"({fin.get('samples_sha256')}); this config's samples are {samples_path} ({samples_sha256})")
+    hours = sum(a["ended"]["gpu_hours"] for a in attempts.values())
+    return {"attempts": len(attempts), "failed": len(attempts) - 1, "gpu_hours": hours,
+            "finished_attempt": fin["attempt"]}
 
 
 def sampling_record_path(samples_path) -> Path:
@@ -170,15 +321,18 @@ def read_sampling_record(samples_path, samples_sha256: str, adapter_hash: str, c
                           "and must be charged (train/sample.py writes it)") from e
     if not isinstance(rec, dict) or any(k not in rec for k in SAMPLING_REQUIRED):
         raise SampleError(f"{path}: a sampling record has at least {list(SAMPLING_REQUIRED)}")
-    h = rec["gpu_hours"]
     checks = (("status", rec["status"], "finished"), ("samples_sha256", rec["samples_sha256"], samples_sha256),
               ("source_adapter_sha256", rec["source_adapter_sha256"], adapter_hash),
               ("seed", rec["seed"], cfg.seed), ("tier", rec["tier"], cfg.tier))
     for name, got, want in checks:
         if got != want or type(got) is bool:
             raise SampleError(f"{path}: {name} {got!r}, expected {want!r}")
-    if isinstance(h, bool) or not isinstance(h, (int, float)) or not math.isfinite(h) or h < 0:
-        raise SampleError(f"{path}: gpu_hours must be a finite number >= 0, got {h!r}")
+    _hours(rec["gpu_hours"], str(path))
+    if cfg.tier == 2 and rec["gate_pinned"] is not True:
+        raise SampleError(f"{path}: the samples were scored by a gate that is not the pinned release "
+                          f"(gate_pinned {rec['gate_pinned']!r}); the gate is frozen at STUDY.lock's di_agent_commit")
+    if cfg.tier == 1 and rec["gate_pinned"] is not None:
+        raise SampleError(f"{path}: tier 1 has no gate; gate_pinned must be null")
     return rec
 
 
@@ -197,23 +351,51 @@ def read_samples(path: str, read_hashes: dict | None = None) -> list[dict]:
     return out
 
 
-def _check_tier2_messages(msgs, where: str) -> None:
+def _check_tier2_messages(msgs, where: str, max_calls: int) -> None:
+    """The episode as ``pilot/tier2_llm.run_episode`` builds it (module docstring)."""
     if not isinstance(msgs, list) or not msgs:
         raise SampleError(f"{where}: messages must be a non-empty list")
+    tools_seen, budget_turn = 0, None
     for i, m in enumerate(msgs):
         w = f"{where}: messages[{i}]"
-        if not isinstance(m, dict) or m.get("role") not in ("assistant", "tool"):
-            raise SampleError(f"{w}: only assistant and tool turns follow the system and user message")
+        if not isinstance(m, dict) or m.get("role") not in ("assistant", "tool", "user"):
+            raise SampleError(f"{w}: only assistant, tool and the budget's user turn follow the system and user message")
         if m["role"] == "tool":
             if set(m) != {"role", "content", "tool_call_id"} or not isinstance(m["content"], str):
                 raise SampleError(f"{w}: a tool turn is {{role, content, tool_call_id}}")
+            tools_seen += 1
+            if tools_seen > max_calls and m["content"] != OVER_BUDGET:
+                raise SampleError(f"{w}: past the budget of {max_calls} calls a tool turn is the loop's "
+                                  f"{OVER_BUDGET}")
+        elif m["role"] == "user":
+            if set(m) != {"role", "content"} or m["content"] != P.NO_MORE_CALLS:
+                raise SampleError(f"{w}: the only user turn is the loop's {P.NO_MORE_CALLS!r}")
+            if budget_turn is not None or i == 0 or msgs[i - 1]["role"] != "tool" or tools_seen < max_calls:
+                raise SampleError(f"{w}: {P.NO_MORE_CALLS!r} comes once, right after the budget's "
+                                  f"{max_calls} tool results")
+            budget_turn = i
         elif not set(m) <= {"role", "content", "tool_calls"} or not isinstance(m.get("content", ""), str):
             raise SampleError(f"{w}: an assistant turn is {{role, content, tool_calls?}} (no reasoning fields)")
         if isinstance(m.get("content"), str) and distill.THINK_TAG in m["content"]:
             raise SampleError(f"{w}: {distill.THINK_TAG} in content")
-    last = msgs[-1]
-    if last["role"] != "assistant" or last.get("tool_calls") or not (last.get("content") or "").strip():
-        raise SampleError(f"{where}: the episode must end in an assistant answer without tool calls")
+    if budget_turn is None:
+        last = msgs[-1]
+        if tools_seen >= max_calls:
+            raise SampleError(f"{where}: the budget of {max_calls} calls was used without the loop's "
+                              f"{P.NO_MORE_CALLS!r} turn")
+        if last["role"] != "assistant" or last.get("tool_calls"):
+            raise SampleError(f"{where}: the episode must end in an assistant turn without tool calls")
+        return
+    after = msgs[budget_turn + 1:]
+    if not after or after[0]["role"] != "assistant":
+        raise SampleError(f"{where}: one assistant turn follows {P.NO_MORE_CALLS!r}")
+    calls = after[0].get("tool_calls") or []
+    if not calls and len(after) != 1:
+        raise SampleError(f"{where}: the answer after {P.NO_MORE_CALLS!r} ends the episode")
+    if calls and (len(after) != 1 + len(calls) or any(m["role"] != "tool" or m["content"] != OVER_BUDGET
+                                                      for m in after[1:])):
+        raise SampleError(f"{where}: tool calls after {P.NO_MORE_CALLS!r} are each answered {OVER_BUDGET} and end "
+                          "the episode")
 
 
 def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None, where: str) -> None:
@@ -245,8 +427,8 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
         if s["question"] == "orientation" and not rec["undirected"]:
             raise SampleError(f"{where}: an orientation sample for a directed candidate")
         c = s["completion"]
-        if not isinstance(c, str) or not c.strip():
-            raise SampleError(f"{where}: completion must be non-empty text")
+        if not isinstance(c, str):
+            raise SampleError(f"{where}: completion must be text")
         if distill.THINK_TAG in c:
             raise SampleError(f"{where}: {distill.THINK_TAG} in the completion (the decider runs thinking off)")
         gold = sft.action_letter(rec) if s["question"] == "action" else sft.orientation_letter(rec)
@@ -268,7 +450,8 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
     if sorted(map(str, names)) != sorted(want):
         raise SampleError(f"{where}: offered tools {names}, the record's registry {rec.get('registry')!r} offers "
                           f"{want} (STUDY.lock)")
-    _check_tier2_messages(s["messages"], where)
+    _check_tier2_messages(s["messages"], where,
+                          P.EXPLAIN_MAX_CALLS if rec.get("task") == "explain" else P.REASON_MAX_CALLS)
 
 
 def side(s: dict, tier: int) -> str | None:
@@ -386,8 +569,14 @@ def build(cfg: TrainConfig, explain_prompt: str | None = None,
     records = {r["id"]: r for r in recs}
     warm = L.check_warm_start(cfg, hashes)
     raw_pairs, rep = select_pairs(read_samples(cfg.preference_samples, hashes), records, cfg, warm.adapter_sha256)
-    rep["sampling"] = read_sampling_record(cfg.preference_samples, hashes[L.hash_key(cfg.preference_samples)],
-                                           warm.adapter_sha256, cfg)
+    sha = hashes[L.hash_key(cfg.preference_samples)]
+    rep["sampling"] = read_sampling_record(cfg.preference_samples, sha, warm.adapter_sha256, cfg)
+    rep["sampling_ledger"] = sampling_charge(cfg, warm.adapter_sha256, cfg.preference_samples, sha)
+    left = cfg.cap_gpu_hours - cfg.warm_start_gpu_hours - rep["sampling_ledger"]["gpu_hours"]
+    if left <= 0:
+        raise SampleError(f"the arm's cap {cfg.cap_gpu_hours} GPU-h less the warm start "
+                          f"{cfg.warm_start_gpu_hours} and all sampling {rep['sampling_ledger']['gpu_hours']} leaves "
+                          f"{left} GPU-h: no DPO step fits")
     pairs = [PreferencePair(_item_key(c), conversation(c, records[c["item_id"]], explain_prompt),
                             conversation(r, records[r["item_id"]], explain_prompt)) for c, r in raw_pairs]
     rep["reference"] = "the frozen warm start; log-probabilities precomputed before step 1 inside the run's budget"
@@ -461,12 +650,14 @@ def main(argv=None, **inject) -> int:
     ap.add_argument("--run-id")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
+    if a.explain_prompt:
+        check_input_path(a.explain_prompt, "the explain prompt")
     explain = Path(a.explain_prompt).read_text(encoding="utf-8") if a.explain_prompt else None
     hashes: dict = {}
     pairs, rep = build(cfg, explain, read_hashes=hashes)
     inject.setdefault("make_step", dpo_step)  # tests wrap dpo_step
     res = L.run(cfg, a.out, pairs, run_id=a.run_id, prompt_text=distill.prompt_text(cfg, explain),
-                data_report=rep, read_hashes=hashes, pre_charged_gpu_hours=float(rep["sampling"]["gpu_hours"]),
+                data_report=rep, read_hashes=hashes, pre_charged_gpu_hours=float(rep["sampling_ledger"]["gpu_hours"]),
                 **inject)
     print(f"{rep['pairs']} pairs from {rep['items_with_pair']} of {rep['items']} items; {res.steps} steps, "
           f"stopped by {res.stopped_by}; manifest {res.manifest_path}")

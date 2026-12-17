@@ -97,22 +97,51 @@ class DpoFixture(Fixture):
         m.update(fields)
         p.write_text(json.dumps(m))
 
-    def samples(self, rows, name="samples.jsonl", sampling_gpu_hours=0.0):
+    def samples(self, rows, name="samples.jsonl", sampling_gpu_hours=0.0, gate_pinned="auto"):
         """The samples file and the sampler's record next to it (as train/sample.py writes it)."""
         path = write_jsonl(self.root / "samples" / name, rows)
         first = rows[0] if rows else {}
+        tier = first.get("tier", 1)
         D.sampling_record_path(path).unlink(missing_ok=True)
         D.write_sampling_record(path, {"status": "finished", "samples_sha256": hashlib.sha256(
             Path(path).read_bytes()).hexdigest(), "source_adapter_sha256": first.get("source_adapter_sha256", ""),
-            "seed": first.get("seed", SEED), "tier": first.get("tier", 1), "gpu_hours": sampling_gpu_hours})
+            "seed": first.get("seed", SEED), "tier": tier, "gpu_hours": sampling_gpu_hours,
+            "gate_pinned": (None if tier == 1 else True) if gate_pinned == "auto" else gate_pinned})
         return path
+
+    def ledger(self, raw, gpu_hours=None, failed=(), open_attempts=0):
+        """The arm's sampling ledger in the SFT run, rewritten: ``failed`` attempts' hours, attempts that
+        never ended, and one finished attempt naming the config's samples (hours: the record's)."""
+        try:
+            cfg = C.make_config(raw)
+        except C.ConfigError:
+            return None  # a config the test expects refused
+        path = cfg.preference_samples
+        adapter = json.loads((Path(cfg.warm_start_adapter) / MF.MANIFEST_NAME).read_text())["training"][
+            "adapter_sha256"]
+        if gpu_hours is None:
+            gpu_hours = json.loads(D.sampling_record_path(path).read_text())["gpu_hours"]
+        key = D.arm_key(cfg, adapter)
+        lines = []
+        for i, h in enumerate(failed):
+            lines += [{"event": "started", "attempt": f"failed-{i}", "arm": key},
+                      {"event": "ended", "attempt": f"failed-{i}", "arm": key, "status": "failed", "gpu_hours": h}]
+        lines += [{"event": "started", "attempt": f"open-{i}", "arm": key} for i in range(open_attempts)]
+        lines += [{"event": "started", "attempt": "fin", "arm": key},
+                  {"event": "ended", "attempt": "fin", "arm": key, "status": "finished", "gpu_hours": gpu_hours,
+                   "samples": str(Path(path).resolve()),
+                   "samples_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}]
+        D.ledger_path(cfg).write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+        return cfg
 
     def draw(self, run, rows, tier=1, **kw):
         m = json.loads((run / MF.MANIFEST_NAME).read_text())
         kw.setdefault("warm_start_gpu_hours", m["gpu_hours"])
         kw.setdefault("train_data", [self.t1_path if tier == 1 else self.t2_path])
-        return self.raw(technique="dpo", tier=tier, warm_start_adapter=str(run),
-                        preference_samples=self.samples(rows), **kw)
+        raw = self.raw(technique="dpo", tier=tier, warm_start_adapter=str(run),
+                       preference_samples=self.samples(rows), **kw)
+        self.ledger(raw)
+        return raw
 
     def dcfg(self, run, rows, **kw):
         return C.make_config(self.draw(run, rows, **kw))

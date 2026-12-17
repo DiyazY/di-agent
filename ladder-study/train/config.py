@@ -178,6 +178,25 @@ def check_traces_path(path: str | os.PathLike, what: str = "teacher traces", exi
     return str(path)
 
 
+def check_input_path(path: str | os.PathLike, what: str, is_dir: bool = False) -> str:
+    """Another input a training run reads (the tier-2 snapshots directory, the filled
+    explain-v2 prompt): the same held-out refusal as the data paths -- track's held-out
+    guard, no ``HELDOUT_DIRS`` directory on the path as written or resolved (for a
+    directory, its own name included), no file named after one -- and it must exist."""
+    raw = Path(path)
+    if T.is_heldout_path(raw):
+        raise ConfigError(f"{path}: held-out path (real set or test split); training never reads it")
+    for p in (raw, raw.resolve()):
+        parts = p.parts if is_dir else p.parts[:-1]
+        d = next((part for part in parts if part.lower() in HELDOUT_DIRS), None)
+        if d or (not is_dir and _HELDOUT_STEM.match(p.stem.lower())):
+            raise ConfigError(f"{path}: {what} under a held-out directory ({d!r}) or named like one ({p.name!r}); "
+                              f"refused: {', '.join(HELDOUT_DIRS)}")
+    if not (raw.resolve().is_dir() if is_dir else raw.resolve().is_file()):
+        raise ConfigError(f"{path}: {what} is not an existing {'directory' if is_dir else 'file'}")
+    return str(path)
+
+
 # --- config ------------------------------------------------------------------------
 
 def _int(x, name: str, lo: int) -> int:

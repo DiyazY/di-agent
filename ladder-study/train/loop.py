@@ -81,6 +81,10 @@ class ChatTemplateError(ValueError):
     """A conversation the tokenizer's chat template cannot be trained on safely."""
 
 
+class NoStepsError(RuntimeError):
+    """A run whose budget left no optimizer step: recorded as failed, never as a trained arm."""
+
+
 class WarmStartError(ValueError):
     """A warm start a DPO or GRPO run must not continue from."""
 
@@ -431,6 +435,10 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
             done, stopped_by = run_steps(logged, budget, cfg.max_steps)
         if done != len(losses):
             raise RuntimeError(f"run_steps counted {done} steps, {len(losses)} were logged")
+        if done == 0:
+            # the cap left no step: the adapter would be the starting one, never a trained arm
+            raise NoStepsError(f"no optimizer step fit in the budget (stopped by {stopped_by}); the run is failed, "
+                               "not finished")
         model.save_pretrained(out / ADAPTER_DIR)
         adapter_hash = adapter_sha256(out / ADAPTER_DIR)
         status = "finished"

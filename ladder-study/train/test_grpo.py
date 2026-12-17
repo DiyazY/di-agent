@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -309,6 +310,38 @@ class TestDumps(unittest.TestCase):
         self.assertEqual((d.every, d.n), (50, 20))
 
 
+class TestGatePin(unittest.TestCase):
+    """The gate is the labelgen binary; it must be a clean build of STUDY.lock's di_agent_commit."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.commit = C.read_lock()["di_agent_commit"]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake(self, stamp: bytes, name="labelgen") -> str:
+        p = Path(self.tmp.name) / name
+        p.write_bytes(b"\x7fELF..." + stamp + b"...")
+        p.chmod(0o755)
+        return str(p)
+
+    def test_pinned_only_for_a_clean_build_of_the_commit(self):
+        ok = self.fake(b"build\tvcs.revision=" + self.commit.encode() + b"\nbuild\tvcs.modified=false\n")
+        info = RO.labelgen_info(ok)
+        self.assertEqual((info["vcs_revision"], info["vcs_modified"], info["pinned"]), (self.commit, False, True))
+        self.assertTrue(RO.require_pinned(info))
+        for name, stamp in {"other commit": b"build\tvcs.revision=" + b"0" * 40 + b"\nbuild\tvcs.modified=false\n",
+                            "modified": b"build\tvcs.revision=" + self.commit.encode() + b"\nbuild\tvcs.modified=true\n",
+                            "no stamp": b"", "no modified flag": b"build\tvcs.revision=" + self.commit.encode() + b"\n"}.items():
+            info = RO.labelgen_info(self.fake(stamp, name.replace(" ", "-")))
+            with self.subTest(name):
+                self.assertFalse(info["pinned"])
+                with self.assertRaises(RO.GateNotPinned):
+                    RO.require_pinned(info)
+                self.assertFalse(RO.require_pinned(info, allow_unpinned=True))  # tests only: recorded as false
+
+
 # --- tier 2 against labelgen ---------------------------------------------------------------
 
 def honest_review(binary, t, action=None, cite=True):
@@ -388,21 +421,38 @@ class TestTier2Episode(Tier2Fixture):
         self.assertEqual([r["response"] for r in ep.transcript], lines)
         self.assertEqual([m["role"] for m in ep.messages], ["assistant", "tool", "tool", "assistant"])
         self.assertFalse(ep.budget_exhausted)
-        # the loss sees the generated tokens only; the tool messages are context of the second turn
-        (ids0, lab0), (ids1, lab1) = GR.labels_of(ep.turns)
-        for t, (ids, lab) in zip(ep.turns, ((ids0, lab0), (ids1, lab1))):
-            n = len(t.context_ids)
-            self.assertEqual(lab[:n], [L.IGNORE_INDEX] * n)
-            self.assertEqual(lab[n:], list(t.gen_ids))
-            self.assertEqual(ids[n:], list(t.gen_ids))
+        # the tool messages are context of the second turn ...
+        ctx1 = list(ep.turns[1].context_ids)
+        tool_tokens = set()
         for line in lines:
             span = tok(line, add_special_tokens=False)["input_ids"]
             self.assertNotIn(tok.unk_token_id, span)
-            at = [i for i in range(len(ids1) - len(span) + 1) if ids1[i:i + len(span)] == span]
-            self.assertTrue(at, "the tool message is in the second turn's context")
-            self.assertTrue(all(lab1[i + k] == L.IGNORE_INDEX for i in at for k in range(len(span))))
-        self.assertEqual(policy.seen[1][0], list(ep.turns[1].context_ids))
-        self.assertEqual(len(GR.episode_logprobs(model, ep.turns)), sum(len(t.gen_ids) for t in ep.turns))
+            self.assertTrue(any(ctx1[i:i + len(span)] == span for i in range(len(ctx1) - len(span) + 1)))
+            tool_tokens |= set(span)
+        self.assertEqual(policy.seen[1][0], ctx1)
+        # ... and the loss path (episode_logprobs, as grpo_step calls it) scores exactly the generated
+        # tokens: with position-independent logits W, d(sum log p)/dW = counts - N softmax(W), so at W = 0
+        # the gradient gives back the multiset of scored tokens
+        import torch
+        from collections import Counter
+
+        class Bag(torch.nn.Module):
+            def __init__(self, v):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.zeros(v))
+
+            def forward(self, input_ids):
+                return types.SimpleNamespace(logits=self.w.expand(1, input_ids.shape[1], -1))
+
+        bag = Bag(len(tok))
+        lp = GR.episode_logprobs(bag, ep.turns)
+        gen = [t for turn in ep.turns for t in turn.gen_ids]
+        self.assertEqual(len(lp), len(gen))
+        lp.sum().backward()
+        counts = (bag.w.grad + len(gen) / len(tok)).round().long().tolist()
+        self.assertEqual({i: c for i, c in enumerate(counts) if c}, dict(Counter(gen)))
+        self.assertTrue(any(counts[t] == 0 for t in tool_tokens - set(gen)))  # tool-only tokens never scored
+        self.assertEqual(len(GR.episode_logprobs(model, ep.turns)), len(gen))
 
     def test_budget_then_one_turn_without_tools(self):
         _, tok = self.base()
@@ -425,6 +475,62 @@ class TestTier2Episode(Tier2Fixture):
         self.assertEqual(ep.messages[-1], {"role": "tool", "content": json.dumps({"error": "no more tool calls"}),
                                            "tool_call_id": f"call_{P.REASON_MAX_CALLS}_0"})
         self.assertEqual(ep.prediction("m", 0)["answer"], "")
+
+    def test_tool_server_exit_status_fails_the_episode(self):
+        _, tok = self.base()
+        p = self.prompt()
+        broken = self.root / "labelgen-broken"
+        broken.write_text("#!/bin/sh\nexit 3\n")
+        broken.chmod(0o755)
+        # the server died at startup and the policy made no tool call: not scored as model behaviour
+        with self.assertRaises(RO.ToolServerError):
+            RO.run_tier2(Scripted(tok, ['{"suggested_action": "defer"}']), tok, p, str(broken), seed=1)
+        # a healthy server exits 0
+        RO.run_tier2(Scripted(tok, ['{"suggested_action": "defer"}']), tok, p, self.bin, seed=1)
+
+    def test_verify_labelgen_catches_a_changed_binary_or_schemas(self):
+        copy = self.root / "labelgen-copy"
+        shutil.copy2(self.bin, copy)
+        info = RO.labelgen_info(str(copy))
+        RO.offered_tools(str(copy), "review")
+        RO.verify_labelgen(info, ["review"])
+        with open(copy, "ab") as f:
+            f.write(b"\0")
+        with self.assertRaises(RO.RolloutError):
+            RO.verify_labelgen(info, ["review"])
+        # same bytes, other schemas: a script whose schema answer changes between calls
+        script = self.root / "labelgen-script"
+        state = self.root / "n"
+        good = json.dumps([{"type": "function", "function": {"name": n}} for n in D.registry_tool_names("review")])
+        bad = json.dumps([{"type": "function", "function": {"name": n, "x": 1}} for n in D.registry_tool_names("review")])
+        script.write_text(f"#!/bin/sh\nif [ -f {state} ]; then echo '{bad}'; else touch {state}; echo '{good}'; fi\n")
+        script.chmod(0o755)
+        info = RO.labelgen_info(str(script))
+        RO.offered_tools(str(script), "review")
+        with self.assertRaises(RO.RolloutError):
+            RO.verify_labelgen(info, ["review"])
+
+    def test_logprobs_at_the_sampling_temperature(self):
+        model, tok = self.base()
+        ctx = RO.context_ids(tok, [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}])
+        for T in (0.5, 1.0, 1.7):
+            pol = RO.HfPolicy(model, tok, T, 8)
+            gen, text = pol.generate(ctx, 5)
+            turn = RO._turn(pol, ctx, gen, text)
+            self.assertEqual(len(turn.gen_logprobs), len(gen))
+            import torch
+            got = GR.turn_logprobs(model, turn, T).detach()
+            with self.subTest(T=T):
+                self.assertTrue(torch.allclose(got, torch.tensor(turn.gen_logprobs), atol=1e-5), (got, turn.gen_logprobs))
+                if T != 1.0:  # the T = 1 log-probabilities are not the sampling ones
+                    self.assertFalse(torch.allclose(GR.turn_logprobs(model, turn).detach(),
+                                                    torch.tensor(turn.gen_logprobs), atol=1e-5))
+
+    def test_held_out_snapshots_refused_at_the_prompt(self):
+        held = self.root / "data" / "test" / "snapshots"
+        shutil.copytree(SNAPSHOTS, held)
+        with self.assertRaises(C.ConfigError):
+            RO.tier2_prompt(self.review, None, self.bin, str(held))
 
     def test_registry_mismatch_refused(self):
         fake = self.root / "fake-labelgen"
@@ -478,6 +584,7 @@ class TestGrpoRun(Tier2Fixture):
         model, tok = self.base()
         argv = ["--config", self.config_file(self.grpo_raw(run, **(cfg or {}))), "--out", str(self.root / out),
                 "--labelgen", self.bin, "--snapshots", SNAPSHOTS, "--explain-prompt", str(self.explain)]
+        kw.setdefault("allow_unpinned_gate", True)  # the test binary is built in a worktree: no VCS stamp
         with contextlib.redirect_stdout(io.StringIO()):
             GR.main(argv, model=model, tokenizer=tok, **kw)
         return json.loads((self.root / out / MF.MANIFEST_NAME).read_text())
@@ -501,6 +608,7 @@ class TestGrpoRun(Tier2Fixture):
         self.assertEqual(man["data"]["registries"], {"explain": sorted(D.registry_tool_names("explain")),
                                                      "review": sorted(D.registry_tool_names("review"))})
         self.assertEqual(man["data"]["prompts"], 3)
+        self.assertIs(man["data"]["gate_pinned"], False)  # the test's opt-out, recorded
         self.assertEqual(man["warm_start"]["adapter_sha256"], sft_man["training"]["adapter_sha256"])
         self.assertEqual(man["budget"]["warm_start_gpu_hours"], sft_man["gpu_hours"])
         self.assertEqual(man["training"]["adapter_sha256"], L.adapter_sha256(out / L.ADAPTER_DIR))
@@ -556,6 +664,44 @@ class TestGrpoRun(Tier2Fixture):
         self.assertAlmostEqual(man["budget"]["run_cap_gpu_hours"], 1.75)
         self.assertFalse(man["budget"]["overran"])
 
+    def test_a_changed_gate_fails_the_run(self):
+        run, _ = self.sft_run()
+        lg = self.root / "lg" / "labelgen"
+        lg.parent.mkdir()
+        shutil.copy2(self.bin, lg)
+        other = self.root / "lg" / "labelgen-stripped"
+        subprocess.run(["go", "build", "-ldflags=-s -w", "-o", str(other), "./cmd/labelgen"], cwd=GO_MODULE,
+                       check=True, capture_output=True, timeout=600)
+
+        def wrap(step):
+            def swapping(n):
+                if n == 2:
+                    os.replace(other, lg)  # another (working) build replaces the gate mid-run
+                return step(n)
+            return swapping
+
+        model, tok = self.base()
+        argv = ["--config", self.config_file(self.grpo_raw(run)), "--out", str(self.root / "swap"),
+                "--labelgen", str(lg), "--snapshots", SNAPSHOTS, "--explain-prompt", str(self.explain)]
+        with self.assertRaises(RO.RolloutError), contextlib.redirect_stdout(io.StringIO()):
+            GR.main(argv, model=model, tokenizer=tok, wrap_step=wrap, allow_unpinned_gate=True)
+        man = json.loads((self.root / "swap" / MF.MANIFEST_NAME).read_text())
+        self.assertEqual((man["status"], man["training"]["steps"]), ("failed", 1))
+        self.assertGreater(man["gpu_hours"], 0)  # the hours are charged
+
+    def test_zero_steps_is_never_finished(self):
+        run, _ = self.sft_run()
+        clock = [0.0]
+
+        def wrap(step):
+            clock[0] += 2.0 * 3600  # model load and setup took the whole cap
+            return step
+
+        with self.assertRaises(L.NoStepsError):
+            self.grpo_main(run, "grpo-zero", wrap_step=wrap, clock=lambda: clock[0])
+        man = json.loads((self.root / "grpo-zero" / MF.MANIFEST_NAME).read_text())
+        self.assertEqual((man["status"], man["training"]["steps"], man["training"]["stopped_by"]), ("failed", 0, "cap"))
+
     def test_failed_run_writes_a_failed_manifest(self):
         run, _ = self.sft_run()
 
@@ -574,6 +720,11 @@ class TestGrpoRun(Tier2Fixture):
     def test_refusals_before_model_work(self):
         run, _ = self.sft_run()
         model = Untouchable()
+        held = self.root / "data" / "test" / "snapshots"
+        shutil.copytree(SNAPSHOTS, held)
+        val_prompt = self.root / "val" / "explain-v2.filled.md"
+        val_prompt.parent.mkdir()
+        val_prompt.write_text(self.explain.read_text())
         cases = {
             "explain without its prompt": (self.grpo_raw(run), ["--labelgen", self.bin, "--snapshots", SNAPSHOTS]),
             "no labelgen": (self.grpo_raw(run), ["--labelgen", str(self.root / "nope"), "--snapshots", SNAPSHOTS,
@@ -583,13 +734,23 @@ class TestGrpoRun(Tier2Fixture):
             "a val train file": (self.grpo_raw(run, train_data=[write_jsonl(self.root / "x" / "val" / "tier2" /
                                                                             "train.jsonl", self.tasks)]),
                                  ["--labelgen", self.bin, "--snapshots", SNAPSHOTS]),
+            "snapshots under test/": (self.grpo_raw(run), ["--labelgen", self.bin, "--snapshots", str(held),
+                                                           "--explain-prompt", str(self.explain)]),
+            "explain prompt under val/": (self.grpo_raw(run), ["--labelgen", self.bin, "--snapshots", SNAPSHOTS,
+                                                               "--explain-prompt", str(val_prompt)]),
         }
         for name, (raw, extra) in cases.items():
             out = self.root / "refused"
             with self.subTest(name), self.assertRaises((ValueError, C.ConfigError)):
                 GR.main(["--config", self.config_file(raw), "--out", str(out)] + extra, model=model,
-                        tokenizer=model)
+                        tokenizer=model, allow_unpinned_gate=True)
             self.assertFalse(out.exists())
+        # the gate must be the pinned release: no opt-out, refused before any model work
+        out = self.root / "unpinned"
+        with self.assertRaises(RO.GateNotPinned):
+            GR.main(["--config", self.config_file(self.grpo_raw(run)), "--out", str(out), "--labelgen", self.bin,
+                     "--snapshots", SNAPSHOTS, "--explain-prompt", str(self.explain)], model=model, tokenizer=model)
+        self.assertFalse(out.exists())
         self.edit = json.loads((run / MF.MANIFEST_NAME).read_text())
         self.edit["technique"] = "distill"
         (run / MF.MANIFEST_NAME).write_text(json.dumps(self.edit))

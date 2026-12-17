@@ -3,6 +3,7 @@
     python ladder-study/train/sample.py --config <dpo config.json> \
         [--samples-per-prompt K] [--temperature T] [--max-new-tokens N] \
         [--labelgen <bin> --snapshots <dir> [--explain-prompt <explain-v2 filled .md>]]   # tier 2
+    python ladder-study/train/sample.py --config <dpo config.json> --record-lost-attempt <id> --gpu-hours <h>
 
 Plan, Task 1.7: preference pairs are "checker-passing correct vs checker-failing or wrong
 samples from that model" -- the Task 1.5 gold-label SFT checkpoint the DPO arm continues.
@@ -22,21 +23,29 @@ turn, scored as the decider reads it (``rollout.tier1_outcome``; no gate, ``gate
 null; the tier-1 selection is pending open decision D-18). Tier 2 is one tool-loop episode
 against its own ``labelgen tools`` process (``rollout.run_tier2``), scored by
 ``eval/harness.py::score_item`` with the redacted ``labelgen gate`` (``rollout.score_tier2``:
-gate verdict and outcome only, never the violations). The file is ``train/dpo.py``'s
-preference-samples schema; a draw that schema cannot hold is dropped and counted, never
-altered: an empty or ``<think>``-tagged completion, and at tier 2 an episode that ran out of
-tool budget (its "No more tool calls" user turn is not an assistant or tool turn) or that
-ended without an answer.
+gate verdict and outcome only, never the violations). The gate must be the pinned release
+(``rollout.require_pinned``, before any model work; tests opt out with the injected
+``allow_unpinned_gate``, recorded as ``gate_pinned: false``, which DPO refuses), and the
+binary and its tool schemas are verified again before the samples are written.
+``--snapshots`` and ``--explain-prompt`` pass ``config.check_input_path``. The file is
+``train/dpo.py``'s preference-samples schema, which holds every episode as the loop ran it
+(budget-exhausted episodes with the loop's "No more tool calls" turn, episodes without an
+answer, empty tier-1 completions); the one draw it cannot hold, a ``<think>`` tag in content,
+is counted, and a sampling with any such draw does not finish (``allow_drops`` is a
+test-only injected override).
 
-Budget. Plan, Matched budget: the cap is per arm, so sampling is the DPO arm's cost. The
-clock (``GpuBudget.from_config``: cap − warm start) starts before the model is loaded;
-items are drawn one at a time through ``budget.run_steps``, so sampling stops at the
-cap. The sampling record next to the samples file (``dpo.sampling_record_path``:
-``<samples>.sampling.json``) holds its GPU-hours, the samples' sha256, the adapter hash,
-seed, tier, the generation settings and the counts; ``dpo.py`` refuses a samples file
-without a matching finished record and charges its GPU-hours to the DPO run's budget
-before step 1. A sampler that fails writes ``<samples>.sampling-failed-<UTC time>.json``
-(status ``failed``, GPU-hours spent) and no samples file.
+Budget. Plan, Matched budget: the cap is per arm, so every sampling attempt is the DPO arm's
+cost. Before the clock starts the sampler appends a ``started`` event to the arm's ledger in
+the SFT run directory (``dpo.begin_sampling``: refused while the arm has an attempt that
+never ended, or a finished one -- no best-of-N), and when it stops an ``ended`` event
+(finished or failed, with its GPU-hours). The clock (``GpuBudget.from_config``: cap − warm
+start) starts before the model is loaded; items are drawn one at a time through
+``budget.run_steps``, so sampling stops at the cap. The sampling record next to the samples
+file (``dpo.sampling_record_path``: ``<samples>.sampling.json``) holds its GPU-hours, the
+samples' sha256, the adapter hash, seed, tier, ``gate_pinned``, the generation settings and
+the counts. ``dpo.py`` charges the sum of the ledger's ended attempts. An attempt that died
+without its ended event (a crash, a kill) blocks the arm until its hours are recorded with
+``--record-lost-attempt <id> --gpu-hours <h>``.
 
 Defaults the plan does not fix (unregistered; recorded in the sampling record): K = 4
 samples per prompt, temperature 1.0 (the policy's own distribution, no top-k / top-p), at
@@ -61,7 +70,7 @@ import gate as G  # noqa: E402
 import loop as L  # noqa: E402
 import sft  # noqa: E402
 from budget import GpuBudget, run_steps  # noqa: E402
-from config import ConfigError, TrainConfig, load_config, seed_everything  # noqa: E402
+from config import ConfigError, TrainConfig, check_input_path, load_config, seed_everything  # noqa: E402
 
 SAMPLES_PER_PROMPT = 4
 TEMPERATURE = 1.0
@@ -89,21 +98,32 @@ def load_adapter(model, warm: L.WarmStart):
 def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temperature: float = TEMPERATURE,
          max_new_tokens: Optional[int] = None, labelgen: Optional[str] = None, snapshots: Optional[str] = None,
          explain_prompt: Optional[str] = None, model=None, tokenizer=None, gate=None,
-         clock: Callable[[], float] = time.monotonic) -> dict:
-    """Draw and write the samples file and its sampling record; returns the record."""
+         clock: Callable[[], float] = time.monotonic, allow_unpinned_gate: bool = False,
+         allow_drops: bool = False) -> dict:
+    """Draw and write the samples file and its sampling record; returns the record.
+    ``allow_unpinned_gate`` and ``allow_drops`` are for tests only (injected, never flags)."""
     if cfg.technique != "dpo":
         raise ConfigError(f"sample.py draws a dpo config's preference samples, not {cfg.technique}'s")
     if isinstance(samples_per_prompt, bool) or not isinstance(samples_per_prompt, int) or samples_per_prompt < 1:
         raise ValueError(f"samples_per_prompt must be an integer >= 1, got {samples_per_prompt!r}")
+    if max_new_tokens is None:
+        max_new_tokens = MAX_NEW_TOKENS[cfg.tier]
+    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
+        raise ValueError(f"max_new_tokens must be an integer >= 1, got {max_new_tokens!r}")
+    if not (isinstance(temperature, (int, float)) and not isinstance(temperature, bool) and temperature > 0):
+        raise ValueError(f"temperature must be > 0, got {temperature!r}")
     if (model is None) != (tokenizer is None):
         raise ValueError("inject model and tokenizer together, or neither")
     if cfg.n_gpus != 1:
         raise ValueError(f"n_gpus={cfg.n_gpus}: sampling runs on one device")
-    max_new_tokens = max_new_tokens or MAX_NEW_TOKENS[cfg.tier]
     out = Path(cfg.preference_samples)
     side = D.sampling_record_path(out)
     if out.exists() or side.exists():
         raise FileExistsError(f"{out} or {side} exists; samples are never overwritten")
+    if cfg.tier == 2:
+        if not (labelgen and snapshots):
+            raise ConfigError("tier-2 sampling needs --labelgen and --snapshots")
+        check_input_path(snapshots, "the snapshots directory", is_dir=True)
     hashes: dict = {}
     recs = sft.read_records(cfg, hashes)
     warm = L.check_warm_start(cfg, hashes)
@@ -113,13 +133,15 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
               "student_checkpoint_revision": cfg.student_pin.revision,
               "train_data": {k: hashes[k] for k in sorted(hashes)}, "n_gpus": cfg.n_gpus,
               "cap_gpu_hours": cfg.cap_gpu_hours, "warm_start_gpu_hours": cfg.warm_start_gpu_hours,
-              "generation": "pure temperature sampling, seeded per (seed, item, question, draw, turn)"}
+              "generation": "pure temperature sampling, seeded per (seed, item, question, draw, turn)",
+              "gate_pinned": None}
+    lg = None
     if cfg.tier == 1:
         units = [(rec, q, f"{rec['id']}#{q}") for rec, q in RO.tier1_units(recs)]
     else:
-        if not (labelgen and snapshots):
-            raise ConfigError("tier-2 sampling needs --labelgen and --snapshots")
-        record["labelgen"] = RO.labelgen_info(labelgen)
+        lg = RO.labelgen_info(labelgen)
+        record["gate_pinned"] = RO.require_pinned(lg, allow_unpinned_gate)
+        record["labelgen"] = lg
         record["snapshots"] = str(Path(snapshots).resolve())
         units = [(RO.tier2_prompt(r, explain_prompt, labelgen, snapshots), None, r["id"]) for r in recs]
         record["registries"] = {reg: sorted(t["function"]["name"] for t in RO.offered_tools(labelgen, reg))
@@ -127,14 +149,17 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
         gate = gate or G.LabelgenGate(labelgen)
     if not units:
         raise ValueError("no train items to sample")
+    # the ledger's started event, before the clock and any generation (refuses an unended or finished attempt)
+    attempt = D.begin_sampling(cfg, warm.adapter_sha256, out)
+    record["attempt"] = attempt
     budget = GpuBudget.from_config(cfg, clock=clock)
     budget.start()
     record["started_at"] = _now_iso()
     seed_everything(cfg.seed)
     rows: list[dict] = []
-    counts = {"drawn": 0, "written": 0, "dropped": {"empty": 0, "think_tag": 0, "budget_exhausted": 0,
-                                                     "no_answer": 0}}
+    counts = {"drawn": 0, "written": 0, "dropped": {"think_tag": 0}}
     done, stopped_by = 0, "error"
+    body = None
     try:
         if model is None:
             model, tokenizer = L.load_student(cfg)
@@ -156,6 +181,12 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
 
         done, stopped_by = run_steps(one, budget, len(units))
         counts["written"] = len(rows)
+        if lg is not None:
+            RO.verify_labelgen(lg, record["registries"])  # the gate used is the one recorded
+        dropped = sum(counts["dropped"].values())
+        if dropped and not allow_drops:
+            raise D.SampleError(f"{dropped} draws could not be written ({counts['dropped']}); a sampling that drops "
+                                "draws does not finish (the dropped set would bias the pairs)")
         body = "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
         tmp = out.with_name(out.name + ".tmp")
         tmp.write_bytes(body)
@@ -172,19 +203,16 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
                       items_done=done, stopped_by=stopped_by, counts=counts)
         if record["status"] == "finished":
             D.write_sampling_record(out, record)
+            D.end_sampling(cfg, warm.adapter_sha256, attempt, "finished", budget.elapsed_gpu_hours, out,
+                           record["samples_sha256"])
         else:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            with open(out.with_name(f"{out.name}.sampling-failed-{stamp}.json"), "x", encoding="utf-8") as f:
-                json.dump(record, f, indent=1, sort_keys=True)
+            D.end_sampling(cfg, warm.adapter_sha256, attempt, "failed", budget.elapsed_gpu_hours)
     return record
 
 
 def _tier1_row(policy, tokenizer, rec, question, k, seed, counts) -> Optional[dict]:
     turn = RO.tier1_turn(policy, tokenizer, rec, question, seed)
     text = turn.text
-    if not text.strip():
-        counts["dropped"]["empty"] += 1
-        return None
     if distill.THINK_TAG in text:
         counts["dropped"]["think_tag"] += 1
         return None
@@ -194,12 +222,6 @@ def _tier1_row(policy, tokenizer, rec, question, k, seed, counts) -> Optional[di
 
 def _tier2_row(policy, tokenizer, prompt, k, seed, labelgen, snapshots, gate, cfg, counts) -> Optional[dict]:
     ep = RO.run_tier2(policy, tokenizer, prompt, labelgen, seed)
-    if ep.budget_exhausted:
-        counts["dropped"]["budget_exhausted"] += 1
-        return None
-    if ep.answer is None:
-        counts["dropped"]["no_answer"] += 1
-        return None
     if any(distill.THINK_TAG in (m.get("content") or "") for m in ep.messages):
         counts["dropped"]["think_tag"] += 1
         return None
@@ -217,8 +239,22 @@ def main(argv=None, **inject) -> int:
     ap.add_argument("--labelgen", help="tier 2: labelgen built at STUDY.lock's di_agent_commit (tools + gate)")
     ap.add_argument("--snapshots", help="tier 2: the snapshots directory of the train tasks")
     ap.add_argument("--explain-prompt", help="tier 2 with Explain tasks: the filled explain-v2 prompt")
+    ap.add_argument("--record-lost-attempt", metavar="ATTEMPT",
+                    help="record the GPU-hours of a sampling attempt that started and never ended (a crash), then exit")
+    ap.add_argument("--gpu-hours", type=float, help="with --record-lost-attempt: the hours that attempt spent")
     a = ap.parse_args(argv)
+    if a.record_lost_attempt:
+        if a.gpu_hours is None:
+            ap.error("--record-lost-attempt needs --gpu-hours")
+        cfg = load_config(a.config, sampling=not Path(json.loads(Path(a.config).read_text())
+                                                      .get("preference_samples") or "").exists())
+        warm = L.check_warm_start(cfg)
+        D.record_lost_attempt(cfg, warm.adapter_sha256, a.record_lost_attempt, a.gpu_hours)
+        print(f"recorded attempt {a.record_lost_attempt}: failed, {a.gpu_hours} GPU-h charged to the DPO arm")
+        return 0
     cfg = load_config(a.config, sampling=True)
+    if a.explain_prompt:
+        check_input_path(a.explain_prompt, "the explain prompt")
     explain = Path(a.explain_prompt).read_text(encoding="utf-8") if a.explain_prompt else None
     rec = draw(cfg, samples_per_prompt=a.samples_per_prompt, temperature=a.temperature,
                max_new_tokens=a.max_new_tokens, labelgen=a.labelgen, snapshots=a.snapshots, explain_prompt=explain,
