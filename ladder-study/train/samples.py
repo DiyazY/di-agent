@@ -5,7 +5,10 @@ Plan, Task 1.8 (``small-models-review-ladder-plan.md`` line 252): "Every 50 step
 trivial citations); log findings." Line 107 puts RL sample dumps in the private
 repository, so ``out`` should be under ``mega-research/ladder-study/results/``.
 
-A dump holds exactly prompt id, completion text and reward per sample (and the step).
+Dumps go to ``<out>/rl_samples/<run_id>/step_<N>.jsonl`` -- one directory per run, so
+seeds and techniques never share a file -- and an existing step file is never
+overwritten (a rerun needs a new run id). A dump line holds exactly run id, seed, step,
+prompt id, completion text and reward.
 ``RlSample`` has no other field, and nothing else is written, so the gate's
 violations -- which must never reach a model or its logs (``eval/gate.py``) -- cannot
 end up in a dump. Which samples are dumped is a deterministic function of the run's
@@ -18,11 +21,13 @@ import json
 import math
 import os
 import random
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
 
 SAMPLES_DIR = "rl_samples"
+RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # track.create_manifest's run_id rule
 
 
 @dataclass(frozen=True)
@@ -44,11 +49,14 @@ class RlSample:
 @dataclass(frozen=True)
 class SampleDumper:
     out: str
+    run_id: str
     seed: int
     every: int = 50
     n: int = 20
 
     def __post_init__(self) -> None:
+        if not isinstance(self.run_id, str) or not RUN_ID.fullmatch(self.run_id) or self.run_id in (".", ".."):
+            raise ValueError(f"invalid run_id {self.run_id!r}")
         for name in ("seed", "every", "n"):
             v = getattr(self, name)
             lo = 0 if name == "seed" else 1
@@ -60,7 +68,7 @@ class SampleDumper:
         return step > 0 and step % self.every == 0
 
     def path(self, step: int) -> Path:
-        return Path(self.out) / SAMPLES_DIR / f"step_{step}.jsonl"
+        return Path(self.out) / SAMPLES_DIR / self.run_id / f"step_{step}.jsonl"
 
     def choose(self, step: int, k: int) -> list[int]:
         """``min(n, k)`` of the ``k`` sample indices, sorted, fixed by (seed, step)."""
@@ -68,18 +76,28 @@ class SampleDumper:
         return sorted(rng.sample(range(k), min(self.n, k)))
 
     def maybe_dump(self, step: int, samples: Sequence[RlSample]) -> Optional[Path]:
-        """At a due step, write the chosen samples and return the file; else None."""
+        """At a due step, write the chosen samples and return the file; else None.
+        Raises on an empty batch (nothing to inspect is a bug upstream) and when the
+        step's file exists already."""
         if not self.due(step):
             return None
+        if not samples:
+            raise ValueError(f"step {step}: no samples to dump")
         if not all(isinstance(s, RlSample) for s in samples):
             raise TypeError("samples must be RlSample (prompt id, completion, reward) -- nothing else is dumped")
         dest = self.path(step)
+        if dest.exists():
+            raise FileExistsError(f"{dest} exists; a dump is never overwritten (use a new run_id)")
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(".jsonl.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             for i in self.choose(step, len(samples)):
                 s = samples[i]
-                f.write(json.dumps({"step": step, "prompt_id": s.prompt_id, "completion": s.completion,
+                f.write(json.dumps({"run_id": self.run_id, "seed": self.seed, "step": step,
+                                    "prompt_id": s.prompt_id, "completion": s.completion,
                                     "reward": float(s.reward)}, sort_keys=True) + "\n")
-        os.replace(tmp, dest)
+        try:
+            os.link(tmp, dest)  # fails if dest appeared meanwhile: no overwrite, even racing
+        finally:
+            os.unlink(tmp)
         return dest

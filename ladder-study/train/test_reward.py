@@ -106,8 +106,31 @@ class TestRlReward(unittest.TestCase):
     def test_non_tier2_refused(self):
         with self.assertRaises(R.RewardError):
             self.r("s/t1", None, p_causal=0.9)  # a tier-1 record scored as tier 1
-        with self.assertRaises(ValueError):
+        with self.assertRaises(R.RewardError):
             self.r("s/t1", None, ladder_action="confirm", tier_reached=1)
+        with self.assertRaises(R.RewardError):
+            self.r("s/causal", None, ladder_action="confirm", tier_reached=2)
+
+    def test_kind_decided_by_the_record_not_the_prediction(self):
+        always = G.FakeGate(lambda a, s: True)
+        # a tier-1 record cannot be promoted to a rewarded episode by the prediction
+        for tier in (2, "2"):
+            with self.subTest(tier=tier), self.assertRaises(R.RewardError):
+                self.r("s/t1", {"suggested_action": "confirm"}, gate=always, tier=tier)
+        # a prediction disagreeing with its tier-2 record is refused
+        for tier in (1, "2", True, 2.0):
+            with self.subTest(tier=tier), self.assertRaises(R.RewardError):
+                self.r("s/causal", {"suggested_action": "confirm"}, gate=always, tier=tier, p_causal=0.9)
+        self.assertEqual(self.r("s/causal", {"suggested_action": "confirm"}, gate=always, tier=2), 1.0)
+
+    def test_transcript_always_required(self):
+        fake = G.FakeGate()
+        p = {"item_id": "s/causal", "model_id": "m", "seed": 0,
+             "answer": {"grounded": True, "suggested_action": "confirm"}}
+        with self.assertRaises(TypeError):  # no switch to turn the gate's tool-use rule off
+            R.rl_reward(p, self.ds["s/causal"], fake, require_transcript=False)
+        R.rl_reward(p, self.ds["s/causal"], fake)
+        self.assertEqual(fake.options[-1]["transcript"], [])  # none given: an episode that called nothing
 
     def test_violations_never_returned_and_gate_redacted(self):
         fake = G.FakeGate(lambda a, s: G.GateResult(False, ["cpu@pod:a is 0.4213, not 0.9"]))

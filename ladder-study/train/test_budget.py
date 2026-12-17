@@ -103,6 +103,40 @@ class TestGpuBudget(unittest.TestCase):
         self.assertEqual(B.run_steps(step, b, 10), (3, "cap"))
         self.assertTrue(b.overran)
 
+    def test_a_step_that_raises_is_charged(self):
+        # 5 h per step on 4 GPUs; step 2 crashes after spending its time: 10 h wall, 40 GPU-h.
+        c = FakeClock()
+        b = B.GpuBudget(100.0, 4, clock=c)
+
+        def step(i):
+            c.t += 5 * 3600
+            if i == 2:
+                raise RuntimeError("OOM")
+
+        with self.assertRaises(RuntimeError):
+            B.run_steps(step, b, 5)
+        self.assertEqual(b.wall_seconds, 36000)
+        self.assertEqual(b.elapsed_gpu_hours, 40.0)
+
+    def test_non_finite_clock_raises(self):
+        for bad in (float("nan"), float("inf")):
+            with self.subTest(at="start", bad=bad), self.assertRaises(ValueError):
+                B.run_steps(lambda _: None, B.GpuBudget(1.0, 1, clock=lambda: bad), 5)
+            c = FakeClock()
+            b = B.GpuBudget(10.0, 1, clock=c)
+
+            def step(i):
+                c.t = bad if i == 2 else c.t + 3600
+
+            with self.subTest(at="mid-run", bad=bad), self.assertRaises(ValueError):
+                B.run_steps(step, b, 1000)
+
+    def test_from_config(self):
+        class Cfg:
+            cap_gpu_hours, n_gpus, warm_start_gpu_hours = 6.0, 2, 1.5
+        b = B.GpuBudget.from_config(Cfg, clock=FakeClock())
+        self.assertEqual((b.cap_gpu_hours, b.n_gpus, b.warm_start_hours, b.run_cap_gpu_hours), (6.0, 2, 1.5, 4.5))
+
 
 if __name__ == "__main__":
     unittest.main()

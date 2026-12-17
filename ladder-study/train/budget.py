@@ -57,16 +57,28 @@ class GpuBudget:
         """What this run may spend: the cap less the warm start."""
         return self.cap_gpu_hours - self.warm_start_hours
 
+    @classmethod
+    def from_config(cls, cfg, clock: Callable[[], float] = time.monotonic) -> "GpuBudget":
+        """The budget a ``config.TrainConfig`` sets: its cap, GPUs and warm start."""
+        return cls(cfg.cap_gpu_hours, cfg.n_gpus, clock=clock, warm_start_hours=cfg.warm_start_gpu_hours)
+
+    def _now(self) -> float:
+        t = self.clock()
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+            # A NaN or inf reading would make every comparison false: the run would never stop.
+            raise ValueError(f"clock returned a non-finite reading {t!r}")
+        return float(t)
+
     def start(self) -> None:
         """Start the clock (idempotent: a second call keeps the first start)."""
         if self._started is None:
-            self._started = self._last = self.clock()
+            self._started = self._last = self._now()
 
     def charge(self) -> float:
         """Account the wall time since the last charge; return GPU-hours spent so far."""
         if self._started is None:
             raise ValueError("budget not started")
-        now = self.clock()
+        now = self._now()
         if now < self._last:
             raise ValueError("clock went backwards")
         self._wall_s += now - self._last
@@ -111,9 +123,13 @@ def run_steps(step_fn: Callable[[int], object], budget: GpuBudget, max_steps: in
     while done < max_steps:
         if budget.should_stop(estimate):
             return done, "cap"
-        t0 = budget.clock()
-        step_fn(done + 1)
+        t0 = budget._now()
+        try:
+            step_fn(done + 1)
+        finally:
+            # A step that raises (OOM, interrupt) still spent its GPU time.
+            budget.charge()
         done += 1
-        estimate = max(estimate, budget.clock() - t0)
+        estimate = max(estimate, budget._now() - t0)
     budget.charge()
     return done, "max_steps"

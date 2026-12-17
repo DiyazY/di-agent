@@ -1,6 +1,6 @@
 """The pre-registered RL reward of one tier-2 episode.
 
-Plan, Stage 1 design (``small-models-review-ladder-plan.md`` line 83): "RL reward:
+Plan §Stage 1 design, RL reward (``small-models-review-ladder-plan.md``): "RL reward:
 gate fail → −1; gate pass → +1 correct, −1 wrong, −0.3 defer (correctness per the
 correct-outcome column). A critic LLM is never part of the reward. The gate is frozen
 at the pinned release."
@@ -16,6 +16,14 @@ outcome, so the reward cannot drift from the evaluation:
   with no JSON object -- so both score −0.3 once the gate passes.
 * Explain (row kind ``explain``): gate fail → −1; else +1 correct, −1 wrong. An
   Explain answer has no defer.
+
+Which items are rewarded is decided by the dataset record alone: a tier-2 task record
+(``gen/tier2_tasks.py`` writes ``tier: 2`` on review and Explain tasks, ``task:
+"explain"`` on the latter). A prediction cannot promote a tier-1 record to a rewarded
+episode by claiming ``tier: 2``; a prediction whose ``tier`` disagrees with its record,
+or that carries a ladder record, is refused. The transcript is always required: the
+gate's tool-use rule is part of the frozen gate, so an episode without one is an
+episode that called nothing.
 
 The gate's violations are never returned, logged or stored: a violation fed back to
 the model can hand it the answer (``eval/gate.py``). ``score_item`` drops them, and
@@ -44,13 +52,25 @@ class RewardError(ValueError):
     """An episode the RL reward is not defined for."""
 
 
-def rl_reward(pred: dict, rec: dict, gate: Callable, snapshots: Optional[str] = None,
-              require_transcript: bool = True) -> float:
+def _is_tier2_record(rec: dict) -> bool:
+    tier = rec.get("tier")
+    return rec.get("task") == "explain" or (type(tier) is int and tier == 2)
+
+
+def rl_reward(pred: dict, rec: dict, gate: Callable, snapshots: Optional[str] = None) -> float:
     """The reward of one episode: ``pred`` is the prediction record (``answer``,
     ``transcript``, ``item_id``), ``rec`` its dataset record. Raises ``RewardError``
     for anything that is not a tier-2 review or Explain item; the harness's own
     ``DataError`` (also a ValueError) for a malformed one."""
-    row = H.score_item(pred, rec, gate, snapshots, "full", require_transcript=require_transcript, redact=True)
+    item = pred.get("item_id")
+    if not _is_tier2_record(rec):
+        raise RewardError(f"{item}: the RL reward is defined for tier-2 review and Explain records; this "
+                          f"record has tier={rec.get('tier')!r}, task={rec.get('task')!r}")
+    if "tier" in pred and not (type(pred["tier"]) is int and pred["tier"] == 2):
+        raise RewardError(f"{item}: prediction says tier={pred['tier']!r}, its record is a tier-2 task")
+    if "ladder_action" in pred:
+        raise RewardError(f"{item}: a ladder record is not a tier-2 episode")
+    row = H.score_item(pred, rec, gate, snapshots, "full", require_transcript=True, redact=True)
     kind = row["kind"]
     if kind not in REWARDED_KINDS:
         raise RewardError(f"{pred.get('item_id')}: the RL reward is defined for tier-2 review and Explain "

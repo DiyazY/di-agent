@@ -4,13 +4,15 @@ Plan, Stage 1 (``small-models-review-ladder-plan.md``): Tasks 1.5–1.8 train Lo
 distillation, DPO and GRPO on both tiers, 5 seeds each (lines 232–252); "All arms
 draw from the same 20 000 tier-1 / 5 000 tier-2 training items" (line 81); the
 students are pinned in ``STUDY.lock`` (Task 0.4). The backlog guardrail for training
-is that no val/test evaluation code path is exercised, so a config names **train**
-splits only: ``<split>/tier1/train.jsonl`` (``gen/split.py``) and
-``<out>/tier2/train.jsonl`` (``gen/tier2_tasks.py``). Anything the held-out guard of
-``track/track.py`` flags, any ``val``/``test`` file and any ``real*`` path is refused.
+is that no val/test evaluation code path is exercised, so a config names existing
+**train** splits of its own tier only: ``<split>/tier1/train.jsonl`` (``gen/split.py``)
+for tier 1, ``<out>/tier2/train.jsonl`` (``gen/tier2_tasks.py``) for tier 2. Anything the
+held-out guard of ``track/track.py`` flags, any path under a ``val`` or ``test``
+directory, any ``real*`` path and a file named twice are refused. DPO and GRPO must
+name their warm start's GPU-hours (> 0); SFT and distillation must not.
 
-A config is a JSON object with exactly the keys of ``TrainConfig``; unknown keys are
-an error, so a typo cannot silently fall back to a default.
+A config is a JSON object with exactly the keys of ``TrainConfig``; unknown and
+duplicate keys are errors, so a typo cannot silently fall back to a default.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 from dataclasses import MISSING, asdict, dataclass, field
 from pathlib import Path
@@ -47,16 +50,32 @@ class ConfigError(ValueError):
 
 # --- STUDY.lock -------------------------------------------------------------------
 
+_COMMENT = re.compile(r"\s+#.*$")
+_KEY = re.compile(r"[A-Za-z0-9_]+")
+# A student pin: an exact Hub repo and a full 40-hex commit, nothing around them.
+_PIN = re.compile(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)@([0-9a-f]{40})$")
+
+
 def read_lock(path: str | os.PathLike = STUDY_LOCK) -> dict[str, str]:
-    """STUDY.lock's flat ``key: value`` lines, trailing ``# comments`` stripped."""
+    """STUDY.lock's flat ``key: value`` lines. Only column-0 keys count (an indented
+    line belongs to no top-level key and is skipped); a ``# comment`` is stripped only
+    when whitespace precedes it, so a ``#`` inside a value is kept; a key given twice
+    is an error, not "the later wins"."""
     out: dict[str, str] = {}
     with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.split("#", 1)[0].strip()
-            if not line or ":" not in line:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line or line[0].isspace() or line.startswith("#"):
+                continue
+            line = _COMMENT.sub("", line)
+            if ":" not in line:
                 continue
             k, v = line.split(":", 1)
-            out[k.strip()] = v.strip()
+            if not _KEY.fullmatch(k):
+                continue  # "key : value" or other non-flat lines are not keys
+            if k in out:
+                raise ConfigError(f"{path}:{n}: duplicate key {k!r}")
+            out[k] = v.strip()
     return out
 
 
@@ -73,27 +92,34 @@ def resolve_student(key: str, lock_path: str | os.PathLike = STUDY_LOCK) -> Stud
         raise ConfigError(f"unknown student {key!r}; expected one of {STUDENT_KEYS}")
     lock = read_lock(lock_path)
     pin = lock.get(key)
-    if not pin or pin.count("@") != 1:
-        raise ConfigError(f"{lock_path}: {key} is not pinned as repo@revision (got {pin!r})")
-    repo, rev = pin.split("@")
-    if not repo or not rev:
-        raise ConfigError(f"{lock_path}: {key} is not pinned as repo@revision (got {pin!r})")
-    return Student(key, repo, rev)
+    m = _PIN.match(pin or "")
+    if not m:
+        raise ConfigError(f"{lock_path}: {key} is not pinned as <org>/<repo>@<40-hex commit> (got {pin!r})")
+    return Student(key, m.group(1), m.group(2))
 
 
 # --- training data -----------------------------------------------------------------
 
-def check_train_path(path: str | os.PathLike) -> str:
-    """Return ``path`` if it is a tier-1 or tier-2 train split, else raise. Checked on
-    the path as written and as resolved, so a symlink cannot point a train name at
-    a val, test or real file."""
+def check_train_path(path: str | os.PathLike, tier: int) -> str:
+    """Return ``path`` if it is an existing ``tier<tier>/train.jsonl`` file, else raise.
+    Checked on the path as written and as resolved, so a symlink cannot point a train
+    name at a val, test or real file; a ``val`` directory anywhere on the path is
+    refused as track's held-out guard refuses ``test``. Names only: a hard link or a
+    copy of a val file is not caught here (the manifest's hashes record identity)."""
+    if tier not in TIERS or type(tier) is not int:
+        raise ConfigError(f"tier must be one of {TIERS}, got {tier!r}")
+    want = f"tier{tier}"
     raw = Path(path)
     if T.is_heldout_path(raw):
         raise ConfigError(f"{path}: held-out path (real set or test split); training never reads it")
     for p in (raw, raw.resolve()):
-        if p.name != TRAIN_FILE or p.parent.name not in TRAIN_DIRS:
-            raise ConfigError(f"{path}: not a train split; training reads only "
-                              f"{{{','.join(TRAIN_DIRS)}}}/{TRAIN_FILE} (val/test are evaluation data)")
+        if any(part.lower() == "val" for part in p.parts[:-1]):
+            raise ConfigError(f"{path}: under a val directory; val is evaluation data")
+        if p.name != TRAIN_FILE or p.parent.name != want:
+            raise ConfigError(f"{path}: not the tier-{tier} train split; a tier-{tier} config reads only "
+                              f"{want}/{TRAIN_FILE} (val/test are evaluation data)")
+    if not raw.resolve().is_file():
+        raise ConfigError(f"{path}: not an existing file")
     return str(path)
 
 
@@ -154,7 +180,7 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
         raise ConfigError(f"config lacks {missing}")
     if raw["technique"] not in TECHNIQUES:
         raise ConfigError(f"technique must be one of {TECHNIQUES}, got {raw['technique']!r}")
-    if isinstance(raw["tier"], bool) or raw["tier"] not in TIERS:
+    if type(raw["tier"]) is not int or raw["tier"] not in TIERS:  # 1.0 and True are not tiers
         raise ConfigError(f"tier must be one of {TIERS}, got {raw['tier']!r}")
     data = raw["train_data"]
     if isinstance(data, str):
@@ -162,9 +188,18 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
     if not isinstance(data, list) or not data or not all(isinstance(p, str) and p for p in data):
         raise ConfigError("train_data must be a non-empty list of paths")
     warm = _pos(raw.get("warm_start_gpu_hours", 0.0), "warm_start_gpu_hours", allow_zero=True)
+    # Plan, Matched budget: DPO and RL start from the Task 1.5 SFT checkpoint and get
+    # cap − its hours; SFT and distillation start from the base student.
+    if raw["technique"] in WARM_STARTED and not warm:
+        raise ConfigError(f"{raw['technique']} starts from the SFT checkpoint: warm_start_gpu_hours must be > 0 "
+                          "(the warm start's hours count against the cap)")
     if warm and raw["technique"] not in WARM_STARTED:
         raise ConfigError(f"only {WARM_STARTED} arms are warm-started (plan, Matched budget); "
                           f"{raw['technique']} has no warm start to charge")
+    paths = tuple(check_train_path(p, raw["tier"]) for p in data)
+    resolved = [str(Path(p).resolve()) for p in paths]
+    if len(set(resolved)) != len(resolved):
+        raise ConfigError("train_data names one file more than once")
     cap = _pos(raw["cap_gpu_hours"], "cap_gpu_hours")
     if warm >= cap:
         raise ConfigError(f"warm start ({warm} GPU-h) leaves nothing of the cap ({cap} GPU-h)")
@@ -173,7 +208,7 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
         seed=_int(raw["seed"], "seed", 0), lr=_pos(raw["lr"], "lr"), batch=_int(raw["batch"], "batch", 1),
         lora_r=_int(raw["lora_r"], "lora_r", 1), lora_alpha=_pos(raw["lora_alpha"], "lora_alpha"),
         max_steps=_int(raw["max_steps"], "max_steps", 1), cap_gpu_hours=cap,
-        train_data=tuple(check_train_path(p) for p in data),
+        train_data=paths,
         n_gpus=_int(raw.get("n_gpus", 1), "n_gpus", 1), warm_start_gpu_hours=warm,
         sample_dump_every=_int(raw.get("sample_dump_every", 50), "sample_dump_every", 1),
         sample_dump_n=_int(raw.get("sample_dump_n", 20), "sample_dump_n", 1),
@@ -181,10 +216,18 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
     )
 
 
+def _no_duplicate_keys(pairs: list) -> dict:
+    keys = [k for k, _ in pairs]
+    dup = sorted({k for k in keys if keys.count(k) > 1})
+    if dup:
+        raise ConfigError(f"duplicate config keys {dup}")
+    return dict(pairs)
+
+
 def load_config(path: str | os.PathLike, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainConfig:
     try:
         with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
+            raw = json.load(f, object_pairs_hook=_no_duplicate_keys)
     except (OSError, json.JSONDecodeError) as e:
         raise ConfigError(f"{path}: not a readable JSON config: {e}") from e
     return make_config(raw, lock_path)
