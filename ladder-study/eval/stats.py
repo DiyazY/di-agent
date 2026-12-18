@@ -40,8 +40,10 @@ All randomness flows from ``numpy.random.default_rng(seed)``; the default
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Callable, Mapping, Optional, Sequence
 
 import numpy as np
@@ -506,8 +508,11 @@ class PermutationResult:
 
 def kendall_permutation_test(x: Sequence[float], y: Sequence[float], n_permutations: int = N_RESAMPLES,
                              seed: int = DEFAULT_SEED) -> PermutationResult:
-    """One-sided permutation test of H1: tau > 0. y is permuted against x;
-    p = (1 + #{tau* >= tau_obs}) / (1 + B)."""
+    """One-sided Monte Carlo permutation test of H1: tau > 0. y is permuted
+    against x; p = (1 + #{tau* >= tau_obs}) / (1 + B).
+
+    Exploratory only: never used for the H4 gate, which uses the exact
+    ``kendall_exact_test``."""
     rng = np.random.default_rng(seed)
     obs = kendall_tau_b(x, y)
     ya = np.asarray(y, dtype=float)
@@ -516,6 +521,181 @@ def kendall_permutation_test(x: Sequence[float], y: Sequence[float], n_permutati
         if kendall_tau_b(x, rng.permutation(ya)) >= obs - 1e-12:
             ge += 1
     return PermutationResult(obs, (1 + ge) / (1 + n_permutations), n_permutations)
+
+
+# The H4 gate's test. Exact, over all n! pairings, with ties in either ranking.
+
+KENDALL_EXACT_MAX_N = 20
+
+
+@dataclass
+class ExactPermutationResult:
+    """``p_value`` = ``n_at_least / n_permutations_total`` = P(S* >= S_obs)
+    over all n! permutations of y against fixed x; ``p_exact`` is the same
+    number as a Fraction."""
+    tau: float
+    p_value: float
+    n: int
+    n_permutations_total: int
+    s_observed: int = 0
+    n_at_least: int = 0
+    p_exact: Fraction = field(default_factory=Fraction)
+
+
+def _kendall_s(x: Sequence[float], y: Sequence[float]) -> int:
+    """S = sum_{i<j} sign(x_i - x_j) sign(y_i - y_j), as an exact integer."""
+    def sgn(v):
+        return (v > 0) - (v < 0)
+    n = len(x)
+    return sum(sgn(x[i] - x[j]) * sgn(y[i] - y[j]) for i in range(n) for j in range(i + 1, n))
+
+
+def _tie_counts(v: Sequence[float]) -> list[int]:
+    """Multiplicities of the distinct values, in increasing value order."""
+    vals, counts = np.unique(np.asarray(v, dtype=float), return_counts=True)
+    return [int(c) for c in counts]
+
+
+@functools.lru_cache(maxsize=None)
+def _qbinom(n: int, k: int) -> tuple:
+    """Coefficients of the Gaussian binomial [n choose k]_q (index = power of q),
+    by the q-Pascal rule [n;k] = [n-1;k-1] + q^k [n-1;k]."""
+    if k < 0 or k > n:
+        return ()
+    if k == 0 or k == n:
+        return (1,)
+    out = [0] * (k * (n - k) + 1)
+    for t, c in enumerate(_qbinom(n - 1, k - 1)):
+        out[t] += c
+    for t, c in enumerate(_qbinom(n - 1, k)):
+        out[t + k] += c
+    return tuple(out)
+
+
+def _polymul(a: list[int], b: list[int]) -> list[int]:
+    out = [0] * (len(a) + len(b) - 1)
+    for i, ca in enumerate(a):
+        if ca:
+            for j, cb in enumerate(b):
+                out[i + j] += ca * cb
+    return out
+
+
+def _s_distribution_one_side_untied(blocks: list[int]) -> dict[int, int]:
+    """S distribution when one ranking has no ties and the other has tie blocks
+    of the given sizes. Reading the blocks in the untied ranking's order gives a
+    word over block labels; S = P - 2 * inversions, P = pairs not tied in the
+    blocked ranking. Inversions of a multiset word follow the q-multinomial
+    prod_i [B_i choose b_i]_q (B_i = b_1 + ... + b_i); each word stands for
+    prod_i b_i! labelled permutations."""
+    n = sum(blocks)
+    poly, used = [1], 0
+    for b in blocks:
+        used += b
+        poly = _polymul(poly, _qbinom(used, b))
+    pairs = n * (n - 1) // 2 - sum(b * (b - 1) // 2 for b in blocks)
+    mult = math.prod(math.factorial(b) for b in blocks)
+    return {pairs - 2 * inv: c * mult for inv, c in enumerate(poly) if c}
+
+
+def _submultisets(c: tuple, b: int, k: int = 0):
+    """Vectors a with 0 <= a_l <= c_l (l >= k) and sum a = b."""
+    if k == len(c):
+        if b == 0:
+            yield ()
+        return
+    rest = sum(c[k + 1:])
+    for a in range(max(0, b - rest), min(c[k], b) + 1):
+        for tail in _submultisets(c, b - a, k + 1):
+            yield (a,) + tail
+
+
+def _s_distribution_dp(x_blocks: list[int], y_counts: list[int]) -> dict[int, int]:
+    """S distribution over all n! labelled permutations, general ties.
+
+    x tie blocks are taken in increasing x order; pairs inside a block add 0.
+    The state is the vector of y items not yet placed, per distinct y value
+    (increasing). Placing sub-multiset a in the next block: prod_l C(c_l, a_l)
+    ways to pick the labelled items, b! orders inside the block, and each placed
+    item is compared with every later (larger-x) item, adding
+    sum_k a_k * (#later items with larger y - #later items with smaller y)."""
+    n = sum(y_counts)
+    m = n * (n - 1) // 2
+    width = 2 * m + 1
+    layer = {tuple(y_counts): np.zeros(width, dtype=np.int64)}
+    layer[tuple(y_counts)][m] = 1
+    for b in x_blocks:
+        nxt: dict = {}
+        fb = math.factorial(b)
+        for c, poly in layer.items():
+            nz = np.nonzero(poly)[0]
+            lo, hi = int(nz[0]), int(nz[-1]) + 1
+            for a in _submultisets(c, b):
+                rem = [cl - al for cl, al in zip(c, a)]
+                cross, below, above = 0, 0, sum(rem)
+                for al, rl in zip(a, rem):
+                    above -= rl
+                    cross += al * (above - below)
+                    below += rl
+                coef = fb * math.prod(math.comb(cl, al) for cl, al in zip(c, a))
+                key = tuple(rem)
+                tgt = nxt.get(key)
+                if tgt is None:
+                    tgt = nxt[key] = np.zeros(width, dtype=np.int64)
+                tgt[lo + cross:hi + cross] += coef * poly[lo:hi]
+        layer = nxt
+    (poly,) = layer.values()
+    return {int(i) - m: int(v) for i, v in enumerate(poly) if v}
+
+
+def kendall_exact_test(x: Sequence[float], y: Sequence[float]) -> ExactPermutationResult:
+    """Exact one-sided permutation test of H1: tau-b > 0 -- the H4 gate's test.
+
+    Null: all n! permutations of y against fixed x are equally likely (y items
+    labelled, so tied y values count as distinct permutations; every distinct
+    arrangement is counted equally often, so p is the same). The tau-b
+    denominator depends only on the tie counts, which no permutation changes,
+    so p = P(S* >= S_obs) with S = sum_{i<j} sign(x_i - x_j) sign(y_i - y_j)
+    compared as integers, counted with Python integers and divided once.
+
+    Ties on one side only use the q-multinomial closed form; ties on both use a
+    DP over x tie blocks whose state is the multiset of y values left (the side
+    with fewer such states plays y; S is symmetric and so is the null). Both
+    assert the total is exactly n!.
+
+    Raises ValueError for unequal lengths, n < 2, NaN or inf, a constant
+    ranking (tau-b undefined), and n > KENDALL_EXACT_MAX_N: the DP state space
+    is up to 2^n vectors of n(n-1)+1 counts and the counts must fit int64.
+    Cost: one side untied is milliseconds at any allowed n; ties on both sides
+    near the worst case (one tie pair each) take ~2 s at n = 16, ~45 s at n = 20."""
+    if len(x) != len(y):
+        raise ValueError(f"rankings differ in length: {len(x)} vs {len(y)}")
+    n = len(x)
+    if n < 2:
+        raise ValueError("need at least two items")
+    if n > KENDALL_EXACT_MAX_N:
+        raise ValueError(f"n = {n} exceeds KENDALL_EXACT_MAX_N = {KENDALL_EXACT_MAX_N}: the exact "
+                         f"distribution costs up to 2^n DP states (and n! must fit int64)")
+    xa, ya = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    if not (np.isfinite(xa).all() and np.isfinite(ya).all()):
+        raise ValueError("rankings must be finite (no NaN or inf)")
+    xc, yc = _tie_counts(xa), _tie_counts(ya)
+    if len(xc) == 1 or len(yc) == 1:
+        raise ValueError("a constant ranking: tau-b is undefined")
+    s_obs = _kendall_s(xa.tolist(), ya.tolist())
+    if len(yc) == n:
+        dist = _s_distribution_one_side_untied(xc)
+    elif len(xc) == n:
+        dist = _s_distribution_one_side_untied(yc)
+    else:
+        sx, sy = math.prod(c + 1 for c in xc), math.prod(c + 1 for c in yc)
+        dist = _s_distribution_dp(yc, xc) if sx < sy else _s_distribution_dp(xc, yc)
+    total = sum(dist.values())
+    if total != math.factorial(n):
+        raise AssertionError(f"exact S distribution sums to {total}, not {n}! = {math.factorial(n)}")
+    ge = sum(c for s, c in dist.items() if s >= s_obs)
+    p = Fraction(ge, total)
+    return ExactPermutationResult(kendall_tau_b(xa, ya), float(p), n, total, s_obs, ge, p)
 
 
 # --- Holm ----------------------------------------------------------------------
@@ -532,3 +712,179 @@ def holm(p_values: Sequence[float]) -> list[float]:
         running = max(running, min(1.0, (m - rank) * p[i]))
         adj[i] = running
     return adj.tolist()
+
+
+# --- H1 verdict (intersection-union) ---------------------------------------------
+
+H1_MARGIN_F1 = 0.03
+H1_MARGIN_BRIER = 0.015
+H1_MIN_LATENCY_RATIO = 100.0
+H1_MACHINES = ("rpi4", "jetson_8gb")
+H1_CONTRASTS = ("delta_f1", "delta_brier")
+HOLDS, REFUTED, INCONCLUSIVE = "holds", "refuted", "inconclusive"
+
+
+def _as_result(value, name: str) -> BootstrapResult:
+    """A BootstrapResult as given, or one built from ``(observed, samples)``."""
+    if isinstance(value, BootstrapResult):
+        return value
+    try:
+        observed, samples = value
+    except (TypeError, ValueError):
+        raise ValueError(f"{name}: expected a BootstrapResult or an (observed, samples) pair") from None
+    s = np.asarray(samples, dtype=float)
+    if s.ndim != 1 or s.size == 0:
+        raise ValueError(f"{name}: samples must be a non-empty 1-D array")
+    return _finish(float(observed), s, 0.05, MAX_NAN_FRACTION)
+
+
+def _latency(latency_ratios: Mapping[str, object], arm_names: list) -> tuple[dict, dict]:
+    """Per machine: the ratio the condition uses (the minimum over arms when a
+    per-arm mapping is given) and the ratios as given."""
+    if set(latency_ratios) != set(H1_MACHINES):
+        raise ValueError(f"latency ratios must be given for exactly {list(H1_MACHINES)}, got {sorted(latency_ratios)}")
+    used, given = {}, {}
+    for m in H1_MACHINES:
+        v = latency_ratios[m]
+        if isinstance(v, Mapping):
+            if set(v) != set(arm_names):
+                raise ValueError(f"latency ratios on {m} must cover exactly the arms {arm_names}, got {sorted(v)}")
+            vals = {a: float(v[a]) for a in arm_names}
+        else:
+            vals = {"*": float(v)}
+        for a, x in vals.items():
+            if not math.isfinite(x) or x <= 0:
+                raise ValueError(f"latency ratio on {m} ({a}) must be a positive finite number, got {x}")
+        given[m] = vals if isinstance(v, Mapping) else vals["*"]
+        used[m] = min(vals.values())
+    return used, given
+
+
+def h1_verdict(arms: Mapping[str, Mapping[str, object]], latency_ratios: Mapping[str, object],
+               alpha: float = 0.05, bounds: str = PERCENTILE) -> dict:
+    """The pre-registered H1 decision rule, applied to every tier-1 LLM arm.
+
+    The rule (frozen; quoted from the plan):
+
+        "H1: For every tier-1 LLM arm X of Stages 1-2 (intersection-union, no
+        selection step): ΔF1 = F1(X) - F1(GBT) and ΔBrier = Brier(GBT) - Brier(X)
+        on the real H1 population; latency ratio on RPi4 and Jetson 8 GB. HOLDS if
+        for every X: upper 95% CI bound of ΔF1 < 0.03 and upper 95% bound of
+        ΔBrier < 0.015; and latency ratio >= 100 on both machines. REFUTED if for
+        some X: lower bound of ΔF1 > 0.03 or lower bound of ΔBrier > 0.015; or
+        latency ratio < 100 on either machine; each refutation test at
+        α/(2K+1), K = number of LLM arms (Bonferroni over every arm x condition
+        plus latency); otherwise INCONCLUSIVE."
+
+    Inputs. ``arms`` maps each LLM arm name to ``{"delta_f1": r, "delta_brier": r}``
+    where ``r`` is the paired ``BootstrapResult`` of that contrast against GBT
+    (from ``paired_bootstrap`` with the real set's ``ClusteredDesign``, sessions ->
+    configurations) or an ``(observed, samples)`` pair. Signs are the rule's:
+    ΔF1 = F1(X) - F1(GBT), ΔBrier = Brier(GBT) - Brier(X); positive favours X.
+    Every arm is tested as given: there is no selection step and no argmax.
+
+    ``latency_ratios`` maps each machine in ``H1_MACHINES`` (``rpi4``,
+    ``jetson_8gb``) to the measured ratio LLM latency / GBT latency, either one
+    float or a mapping ``{arm: ratio}`` whose keys equal ``arms``' keys. With a
+    mapping the condition uses the minimum over arms: GBT must be at least 100x
+    faster than every arm.
+
+    Bound convention. "95% CI bound" is read as a bound of the *two-sided* 95%
+    interval, the convention of ``realset/power.py`` (module docstring and
+    ``run_test``: "the plan's lower 95% CI bound" is the 2.5% quantile,
+    ``lower_bound(0.975)``; its Holm step at 0.01 is the 0.5% quantile), on which
+    the real set's session count was sized; ``BootstrapResult.ci_low``/``ci_high``
+    are two-sided too. With ``bounds="percentile"`` (the default; ``"basic"``
+    uses ``basic_upper_bound`` / ``basic_lower_bound`` at the same levels):
+
+    * HOLDS conditions -- ``upper_bound(1 - alpha/2)``, the 0.975 quantile at
+      alpha = 0.05: ΔF1 < 0.03 and ΔBrier < 0.015 for every arm. Intersection-
+      union: each condition at alpha with no correction, and all must hold.
+    * REFUTED conditions -- ``lower_bound(1 - alpha_refute/2)`` with
+      alpha_refute = alpha/(2K+1) (two-sided Bonferroni over the 2K arm x contrast
+      tests plus latency), i.e. the alpha/(2(2K+1)) quantile: ΔF1 > 0.03 or
+      ΔBrier > 0.015 for any arm.
+
+    The p-values reported alongside are the one-sided bootstrap p-values
+    (``p_less(margin)`` for the holds side, ``p_greater(margin)`` for the
+    refutation side; re-centred when ``bounds="basic"``). They invert the bounds:
+    a holds condition is met iff ``p_holds`` <= alpha/2 and a refutation iff
+    ``p_refute`` <= alpha_refute/2, up to the +1 in the p-value numerator. The
+    verdict is decided by the bounds, as the rule states.
+
+    Latency. The module has no interval for a latency ratio, so each is compared
+    with 100 as a fixed measured number (holds needs >= 100 on both machines;
+    refuted if < 100 on either). It counts as one of the 2K+1 tests in the
+    Bonferroni denominator, as the rule says, but spends no alpha here.
+
+    HOLDS and REFUTED cannot both be met: the refutation lower bound sits at or
+    below the holds upper bound, and the latency conditions are complementary.
+
+    Returns ``{"verdict": "holds" | "refuted" | "inconclusive", "alpha",
+    "alpha_refute": alpha/(2K+1), "holds_level": 1 - alpha/2, "refute_level":
+    1 - alpha_refute/2, "k": K, "bounds", "per_arm": {arm: {contrast: {observed,
+    margin, upper_bound_holds, holds_level, holds_ok, p_holds,
+    lower_bound_refute, refute_level, refuted, p_refute}, "holds", "refuted",
+    "failed": [contrasts], "refuted_by": [contrasts]}}, "latency": {"ratios":
+    the ratio used per machine, "given": the ratios as passed, "min_ratio": 100,
+    "holds", "refuted", "failed": [machines], "interval": None}, "failed":
+    [...], "refuted_by": [...]}``.
+    """
+    if bounds not in (PERCENTILE, "basic"):
+        raise ValueError(f"unknown bounds {bounds!r}; expected {PERCENTILE!r} or 'basic'")
+    if not arms:
+        raise ValueError("H1 needs at least one LLM arm")
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be in (0, 1)")
+    arm_names = sorted(arms)
+    lat, lat_given = _latency(latency_ratios, arm_names)
+
+    k = len(arms)
+    alpha_refute = alpha / (2 * k + 1)
+    holds_level, refute_level = 1 - alpha / 2, 1 - alpha_refute / 2
+    margins = {"delta_f1": H1_MARGIN_F1, "delta_brier": H1_MARGIN_BRIER}
+    p_method = PERCENTILE if bounds == PERCENTILE else RECENTRED
+
+    per_arm: dict = {}
+    for arm in arm_names:
+        given = arms[arm]
+        if set(given) != set(H1_CONTRASTS):
+            raise ValueError(f"arm {arm!r} must give exactly {list(H1_CONTRASTS)}, got {sorted(given)}")
+        row: dict = {"failed": [], "refuted_by": []}
+        for c in H1_CONTRASTS:
+            r = _as_result(given[c], f"{arm}.{c}")
+            m = margins[c]
+            if bounds == PERCENTILE:
+                ub, lb = r.upper_bound(holds_level), r.lower_bound(refute_level)
+            else:
+                ub, lb = r.basic_upper_bound(holds_level), r.basic_lower_bound(refute_level)
+            ok, ref = ub < m, lb > m
+            row[c] = {"observed": r.observed, "margin": m,
+                      "upper_bound_holds": ub, "holds_level": holds_level, "holds_ok": ok,
+                      "p_holds": r.p_less(m, p_method),
+                      "lower_bound_refute": lb, "refute_level": refute_level, "refuted": ref,
+                      "p_refute": r.p_greater(m, p_method)}
+            if not ok:
+                row["failed"].append(c)
+            if ref:
+                row["refuted_by"].append(c)
+        row["holds"], row["refuted"] = not row["failed"], bool(row["refuted_by"])
+        per_arm[arm] = row
+
+    lat_failed = [m for m in H1_MACHINES if lat[m] < H1_MIN_LATENCY_RATIO]
+    latency = {"ratios": lat, "given": lat_given, "min_ratio": H1_MIN_LATENCY_RATIO, "holds": not lat_failed,
+               "refuted": bool(lat_failed), "failed": lat_failed, "interval": None}
+
+    failed = [f"{a}.{c}" for a, row in per_arm.items() for c in row["failed"]] + \
+             [f"latency.{m}" for m in lat_failed]
+    refuted_by = [f"{a}.{c}" for a, row in per_arm.items() for c in row["refuted_by"]] + \
+                 [f"latency.{m}" for m in lat_failed]
+    if refuted_by:
+        verdict = REFUTED
+    elif not failed:
+        verdict = HOLDS
+    else:
+        verdict = INCONCLUSIVE
+    return {"verdict": verdict, "alpha": alpha, "alpha_refute": alpha_refute, "holds_level": holds_level,
+            "refute_level": refute_level, "k": k, "bounds": bounds, "per_arm": per_arm, "latency": latency,
+            "failed": failed, "refuted_by": refuted_by}

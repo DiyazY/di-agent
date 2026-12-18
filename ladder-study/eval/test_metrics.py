@@ -14,6 +14,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -193,6 +194,120 @@ class TestTier1(unittest.TestCase):
 
     def test_brier(self):
         self.assertAlmostEqual(M.brier([0.8, 0.3], [1, 0]), (0.04 + 0.09) / 2)
+
+
+class TestCalibration(unittest.TestCase):
+    """Temperature scaling and bias-corrected ECE, on synthetic data only."""
+
+    @staticmethod
+    def calibrated(n=20000, n_clusters=200, seed=7):
+        rng = np.random.default_rng(seed)
+        p = rng.random(n)
+        y = (rng.random(n) < p).astype(int)  # y ~ Bernoulli(p): perfectly calibrated
+        cluster = [f"scn-{i % n_clusters}" for i in range(n)]
+        return p, y, cluster
+
+    def test_bias_corrected_ece_near_zero_when_calibrated(self):
+        p, y, cl = self.calibrated()
+        r = M.ece_bias_corrected(p, y, cl, n_boot=200, seed=3)
+        self.assertAlmostEqual(r.ece, M.ece(p, y))  # raw ECE is the existing ece
+        self.assertGreater(r.bias, 0)
+        self.assertLess(r.value, r.ece)
+        self.assertLess(abs(r.value), 0.01)
+        self.assertAlmostEqual(r.value, 2 * r.ece - (r.bias + r.ece))
+
+    def test_bias_corrected_ece_deterministic(self):
+        p, y, cl = self.calibrated(n=2000, n_clusters=40)
+        a = M.ece_bias_corrected(p, y, cl, n_boot=50, seed=11)
+        self.assertEqual(a, M.ece_bias_corrected(p, y, cl, n_boot=50, seed=11))
+        perm = np.random.default_rng(0).permutation(p.size)  # item order does not matter
+        b = M.ece_bias_corrected(p[perm], y[perm], [cl[i] for i in perm], n_boot=50, seed=11)
+        self.assertAlmostEqual(a.value, b.value, places=12)
+        self.assertNotEqual(a.value, M.ece_bias_corrected(p, y, cl, n_boot=50, seed=12).value)
+        with self.assertRaises(ValueError):
+            M.ece_bias_corrected(p, y, cl[:-1])
+
+    def test_fit_temperature_direction(self):
+        p, y, _ = self.calibrated()
+        self.assertAlmostEqual(M.fit_temperature(p, y), 1.0, delta=0.1)
+        over = M.apply_temperature(p, 0.5)   # logits doubled: overconfident
+        under = M.apply_temperature(p, 2.0)  # logits halved: underconfident
+        t_over, t_under = M.fit_temperature(over, y), M.fit_temperature(under, y)
+        self.assertGreater(t_over, 1.0)
+        self.assertLess(t_under, 1.0)
+        self.assertAlmostEqual(t_over, 2.0, delta=0.3)
+        self.assertAlmostEqual(t_under, 0.5, delta=0.1)
+        self.assertLess(M.brier(M.apply_temperature(over, t_over), y), M.brier(over, y))
+        self.assertEqual(M.fit_temperature(over, y), M.fit_temperature(over, y))  # deterministic
+        # exact 0/1 probabilities are clipped (logit +-13.8), not fatal
+        self.assertTrue(math.isfinite(M.fit_temperature([0.0, 1.0, 0.3, 0.8], [0, 1, 1, 0])))
+
+    def test_fit_temperature_refuses_degenerate_input(self):
+        with self.assertRaisesRegex(ValueError, "single class"):
+            M.fit_temperature([0.2, 0.7, 0.9], [1, 1, 1])
+        with self.assertRaisesRegex(ValueError, "optimiser bound.*perfectly separated"):
+            M.fit_temperature([0.1, 0.3, 0.6, 0.8], [0, 0, 1, 1])  # separated: loss falls as T -> 0
+        with self.assertRaisesRegex(ValueError, "optimiser bound"):
+            M.fit_temperature([0.9, 0.8, 0.2, 0.1], [0, 0, 1, 1])  # anti-separated: T -> inf
+        with self.assertRaisesRegex(ValueError, "0.5"):
+            M.fit_temperature([0.5] * 6, [0, 1, 0, 1, 1, 0])
+
+    def test_apply_temperature_refuses_malformed_p(self):
+        for bad in ([0.2, float("nan")], [0.2, float("inf")], [0.2, 1.5], [-0.1, 0.5], []):
+            with self.assertRaisesRegex(ValueError, "p must be"):
+                M.apply_temperature(bad, 1.0)
+        with self.assertRaisesRegex(ValueError, "1-D"):
+            M.apply_temperature([[0.2, 0.7]], 1.0)
+        with self.assertRaisesRegex(ValueError, "temperature"):
+            M.apply_temperature([0.2], 0.0)
+        np.testing.assert_allclose(M.apply_temperature([0.0, 0.5, 1.0], 1.0), [1e-6, 0.5, 1 - 1e-6])
+
+    def test_crossfit_propagates_fold_failure(self):
+        sc = ["a", "a", "b", "b", "c", "c", "d", "d"]  # folds: a, c -> 0; b, d -> 1
+        p = [0.2, 0.7, 0.3, 0.6, 0.4, 0.9, 0.8, 0.1]
+        with self.assertRaisesRegex(ValueError, "fold 1: .*single class"):
+            M.crossfit_temperature(p, [0, 1, 1, 1, 1, 1, 1, 1], sc)  # fold 1 one-class, fold 0 fits
+        with self.assertRaisesRegex(ValueError, "fold 0: .*optimiser bound"):
+            M.crossfit_temperature(p, [0, 1, 1, 0, 0, 1, 1, 0], sc)  # fold 0 perfectly separated
+        with self.assertRaisesRegex(ValueError, "fold 0: .*0.5"):
+            M.crossfit_temperature([0.5, 0.5, 0.3, 0.6, 0.5, 0.5, 0.8, 0.1],
+                                   [0, 1, 1, 0, 0, 1, 1, 0], sc)  # fold 0 all 0.5
+
+    def test_scenario_folds_sorted_alternating(self):
+        self.assertEqual(M.scenario_folds(["c", "a", "b", "a"]), {"a": 0, "b": 1, "c": 0})
+        folds = M.scenario_folds([f"scn-{i}" for i in range(7)])
+        self.assertLessEqual(abs(sum(folds.values()) - (len(folds) - sum(folds.values()))), 1)  # balanced
+
+    def test_crossfit_never_uses_own_fold(self):
+        p, y, cl = self.calibrated(n=6000, n_clusters=60)
+        over = M.apply_temperature(p, 0.5)
+        r = M.crossfit_temperature(over, y, cl)
+        folds = M.scenario_folds(cl)
+        np.testing.assert_array_equal(r.fold, [folds[str(s)] for s in cl])
+        f0, f1 = r.fold == 0, r.fold == 1
+        self.assertTrue(f0.any() and f1.any())
+        np.testing.assert_allclose(r.q[f1], M.apply_temperature(over[f1], r.temperatures[0]))
+        np.testing.assert_allclose(r.q[f0], M.apply_temperature(over[f0], r.temperatures[1]))
+        self.assertGreater(min(r.temperatures), 1.0)
+        # flipping labels in fold 0 (a random 30%; flipping all would push T to the
+        # bound) changes T fitted on fold 0, so only fold 1's scaled probabilities
+        # move; fold 0's are untouched by its own labels
+        y2 = y.copy()
+        flip = f0 & (np.random.default_rng(5).random(y.size) < 0.3)
+        y2[flip] = 1 - y2[flip]
+        r2 = M.crossfit_temperature(over, y2, cl)
+        self.assertNotAlmostEqual(r2.temperatures[0], r.temperatures[0], places=3)
+        self.assertEqual(r2.temperatures[1], r.temperatures[1])
+        np.testing.assert_array_equal(r2.q[f0], r.q[f0])
+        self.assertFalse(np.allclose(r2.q[f1], r.q[f1]))
+        # deterministic
+        r3 = M.crossfit_temperature(over, y, cl)
+        np.testing.assert_array_equal(r3.q, r.q)
+        self.assertEqual(r3.temperatures, r.temperatures)
+
+    def test_crossfit_empty_fold_raises(self):
+        with self.assertRaisesRegex(ValueError, "fold 1 is empty"):
+            M.crossfit_temperature([0.2, 0.7], [0, 1], ["one", "one"])
 
 
 class TestTier2(unittest.TestCase):
@@ -544,6 +659,274 @@ class TestKendallHolm(unittest.TestCase):
     def test_holm(self):
         np.testing.assert_allclose(S.holm([0.01, 0.04, 0.03, 0.005]), [0.03, 0.06, 0.06, 0.02])
         np.testing.assert_allclose(S.holm([0.5, 0.9]), [1.0, 1.0])
+
+
+def _brute_force_exact(x, y):
+    """(#perms with S* >= S_obs, n!) over every labelled permutation of y."""
+    import itertools
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    i, j = np.triu_indices(x.size, k=1)
+    sx = np.sign(x[i] - x[j]).astype(np.int64)
+    perms = y[np.array(list(itertools.permutations(range(y.size))))]
+    s = (np.sign(perms[:, i] - perms[:, j]).astype(np.int64) * sx).sum(axis=1)
+    s_obs = int((np.sign(y[i] - y[j]).astype(np.int64) * sx).sum())
+    return int((s >= s_obs).sum()), len(perms)
+
+
+class TestKendallExact(unittest.TestCase):
+    def test_hand_untied(self):
+        # x = [1,2,3,4], y = [1,3,2,4]: one discordant pair, S_obs = 5 - 1 = 4.
+        # S = 6 - 2 * inversions, so S >= 4 iff inversions <= 1: the identity and
+        # the 3 adjacent swaps of the 24 permutations -> p = 4/24.
+        r = S.kendall_exact_test([1, 2, 3, 4], [1, 3, 2, 4])
+        self.assertEqual((r.s_observed, r.n_at_least, r.n_permutations_total, r.n), (4, 4, 24, 4))
+        self.assertEqual(r.p_exact, Fraction(4, 24))
+        self.assertEqual(r.p_value, 4 / 24)
+        self.assertAlmostEqual(r.tau, 4 / 6)
+        # y identical to x: only the identity reaches S = 6 -> p = 1/24.
+        r = S.kendall_exact_test([1, 2, 3, 4], [1, 2, 3, 4])
+        self.assertEqual((r.s_observed, r.n_at_least, r.p_exact), (6, 1, Fraction(1, 24)))
+
+    def test_hand_ties_both(self):
+        # x = [1,1,2,3], y = [1,2,2,3]: S_obs = 4 (pairs (0,1) tied in x and (1,2)
+        # tied in y add 0; the other four are concordant). Labelled y items
+        # {1, 2a, 2b, 3}; positions: block {p0,p1} (x=1), p2 (x=2), p3 (x=3).
+        # S counts block-p2 (2 pairs), block-p3 (2), p2-p3 (1); max 5 would need
+        # both block values < y(p2) < y(p3), impossible with the two 2s.
+        # S = 4 only for block = {1, one 2}, p2 = the other 2, p3 = 3:
+        # 2 (which 2) x 2 (order in block) = 4 permutations -> p = 4/24.
+        r = S.kendall_exact_test([1, 1, 2, 3], [1, 2, 2, 3])
+        self.assertEqual((r.s_observed, r.n_at_least, r.n_permutations_total), (4, 4, 24))
+        self.assertEqual(r.p_exact, Fraction(1, 6))
+        self.assertAlmostEqual(r.tau, 0.8)
+
+    def test_brute_force(self):
+        rng = np.random.default_rng(20261217)
+        kinds = {"none": 0, "x": 0, "y": 0, "both": 0}
+        for case in range(80):
+            n = int(rng.integers(2, 9))
+            kind = list(kinds)[case % 4]
+            x = rng.permutation(n).astype(float)
+            y = rng.permutation(n).astype(float)
+            if kind in ("x", "both"):
+                x = rng.integers(0, max(2, n // 2), n).astype(float)
+            if kind in ("y", "both"):
+                y = rng.integers(0, max(2, n // 2), n).astype(float)
+            if len(set(x)) < 2 or len(set(y)) < 2:
+                continue
+            ge, total = _brute_force_exact(x, y)
+            r = S.kendall_exact_test(x, y)
+            self.assertEqual((r.n_at_least, r.n_permutations_total), (ge, total), (x, y))
+            self.assertEqual(r.p_exact, Fraction(ge, total))
+            kinds[kind] += 1
+        self.assertTrue(all(v >= 12 for v in kinds.values()), kinds)
+        self.assertGreaterEqual(sum(kinds.values()), 50)
+
+    def test_dp_matches_closed_form(self):
+        # one side untied takes the q-multinomial path; the general DP must agree
+        for blocks in ([1] * 12, [2, 1, 3, 1, 1], [4, 4], [1, 2, 3, 4, 2]):
+            n = sum(blocks)
+            self.assertEqual(S._s_distribution_dp(blocks, [1] * n), S._s_distribution_one_side_untied(blocks))
+            self.assertEqual(S._s_distribution_dp([1] * n, blocks), S._s_distribution_one_side_untied(blocks))
+
+    def test_scipy_untied(self):
+        try:
+            from scipy.stats import kendalltau
+        except ImportError:
+            self.skipTest("scipy not installed")
+        rng = np.random.default_rng(7)
+        for n in range(3, 11):
+            for _ in range(5):
+                x, y = rng.permutation(n), rng.permutation(n)
+                ref = kendalltau(x, y, alternative="greater", method="exact").pvalue
+                self.assertTrue(math.isclose(S.kendall_exact_test(x, y).p_value, ref, rel_tol=1e-12, abs_tol=0),
+                                (x, y))
+
+    def test_timing(self):
+        import time
+        rng = np.random.default_rng(11)
+        cases = {
+            "n12 untied": (np.arange(12), rng.permutation(12)),
+            "n12 ties": (np.arange(12) // 2, rng.permutation(12) // 3),
+            "n16 untied": (np.arange(16), rng.permutation(16)),
+            "n16 ties": (np.arange(16) // 2, rng.permutation(16) // 3),
+            # near the DP's worst case: one tie pair on each side, ~3 * 2^14 states
+            "n16 one tie pair each": (list(range(15)) + [14], list(rng.permutation(15)) + [3]),
+        }
+        for name, (x, y) in cases.items():
+            t0 = time.perf_counter()
+            r = S.kendall_exact_test(x, y)
+            self.assertLess(time.perf_counter() - t0, 60, name)
+            self.assertEqual(r.n_permutations_total, math.factorial(len(x)))
+            self.assertTrue(0 < r.p_value <= 1)
+        # identity at n = 12 and n = 16: only the identity reaches S = max -> 1/n!
+        self.assertEqual(S.kendall_exact_test(range(12), range(12)).p_exact, Fraction(1, math.factorial(12)))
+        self.assertEqual(S.kendall_exact_test(range(16), range(16)).p_exact, Fraction(1, math.factorial(16)))
+
+    def test_refusals(self):
+        bad = [
+            ([1, 2, 3], [1, 2]),                     # unequal lengths
+            ([1], [1]),                              # n < 2
+            ([], []),
+            ([1, float("nan"), 3], [1, 2, 3]),       # NaN
+            ([1, 2, 3], [1, float("inf"), 3]),       # inf
+            ([2, 2, 2], [1, 2, 3]),                  # constant x
+            ([1, 2, 3], [5, 5, 5]),                  # constant y
+            (list(range(S.KENDALL_EXACT_MAX_N + 1)), list(range(S.KENDALL_EXACT_MAX_N + 1))),  # above the cap
+        ]
+        for x, y in bad:
+            with self.assertRaises(ValueError, msg=(x, y)):
+                S.kendall_exact_test(x, y)
+def _lin(lo, hi):
+    """1001 evenly spaced resamples: numpy's linear quantile q is lo + q (hi - lo)."""
+    obs = (lo + hi) / 2
+    return obs, np.linspace(lo, hi, 1001)
+
+
+GOOD_ARM = {"delta_f1": _lin(-0.05, 0.02), "delta_brier": _lin(-0.02, 0.01)}
+FAST = {"rpi4": 250.0, "jetson_8gb": 120.0}
+
+
+class TestH1Verdict(unittest.TestCase):
+    def test_k1_holds(self):
+        v = S.h1_verdict({"qwen": GOOD_ARM}, FAST)
+        self.assertEqual(v["verdict"], S.HOLDS)
+        self.assertEqual((v["k"], v["failed"], v["refuted_by"]), (1, [], []))
+        self.assertAlmostEqual(v["alpha_refute"], 0.05 / 3)
+        f1 = v["per_arm"]["qwen"]["delta_f1"]
+        # holds: two-sided, the 0.975 quantile = -0.05 + 0.975 * 0.07 = 0.01825 < 0.03
+        self.assertAlmostEqual(f1["upper_bound_holds"], 0.01825)
+        self.assertAlmostEqual(f1["holds_level"], 0.975)
+        self.assertAlmostEqual(v["holds_level"], 0.975)
+        # refute: two-sided at 0.05/3, the 0.05/6 quantile = -0.05 + 0.07 / 120
+        self.assertAlmostEqual(f1["lower_bound_refute"], -0.05 + 0.07 / 120)
+        self.assertAlmostEqual(f1["refute_level"], 1 - 0.05 / 6)
+        self.assertAlmostEqual(v["refute_level"], 1 - 0.05 / 6)
+        self.assertAlmostEqual(f1["observed"], -0.015)
+        br = v["per_arm"]["qwen"]["delta_brier"]
+        self.assertAlmostEqual(br["upper_bound_holds"], -0.02 + 0.975 * 0.03)  # 0.00925 < 0.015
+        self.assertLess(br["p_holds"], 0.025)
+        self.assertTrue(v["latency"]["holds"])
+        self.assertIsNone(v["latency"]["interval"])
+
+    def test_k3_one_arm_breaks_conjunction(self):
+        # arm c: ΔF1 0.975 quantile = 0.029 + 0.975 * 0.04 = 0.068 >= 0.03 -> holds fails.
+        # At one-sided alpha = 0.05 its lower bound would refute (0.05 quantile 0.031 > 0.03), but
+        # the refutation bound is two-sided at 0.05/7: the 0.05/14 quantile is 0.029 + 0.002/14.
+        arms = {"a": GOOD_ARM, "b": GOOD_ARM,
+                "c": {"delta_f1": _lin(0.029, 0.069), "delta_brier": _lin(-0.02, 0.01)}}
+        v = S.h1_verdict(arms, FAST)
+        self.assertAlmostEqual(v["alpha_refute"], 0.05 / 7)
+        self.assertEqual(v["k"], 3)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["failed"], ["c.delta_f1"])
+        self.assertEqual(v["refuted_by"], [])
+        c = v["per_arm"]["c"]["delta_f1"]
+        self.assertAlmostEqual(c["upper_bound_holds"], 0.068)
+        self.assertAlmostEqual(c["lower_bound_refute"], 0.029 + 0.002 / 14)
+        self.assertAlmostEqual(c["refute_level"], 1 - 0.05 / 14)
+        self.assertFalse(c["refuted"])
+        self.assertTrue(v["per_arm"]["a"]["holds"])
+        self.assertFalse(v["per_arm"]["c"]["holds"])
+        # shift arm c up: 0.05/14 quantile = 0.035 + 0.045 * 0.05/14 > 0.03 -> refuted
+        arms["c"] = {"delta_f1": _lin(0.035, 0.08), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict(arms, FAST)
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["c.delta_f1"])
+        self.assertAlmostEqual(v["per_arm"]["c"]["delta_f1"]["lower_bound_refute"], 0.035 + 0.045 * 0.05 / 14)
+
+    def test_refuted_by_brier_lower_bound_only(self):
+        # arm b: ΔF1 fine; ΔBrier (0.01/2) quantile = 0.02 + 0.02 * 0.005 = 0.0201 > 0.015
+        arms = {"a": GOOD_ARM, "b": {"delta_f1": _lin(-0.05, 0.02), "delta_brier": _lin(0.02, 0.04)}}
+        v = S.h1_verdict(arms, FAST)
+        self.assertAlmostEqual(v["alpha_refute"], 0.01)
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["b.delta_brier"])
+        b = v["per_arm"]["b"]
+        self.assertAlmostEqual(b["delta_brier"]["lower_bound_refute"], 0.0201)
+        self.assertFalse(b["delta_f1"]["refuted"])
+        self.assertTrue(b["delta_f1"]["holds_ok"])
+        self.assertLess(b["delta_brier"]["p_refute"], 0.005)
+        self.assertFalse(v["latency"]["refuted"])
+
+    def test_refuted_by_latency_on_one_machine(self):
+        v = S.h1_verdict({"qwen": GOOD_ARM}, {"rpi4": 150.0, "jetson_8gb": 99.9})
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["latency.jetson_8gb"])
+        self.assertEqual(v["latency"]["failed"], ["jetson_8gb"])
+        self.assertFalse(v["per_arm"]["qwen"]["refuted"])
+        # exactly 100 is enough
+        self.assertEqual(S.h1_verdict({"qwen": GOOD_ARM}, {"rpi4": 100.0, "jetson_8gb": 100.0})["verdict"],
+                         S.HOLDS)
+
+    def test_two_sided_levels_pinned(self):
+        """Samples where the one-sided reading would give a different verdict."""
+        # holds side: 0.95 quantile = -0.07 + 0.95 * 0.103 = 0.02785 < 0.03, but the
+        # 0.975 quantile = -0.07 + 0.975 * 0.103 = 0.030425 >= 0.03 -> not holds
+        arm = {"delta_f1": _lin(-0.07, 0.033), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict({"a": arm}, FAST)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["failed"], ["a.delta_f1"])
+        self.assertAlmostEqual(v["per_arm"]["a"]["delta_f1"]["upper_bound_holds"], 0.030425)
+        self.assertLess(np.quantile(arm["delta_f1"][1], 0.95), 0.03)
+        # refutation side, K = 1, alpha_refute = 0.05/3: the one-sided 0.05/3 quantile
+        # 0.0293 + 0.06/60 = 0.0303 > 0.03 would refute; the two-sided 0.05/6 quantile
+        # 0.0293 + 0.06/120 = 0.0298 does not
+        arm = {"delta_f1": _lin(0.0293, 0.0893), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict({"a": arm}, FAST)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["refuted_by"], [])
+        self.assertAlmostEqual(v["per_arm"]["a"]["delta_f1"]["lower_bound_refute"], 0.0298)
+        self.assertGreater(np.quantile(arm["delta_f1"][1], 0.05 / 3), 0.03)
+
+    def test_latency_per_arm_mapping_uses_minimum(self):
+        arms = {"a": GOOD_ARM, "b": GOOD_ARM}
+        v = S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 99.0}, "jetson_8gb": 150.0})
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["latency.rpi4"])
+        self.assertEqual(v["latency"]["ratios"], {"rpi4": 99.0, "jetson_8gb": 150.0})
+        self.assertEqual(v["latency"]["given"]["rpi4"], {"a": 300.0, "b": 99.0})
+        v = S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 101.0}, "jetson_8gb": {"a": 120.0, "b": 500.0}})
+        self.assertEqual(v["verdict"], S.HOLDS)
+        self.assertEqual(v["latency"]["ratios"], {"rpi4": 101.0, "jetson_8gb": 120.0})
+        with self.assertRaises(ValueError):  # keys must equal the arms
+            S.h1_verdict(arms, {"rpi4": {"a": 300.0}, "jetson_8gb": 150.0})
+        with self.assertRaises(ValueError):
+            S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 200.0, "c": 200.0}, "jetson_8gb": 150.0})
+
+    def test_alpha_refute_k3(self):
+        v = S.h1_verdict({"a": GOOD_ARM, "b": GOOD_ARM, "c": GOOD_ARM}, FAST)
+        self.assertEqual(v["alpha_refute"], 0.05 / 7)
+        self.assertEqual(v["verdict"], S.HOLDS)
+
+    def test_bootstrap_results_and_basic_bounds(self):
+        rng = np.random.default_rng(11)
+        sessions = np.repeat(np.arange(6), 10)
+        configs = np.tile(np.repeat([0, 1], 5), 6)
+        d = S.ClusteredDesign(sessions, configs)
+        x, g = rng.normal(0.0, 0.05, 60), rng.normal(0.0, 0.05, 60)
+        r = S.paired_bootstrap(np.mean, x, g, n_resamples=500, design=d)
+        v = S.h1_verdict({"x": {"delta_f1": r, "delta_brier": r}}, FAST)
+        self.assertAlmostEqual(v["per_arm"]["x"]["delta_f1"]["upper_bound_holds"], r.upper_bound(0.975))
+        self.assertAlmostEqual(v["per_arm"]["x"]["delta_f1"]["lower_bound_refute"], r.lower_bound(1 - 0.05 / 6))
+        self.assertEqual(v["per_arm"]["x"]["delta_f1"]["p_holds"], r.p_less(0.03))
+        vb = S.h1_verdict({"x": {"delta_f1": r, "delta_brier": r}}, FAST, bounds="basic")
+        self.assertAlmostEqual(vb["per_arm"]["x"]["delta_f1"]["upper_bound_holds"], r.basic_upper_bound(0.975))
+        self.assertEqual(vb["per_arm"]["x"]["delta_f1"]["p_holds"], r.p_less(0.03, "recentred"))
+
+    def test_rejects_bad_input(self):
+        with self.assertRaises(ValueError):
+            S.h1_verdict({}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, {"rpi4": 200.0})
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, {"rpi4": 200.0, "jetson_8gb": float("nan")})
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": {"delta_f1": GOOD_ARM["delta_f1"]}}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": {"delta_f1": [0.1, 0.2, 0.3], "delta_brier": GOOD_ARM["delta_brier"]}}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, FAST, bounds="bogus")
 
 
 class TestGate(unittest.TestCase):

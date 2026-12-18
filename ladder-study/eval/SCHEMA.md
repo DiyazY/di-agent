@@ -164,7 +164,7 @@ on the batch; a template left with one class is dropped whole (`balance_dropped`
 majority answer above 60% (numbers compared to three decimals); `tier2.json` carries
 the table (`answer_balance`: n, distinct answers, entropy, majority share).
 
-**Mix.** `--cap TRAIN,VAL,TEST` (the plan: `5000,250,500`) caps each split, review :
+**Mix.** `--cap TRAIN,VAL,TEST` (the plan: `5000,250,750`) caps each split, review :
 Explain in `--ratio` (default `1:1`): reviews in hash order, Explain questions
 round-robin over (template, answer class). When one kind is short the other is cut to
 keep the ratio, so a short split is under its cap; `tier2.json`'s `mix` records per split
