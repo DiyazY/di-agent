@@ -27,7 +27,8 @@ ladder-study/.venv/bin/pip install -r ladder-study/requirements.txt
    `--selected-configs <json>` to document configurations selected using validation.
    Before logging to MLflow, the harness summary is bound to the manifest by
    content: its `dataset_sha256` map (resolved path to SHA-256 of the bytes the
-   harness scored) must equal the manifest's datasets exactly, and its
+   harness scored) must equal the manifest's datasets exactly, its
+   `dataset_resolved` list must name the same paths, and its
    `predictions_resolved`/`predictions_sha256` must match the predictions file
    being logged; a summary without these hashes, or without a boolean
    `allow_heldout`, is refused (rerun the harness). A summary that records
