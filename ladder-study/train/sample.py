@@ -175,8 +175,11 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
     try:
         if model is None:
             model, tokenizer = L.load_student(cfg, device)
-        else:
-            model = L.place(model, device)
+        else:  # under auto the class is cuda-or-cpu either way (an injected mps model is refused here)
+            device = L.injected_device(cfg, model, device)
+            record["device"]["resolved"] = device
+            if cfg.device != "auto":
+                model = L.place(model, device)
         record["device"]["dtype"] = L.base_dtype(model)
         model, adapter_hash = load_adapter(model, warm)
         policy = RO.HfPolicy(model, tokenizer, temperature, max_new_tokens)
@@ -269,7 +272,8 @@ def main(argv=None, **inject) -> int:
             ap.error("--record-lost-attempt needs --gpu-hours")
         cfg = load_config(a.config, sampling=not Path(json.loads(Path(a.config).read_text())
                                                       .get("preference_samples") or "").exists())
-        warm = L.check_warm_start(cfg)
+        # bookkeeping, not model work: the class check uses the config's device without requiring it here
+        warm = L.check_warm_start(cfg, device=cfg.device if cfg.device != "auto" else None)
         D.record_lost_attempt(cfg, warm.adapter_sha256, a.record_lost_attempt, a.gpu_hours)
         print(f"recorded attempt {a.record_lost_attempt}: failed, {a.gpu_hours} GPU-h charged to the DPO arm")
         return 0

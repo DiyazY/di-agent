@@ -174,8 +174,10 @@ The config key `device` picks where `loop.run` (SFT, distillation, DPO, GRPO) an
 | `cpu` | `cpu` | fp32 (unchanged) |
 
 Any other value is refused when the config is read. The device is resolved before the out dir, the ledger, the clock
-or any model work; the loaded student (`loop.load_student(cfg, device)`) or an injected model (`loop.place`) is moved
-there; LoRA adapters, the GRPO reference weights and the DPO reference log-probs follow the model's device, and the
+or any model work; the loaded student (`loop.load_student(cfg, device)`) is put there. An injected model (tests) is
+moved (`loop.place`) only when the config names a device: under `auto` it stays where it is and the manifest records
+that device (`loop.injected_device`; an injected model on mps under `auto` is refused), so a CUDA host's tests keep
+their tiny models on the CPU as before; LoRA adapters, the GRPO reference weights and the DPO reference log-probs follow the model's device, and the
 rollout `torch.Generator` is created on the model's device (on MPS the same seed gives the same draws on the same
 device; draws are not comparable across devices). `seed_everything` also seeds MPS when it is available.
 
@@ -188,9 +190,13 @@ budget** -- an mps run's manifest says so under `budget.note` (and a sampling re
 Warm starts: `check_warm_start` refuses an SFT run whose device class differs from this run's. Classes are `mps` and
 `cuda-or-cpu`; a manifest written before the `device` record existed counts as `cuda-or-cpu`. So an mps SFT run can
 warm-start an mps DPO/GRPO smoke run (and an mps sampling), never a cuda or cpu arm, and an mps run never continues a
-cuda/cpu SFT run. CUDA and CPU stay one class (as before this key existed).
+cuda/cpu SFT run. CUDA and CPU stay one class (as before this key existed). A `device` record that is present but
+malformed (not an object, `resolved` not one of cuda/mps/cpu, or `class` not the class of `resolved`) refuses the warm
+start. `sample.py --record-lost-attempt` (bookkeeping) uses the config's device for the class check without requiring
+that device on the machine.
 
-`mlx_sft.py` reads the same config but runs on MLX; it does not look at `device`.
+`mlx_sft.py` reads the same config but runs on MLX (Metal): it refuses any `device` other than the default `auto`
+(`mlx_sft.refuse_device`, before any model work).
 
 ## MLX path (backlog T-03)
 

@@ -67,8 +67,8 @@ from typing import Callable, Optional, Sequence
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from budget import GpuBudget, run_steps  # noqa: E402
-from config import (WARM_STARTED, T, TrainConfig, device_class, resolve_device,  # noqa: E402
-                    seed_everything)
+from config import (DEVICES, WARM_STARTED, T, DeviceError, TrainConfig, device_class,  # noqa: E402
+                    resolve_device, seed_everything)
 import manifest as MF  # noqa: E402
 
 try:
@@ -270,8 +270,23 @@ def load_student(cfg: TrainConfig, device: Optional[str] = None):
 
 
 def place(model, device: str):
-    """``model`` on ``device`` (an injected model too, so the run trains where its manifest says)."""
+    """``model`` moved to ``device`` (in place, as ``nn.Module.to`` does)."""
     return model.to(device)
+
+
+def injected_device(cfg: TrainConfig, model, resolved: str) -> str:
+    """The device a run with an injected ``model`` trains on. An explicit ``cfg.device``:
+    ``resolved`` (the model is moved there). ``auto``: the injected model is not moved,
+    so the run's device is the one it sits on (a CUDA host's tests stay on the CPU, as
+    before the key existed); a model on mps under ``auto`` is refused (auto never means mps)."""
+    if cfg.device != "auto":
+        return resolved
+    p = next(iter(model.parameters()), None)
+    here = resolved if p is None else p.device.type
+    if here not in ("cuda", "cpu"):
+        raise DeviceError(f"device 'auto' with an injected model on {here!r}: auto never trains on mps; set "
+                          "\"device\": \"mps\" in the config")
+    return here
 
 
 def _chip() -> tuple[Optional[str], Optional[str]]:
@@ -367,8 +382,15 @@ def check_warm_start(cfg: TrainConfig, read_hashes: Optional[dict] = None,
                              "backend's format, not peft's, and its hours are not CSC GPU-hours -- a DPO/GRPO "
                              "warm start is a torch SFT run")
     mine = device_class(device or resolve_device(cfg.device))
-    rec = m.get("device")
-    theirs = device_class(rec.get("resolved")) if isinstance(rec, dict) else device_class(None)
+    if "device" not in m:
+        theirs = device_class(None)  # a manifest written before the device record existed
+    else:
+        rec = m["device"]
+        resolved = rec.get("resolved") if isinstance(rec, dict) else None
+        if resolved not in DEVICES[1:] or rec.get("class") != device_class(resolved):
+            raise WarmStartError(f"{where}: its manifest's device record {rec!r} is malformed (resolved must be one "
+                                 f"of {DEVICES[1:]}, class must be config.device_class(resolved))")
+        theirs = device_class(resolved)
     if mine != theirs:
         raise WarmStartError(f"{where}: trained on device class {theirs!r}, this run's is {mine!r}; an mps SFT run "
                              "warm-starts only an mps smoke run (its hours are not CSC GPU-hours), and an mps run "
@@ -465,7 +487,8 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     (``GpuBudget.pre_charge``) and recorded under the manifest's ``budget``.
 
     Device: ``cfg.device`` is resolved (``config.resolve_device``) before anything else is
-    touched; the loaded or injected model is placed there (``load_student`` / ``place``) and
+    touched; the loaded model is placed there (``load_student``), an injected one only when
+    the config names a device (``auto`` leaves it where it is: ``injected_device``), and
     the manifest records ``device`` {requested, resolved, class, dtype, chip on mps}; an mps
     run's ``budget.note`` says its hours are not CSC GPU-hours."""
     require_torch()
@@ -496,8 +519,10 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     try:
         if model is None:
             model, tokenizer = load_student(cfg, device)
-        else:
-            model = place(model, device)
+        else:  # under auto the class is cuda-or-cpu either way (an injected mps model is refused here)
+            device = injected_device(cfg, model, device)
+            if cfg.device != "auto":
+                model = place(model, device)
         dtype = base_dtype(model)
         model = add_lora(model, cfg) if warm is None else load_warm_start(model, warm)
         step_fn = make_step(model, tokenizer, data, cfg)
