@@ -557,6 +557,10 @@ class TestRun(DpoFixture):
         self.assertEqual([Path(d["path"]).name for d in man["datasets"]], ["train.jsonl", "samples.jsonl"])
         self.assertEqual({d["hashed_at"] for d in man["datasets"]}, {"read"})
         self.assertEqual(man["training"]["adapter_sha256"], L.adapter_sha256(self.root / "dpo" / L.ADAPTER_DIR))
+        # tier 1: one example per side, so two per pair; n_examples is the older name of n_data_items
+        tr = man["training"]
+        self.assertEqual((tr["n_data_items"], tr["n_examples"], tr["n_turn_examples"]),
+                         (man["data"]["pairs"], man["data"]["pairs"], 2 * man["data"]["pairs"]))
         self.assertNotEqual(man["training"]["adapter_sha256"], sft_man["training"]["adapter_sha256"])
         self.assertEqual(man["config"]["dpo_beta"], C.DPO_BETA_DEFAULT)
 

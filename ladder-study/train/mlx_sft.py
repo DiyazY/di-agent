@@ -426,7 +426,9 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversat
                              "final_loss": losses[-1] if losses else None, "lora_targets": LORA_TARGETS,
                              "lora_dropout": L.LORA_DROPOUT, "lora_scale": cfg.lora_alpha / cfg.lora_r,
                              "optimizer": "AdamW", "optimizer_settings": ADAMW, "lr_schedule": "constant",
-                             "n_examples": len(data), "adapter_sha256": adapter_hash, "adapter_format": "mlx-lm",
+                             "n_examples": len(data), "n_data_items": len(data),
+                             "n_turn_examples": len(data),  # tier 1 only: one example per conversation (loop.encode)
+                             "adapter_sha256": adapter_hash, "adapter_format": "mlx-lm",
                              "peak_memory_bytes": int(mx.get_peak_memory())}
             m["budget"]["pre_charged_gpu_hours"] = budget.pre_charged_hours
             m["budget"]["note"] = ("Mac wall hours (MLX, n_gpus=1): not comparable to CSC GPU-hours; never part of "

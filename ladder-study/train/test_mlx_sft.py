@@ -198,6 +198,9 @@ class TestRun(MlxFixture):
         self.assertEqual((man["run_id"], man["technique"], man["tier"], man["status"]), ("mlx-run", "sft", 1, "finished"))
         self.assertEqual(man["backend"], "mlx")
         self.assertEqual(man["training"]["steps"], 5)
+        tr = man["training"]  # tier 1: one example per conversation; n_examples the older name of n_data_items
+        self.assertEqual(tr["n_data_items"], tr["n_examples"])
+        self.assertEqual(tr["n_turn_examples"], tr["n_data_items"])
         self.assertEqual(man["training"]["stopped_by"], "max_steps")
         self.assertTrue(math.isfinite(man["training"]["final_loss"]))
         self.assertEqual(man["training"]["lora_scale"], 2.0)  # alpha 8 / r 4, as peft scales
