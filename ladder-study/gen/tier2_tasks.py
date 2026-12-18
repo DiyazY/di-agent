@@ -1,7 +1,7 @@
 """Build the tier-2 task set from labelgen output: review tasks and Explain questions.
 
     python3 ladder-study/gen/tier2_tasks.py --in <labelgen out dir> --out ladder-study/data \
-        [--seed 0] [--val-fraction 0.05] [--cap 5000,250,750]
+        [--seed 0] [--val-fraction 0.05] [--cap 5000,250,500]
         [--ratio 1:1 | 3:1,1:1,2:1]
 
 writes ``<out>/tier2/{train,val,test}.jsonl`` and ``<out>/tier2/tier2.json`` (the
@@ -42,7 +42,7 @@ how many. The build then
 fails if any template's majority answer exceeds ``MAX_MAJORITY`` of its items on the
 batch (``check_balance``); the report carries the table (``answer_balance``).
 
-Task mix. ``--cap TRAIN,VAL,TEST`` (the plan's 5000,250,750) caps each split at that
+Task mix. ``--cap TRAIN,VAL,TEST`` (the plan's 5000,250,500) caps each split at that
 many tasks, review and Explain in the ``--ratio REVIEW:EXPLAIN`` proportion (default
 1:1): reviews in hash order, Explain questions round-robin over (template, answer
 class) so the template mix and the balance hold. When one kind runs short the other is
@@ -526,7 +526,7 @@ def main(argv=None) -> int:
     ap.add_argument("--snapshots", help="snapshot directory (default <in>/snapshots)")
     ap.add_argument("--seed", type=int, default=0, help="split.py's seed (default 0); also seeds the templates' picks")
     ap.add_argument("--val-fraction", type=float, default=0.05, help="split.py's validation fraction")
-    ap.add_argument("--cap", help="TRAIN,VAL,TEST: cap each split at that many tasks (the plan: 5000,250,750)")
+    ap.add_argument("--cap", help="TRAIN,VAL,TEST: cap each split at that many tasks (the plan: 5000,250,500)")
     ap.add_argument("--ratio", default="1:1",
                     help="REVIEW:EXPLAIN, or three comma-separated ratios for TRAIN,VAL,TEST (default 1:1)")
     a = ap.parse_args(argv)
