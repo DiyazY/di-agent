@@ -945,52 +945,87 @@ class TestHarness(unittest.TestCase):
                     answer_type="integer", explain_truth=3, explain_tolerance=0, gate_require=[])
         return task
 
-    def test_real_tier2_records_verified_through_frozen_parent(self):
-        self.assertEqual(H._EXPLAIN_ANCHOR_FIELDS, T2.ANCHOR_FIELDS)  # the guard's copy follows the generator
+    def test_real_review_tasks_verified_through_frozen_parent(self):
         cands, candidates, lock = self.frozen_real()
         review = T2.review_task(cands[2])
-        explain = self.explain_item(cands[0])
-        ok = self.write("data/real/tier2/val.jsonl", [review, explain])
+        ok = self.write("data/real/tier2/val.jsonl", [review])
+        path = os.path.join(self.root, "p.jsonl")
         with mock.patch.object(H, "default_study_lock", return_value=lock):
             ds = H.load_dataset([ok], allow_heldout=True, real_candidates=candidates)
             self.assertIs(ds[review["id"]]["_frozen_verified"], H._VERIFIED)
-            self.assertIs(ds[explain["id"]]["_frozen_verified"], H._VERIFIED)
-            # predictions for the derived items pass the predictions guard by the same parents
-            preds = [{"item_id": review["id"], "model_id": "m", "seed": 1, "source": "real"},
-                     {"item_id": explain["id"], "model_id": "m", "seed": 1, "source": "real"}]
-            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), preds, True, candidates)
-            self.assertTrue(all(p["_frozen_verified"] is H._VERIFIED for p in preds))
+            preds = [{"item_id": review["id"], "model_id": "m", "seed": 1, "source": "real"}]
+            H.guard_real_predictions(path, preds, True, candidates)  # accepted by the same parent
+            self.assertIs(preds[0]["_frozen_verified"], H._VERIFIED)
 
             refused = {
-                "copied field changed (review)": (dict(review, label="spurious"), "differs from the review task"),
-                "copied field changed (explain)": (dict(explain, h1_stratum="other"), "differs from its frozen anchor"),
-                "copied field retyped (explain)": (dict(explain, seed=float(explain["seed"])),
-                                                   "differs from its frozen anchor"),
-                "copied field dropped (explain)": ({k: v for k, v in explain.items() if k != "tier0"},
-                                                   "differs from its frozen anchor"),
-                "parent not frozen (review)": (dict(T2.review_task(rec("s9/c9", "causal", source="real"))),
-                                               "tier1_id 's9/c9' is not in the frozen candidates"),
-                "parent not frozen (explain)": (dict(explain, anchor_id="s9/c9"),
-                                                "anchor_id 's9/c9' is not in the frozen candidates"),
-                "forged tier (review)": (dict(review, tier=1), "differs from the review task"),
-                "forged tier (explain)": (dict(explain, tier=1), "not a tier-2 Explain question"),
-                "bool tier (explain)": (dict(explain, tier=True), "not a tier-2 Explain question"),
-                "forged task (explain)": (dict(explain, task="review"), "not a tier-2 Explain question"),
-                "id not from anchor": (dict(explain, id="other-snap/explain/subject_count"), "id does not follow"),
-                "extra field (explain)": (dict(explain, label_forged="x"), "does not carry"),
-                "both parents": (dict(review, anchor_id=cands[0]["id"]), "both tier1_id and anchor_id"),
+                "copied field changed": (dict(review, label="spurious"), "differs from the review task"),
+                "copied field retyped": (dict(review, seed=float(review["seed"])), "differs from the review task"),
+                "parent not frozen": (T2.review_task(rec("s9/c9", "causal", source="real")),
+                                      "tier1_id 's9/c9' is not in the frozen candidates"),
+                "forged tier": (dict(review, tier=1), "differs from the review task"),
+                "bool tier": (dict(review, tier=True), "differs from the review task"),
+                "forged gate_require": (dict(review, gate_require=[]), "differs from the review task"),
             }
-            for name, (bad, msg) in refused.items():
+            for n, (name, (bad, msg)) in enumerate(refused.items()):
                 with self.subTest(name):
-                    path = self.write(f"data/real/tier2/bad-{len(name)}-{abs(hash(name))}.jsonl", [bad])
+                    bad_path = self.write(f"data/real/tier2/bad-{n}.jsonl", [bad])
                     with self.assertRaisesRegex(H.HeldOutError, msg):
-                        H.load_dataset([path], allow_heldout=True, real_candidates=candidates)
-            # a prediction for a derived item whose parent is not frozen is refused
-            for item_id in ("s9/c9/review", "snap9/explain/subject_count"):
-                with self.subTest(item_id), self.assertRaisesRegex(H.HeldOutError, "not in the frozen candidates"):
-                    H.guard_real_predictions(os.path.join(self.root, "p.jsonl"),
-                                             [{"item_id": item_id, "model_id": "m", "seed": 1, "source": "real"}],
-                                             True, candidates)
+                        H.load_dataset([bad_path], allow_heldout=True, real_candidates=candidates)
+            with self.assertRaisesRegex(H.HeldOutError, "not in the frozen candidates"):
+                H.guard_real_predictions(path, [{"item_id": "s9/c9/review", "model_id": "m", "seed": 1,
+                                                 "source": "real"}], True, candidates)
+
+    def test_real_explain_items_refused_until_pinned(self):
+        cands, candidates, lock = self.frozen_real()
+        explain = self.explain_item(cands[0])  # anchored exactly as the generator anchors it
+        variants = {
+            "anchor_id": explain,
+            "explain id only": {k: v for k, v in explain.items() if k not in ("anchor_id", "task")},
+            "task explain only": dict({k: v for k, v in explain.items() if k != "anchor_id"}, id="s1/c1/q"),
+            "with tier1_id too": dict(explain, tier1_id=cands[0]["id"]),
+        }
+        path = os.path.join(self.root, "p.jsonl")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            for n, (name, item) in enumerate(variants.items()):
+                with self.subTest(name):
+                    f = self.write(f"data/real/tier2/explain-{n}.jsonl", [item])
+                    with self.assertRaisesRegex(H.HeldOutError, "Explain items need a STUDY.lock pin"):
+                        H.load_dataset([f], allow_heldout=True, real_candidates=candidates)
+            # its prediction too, although a frozen candidate carries that snapshot
+            pred = {"item_id": explain["id"], "model_id": "m", "seed": 1, "source": "real", "answer": {}}
+            with self.assertRaisesRegex(H.HeldOutError, "Explain items need a STUDY.lock pin"):
+                H.guard_real_predictions(path, [pred], True, candidates)
+            self.assertNotIn("_frozen_verified", pred)
+
+    def test_real_prediction_cannot_retask_its_record(self):
+        cands, candidates, lock = self.frozen_real()
+        review = T2.review_task(cands[0])
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([candidates, self.write("data/real/tier2/r.jsonl", [review])],
+                                allow_heldout=True, real_candidates=candidates)
+            path = os.path.join(self.root, "p.jsonl")
+            # tier 2 on a frozen tier-1 record: would score a gated review of a tier-1 item
+            up = [dict(self.preds()[0], source="real", tier=2)]
+            # tier 1 on a frozen tier-2 review record: would score the forced choice with no gate
+            down = [dict(self.preds()[0], item_id=review["id"], source="real", tier=1)]
+            for preds in (up, down):
+                H.guard_real_predictions(path, preds, True, candidates)
+        for preds, msg in ((up, "has tier 2, but its frozen record is tier 1"),
+                           (down, "has tier 1, but its frozen record is tier 2")):
+            with self.subTest(msg):
+                with self.assertRaisesRegex(H.HeldOutError, msg):
+                    H.evaluate(ds, preds, G.FakeGate(), allow_heldout=True)
+                with mock.patch.object(H, "score_item") as scored:  # refused at the join, before any scoring
+                    with self.assertRaisesRegex(H.HeldOutError, msg):
+                        H.evaluate(ds, preds, G.FakeGate(), allow_heldout=True)
+                scored.assert_not_called()
+                with self.assertRaisesRegex(H.HeldOutError, msg):  # a library caller scoring one item
+                    H.score_item(preds[0], ds[str(preds[0]["item_id"])], G.FakeGate(), None, "full")
+        # agreeing (or absent) tier is scored as before
+        same = [dict(self.preds()[0], source="real", tier=1)]
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), same, True, candidates)
+        H.evaluate({"s1/c1": ds["s1/c1"]}, same, allow_heldout=True)
 
     def test_evaluate_refuses_unverified_real_prediction(self):
         ds = H.load_dataset([self.write("data/tier1/val.jsonl", self.tier1_dataset())])  # simulated, verified-free
