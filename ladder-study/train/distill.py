@@ -182,6 +182,49 @@ def check_trace(t: dict, tier: int, where: str) -> None:
     last = msgs[-1]
     if last["role"] != "assistant" or last.get("tool_calls") or not (last.get("content") or "").strip():
         raise TraceError(f"{where}: the episode must end in an assistant answer without tool calls")
+    check_tool_protocol(msgs, where, TraceError)
+
+
+def tool_call_ok(tc) -> bool:
+    """One call as ``pilot/tier2_llm.run_episode`` records it: {id?, type?: function,
+    function: {name, arguments?}} with a non-empty string name and string (JSON) arguments."""
+    if not isinstance(tc, dict) or not set(tc) <= {"id", "type", "function"}:
+        return False
+    if "id" in tc and not isinstance(tc["id"], str):
+        return False
+    if "type" in tc and tc["type"] != "function":
+        return False
+    fn = tc.get("function")
+    return (isinstance(fn, dict) and set(fn) <= {"name", "arguments"} and isinstance(fn.get("name"), str)
+            and bool(fn["name"]) and isinstance(fn.get("arguments", "{}"), str))
+
+
+def check_tool_protocol(msgs: list, where: str, err: type) -> None:
+    """The tool-call protocol of an episode whose turns are already shape-checked: an
+    assistant turn that carries ``tool_calls`` has a non-empty list of well-formed calls,
+    answered in order by exactly one tool turn each whose ``tool_call_id`` is the call's id
+    (the loop's ``tc.get("id", "")``); a tool turn anywhere else is refused. Without this a
+    malformed call reaches the chat template after the model is loaded."""
+    i = 0
+    while i < len(msgs):
+        m, w = msgs[i], f"{where}: messages[{i}]"
+        if m["role"] == "tool":
+            raise err(f"{w}: a tool turn answers a call of the assistant turn before it")
+        if "tool_calls" not in m or m["tool_calls"] in (None, []) and i == len(msgs) - 1:
+            i += 1
+            continue
+        tcs = m["tool_calls"]
+        if not isinstance(tcs, list) or not tcs or not all(tool_call_ok(tc) for tc in tcs):
+            raise err(f"{w}: tool_calls must be a non-empty list of {{id, type: function, function: {{name, "
+                      "arguments}}}} calls")
+        answers = msgs[i + 1:i + 1 + len(tcs)]
+        if len(answers) != len(tcs) or any(a["role"] != "tool" for a in answers):
+            raise err(f"{w}: {len(tcs)} tool calls must be answered by the next {len(tcs)} tool turns")
+        for k, (tc, a) in enumerate(zip(tcs, answers)):
+            if not isinstance(a["tool_call_id"], str) or a["tool_call_id"] != tc.get("id", ""):
+                raise err(f"{where}: messages[{i + 1 + k}]: answers call id {a['tool_call_id']!r}, "
+                          f"the call is {tc.get('id', '')!r}")
+        i += 1 + len(tcs)
 
 
 def select(traces: list[dict], records: dict[str, dict], cfg: TrainConfig, lock_teacher: str) -> tuple[list, dict]:
