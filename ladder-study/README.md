@@ -51,3 +51,5 @@ input path in `source` (and `split/snapshots` is a symlink to an absolute path),
 same `D`; with `source` removed they are identical. `labelgen/summary.json` likewise records the absolute path of the
 domain spec in `domain.path` (next to its SHA-256), so it depends on where the repository is checked out. Test files are the held-out evaluation set —
 nothing is fitted or tuned on them, and `eval/harness.py` refuses held-out families without `--allow-heldout`.
+
+The dataset card, `DATASETS.md`, describes the simulated sets: families, sizes, labels, intended use and known limits.

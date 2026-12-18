@@ -13,7 +13,7 @@ runs on the node while they are collected.
 | `labels.py` | the label table as code (`ordered_label`), strata (the structural `h1_stratum` a port of labelgen's `scripted.H1StratumOf`), the session manifest, `apply` / `assemble` / `summary` / `yields` |
 | `shortcut.py` | design check: enumerates the labellable pairs of `sessions.json` and measures how far structure alone predicts their labels |
 | `power.py` | clustered power simulation for H1 (`grid`, `nsessions`, `refit` from rehearsal counts) |
-| `collect.sh` | `preflight`, `run` (one session, on the node), `validate`, `export` (label and assemble), `export-args` (dry run: what `export` passes to `labelgen export-live`) |
+| `collect.sh` | `preflight`, `run` (one session, on the node), `validate`, `export` (label and assemble), `export-args` (dry run: what `export` passes to `labelgen export-live`), `stage-list` (node files and SHA-256 hashes) |
 | `validate.py` | the session-validity gate (stdlib only; runs on the node at teardown); `--journal-files` lists the journal generations export passes on |
 | `agent-realset.yaml` | the agent's spec for collection: rules, the abstaining capture backend as tier 1 (no model), relief off |
 | `test_realset.py` | unit tests |
@@ -40,6 +40,11 @@ results, not in this repository.
    `jetson_clocks --restore`) and export `REALSET_NVPMODEL=<n>` and
    `REALSET_JETSON_CLOCKS=on|off` for `collect.sh` (the preflight refuses another state).
    The RPi4 keeps its SD card: no disk-writing role is scheduled on it (`schedule.md` §2.2).
+   Use `ladder-study/STUDY.lock` from `main`; it is not present in the `ladder-study-v1` tag.
+   Regenerate the git-ignored `sessions.json` from the source checkout with
+   `ladder-study/.venv/bin/python ladder-study/realset/sessions.py`, then build the pinned agent.
+   `collect.sh stage-list` prints the relative node files with SHA-256 hashes for staging.
+   If a k0s node is behind a host firewall, allow pod traffic on kube-router's `kube-bridge`.
 2. **Build the agent at the study's pinned commit** (`STUDY.lock` `di_agent_commit`, Task 0.4;
    pin the full SHA) for the node's architecture from a clean tree, with the `BuildCommit`
    ldflag (README of `poc/casestudy`), and copy it to `poc/casestudy/agent`. Before starting
@@ -55,6 +60,9 @@ results, not in this repository.
    sudo ladder-study/realset/collect.sh run s01-rpi4 ~/realset/s01-rpi4
    SCALE=0.05 REALSET_ALLOW_UNPINNED=1 sudo ladder-study/realset/collect.sh run r01-rpi4 /tmp/try   # smoke test
    ```
+
+   A failed preflight keeps its evidence in the output directory. Do not delete it or retry
+   there; keep the directory and use a new one for the next attempt.
 
    A session takes `baseline_min + waves × hold_min + (waves − 1) × gap_min + tail_min` =
    10 + 3 × 35 + 2 × 2 + 15 = **134 min**, plus about 5 min of preflight and teardown. It starts
@@ -77,7 +85,10 @@ results, not in this repository.
    Output per session: `plan.json`, `preflight.json` (cores, memory, model, kernel and
    cmdline, k0s and Netdata versions, the `system.ram` dimensions that carry tmpfs and page
    cache, the PSI throttle probe, the storage devices and their sectors written, Jetson power
-   mode), `version.json`, `pods.jsonl`, `phases.jsonl`, `liveness.jsonl`, `capture.jsonl`
+   mode, and kube-system pod names, restart counts, readiness and container states),
+   `system_pods_end.json` (teardown kube-system pod names, restart counts, readiness and
+   container states), `version.json`, `pods.jsonl`, `phases.jsonl`,
+   `liveness.jsonl`, `capture.jsonl`
    (`capture.sh`'s HTTP polls: the validity gate's evidence that the agent answered),
    `capture/` (the capture backend's directory, `loops.review.decision.capture_dir`:
    `index.jsonl` — a `review` line per review tier 1 saw, with its rendering, a `cycle` line
@@ -88,7 +99,10 @@ results, not in this repository.
    the host-clock configurations whose follower was throttled itself, and the contention
    magnitudes, `stats.contention_delta`).
 
-4. **Validity.** `validity.json` says whether the session is valid (`schedule.md` §2.3). An
+4. **Validity.** `validity.json` says whether the session is valid (`schedule.md` §2.3),
+   including D-10: a kube-system restart count increase, pod replacement, pod not Ready at
+   teardown, or container waiting/terminated after a non-zero exit invalidates the session.
+   Older sessions without either snapshot get a warning. An
    invalid session is discarded whole and rerun with the same plan into a new directory; log
    the discard and its reasons in the private log. Export refuses an invalid session.
 5. **Copy the session directory off the node** to private storage. Raw sessions are private;
