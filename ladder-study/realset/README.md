@@ -85,7 +85,9 @@ results, not in this repository.
    Output per session: `plan.json`, `preflight.json` (cores, memory, model, kernel and
    cmdline, k0s and Netdata versions, the `system.ram` dimensions that carry tmpfs and page
    cache, the PSI throttle probe, the storage devices and their sectors written, Jetson power
-   mode, and kube-system pod names, restart counts, readiness and container states),
+   mode, and kube-system pod names, restart counts, readiness and container states; its
+   `ram_pagecache_probe` field records `file` or `skipped (<kind>)`; on an NVMe node without GNU dd preflight refuses,
+   while `ram_pagecache_check` records the `/proc/meminfo` and Netdata cache rises in MiB),
    `system_pods_end.json` (teardown kube-system pod names, restart counts, readiness and
    container states), `version.json`, `pods.jsonl`, `phases.jsonl`,
    `liveness.jsonl`, `capture.jsonl`
