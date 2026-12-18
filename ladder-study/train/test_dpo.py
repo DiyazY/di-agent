@@ -385,6 +385,31 @@ class TestPairs(DpoFixture):
             with self.subTest(name), self.assertRaises(D.SampleError):
                 self.tier2_select(rows)
 
+    def test_tier2_tool_call_protocol_refused_before_model_work(self):  # review of #116
+        task = t2_review(R[0])
+        good = [s2(task, 0, True, "correct", "x"), s2(task, 1, False, "wrong", "x", "reject")]
+        self.assertEqual(self.tier2_select(good)[1]["pairs"], 1)
+
+        def edit(f):
+            rows = copy.deepcopy(good)
+            f(rows[1]["messages"])
+            return rows
+
+        def setcall(key, value):
+            return lambda m: m[0]["tool_calls"][0].__setitem__(key, value)
+        bad = {"tool_calls not a list": edit(lambda m: m[0].__setitem__("tool_calls", "not-a-list")),
+               "call not an object": edit(lambda m: m[0].__setitem__("tool_calls", ["get_state"])),
+               "numeric call id": edit(setcall("id", 7)),
+               "type not function": edit(setcall("type", "code")),
+               "no function name": edit(setcall("function", {"arguments": "{}"})),
+               "numeric tool_call_id": edit(lambda m: m[1].__setitem__("tool_call_id", 1)),
+               "call left unanswered": edit(lambda m: m.pop(1)),
+               "orphan tool turn": edit(lambda m: m.insert(2, {"role": "tool", "content": "{}",
+                                                                "tool_call_id": m[1]["tool_call_id"]}))}
+        for name, rows in bad.items():
+            with self.subTest(name), self.assertRaisesRegex(D.SampleError, "tool|call"):
+                self.tier2_select(rows)
+
     @staticmethod
     def with_id(s, cid):
         s = copy.deepcopy(s)
