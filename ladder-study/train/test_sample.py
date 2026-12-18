@@ -263,6 +263,8 @@ class TestTier1Sampler(DpoFixture):
                           rec["stopped_by"], rec["items"], rec["items_done"], rec["gate_pinned"]),
                          ("finished", 5, 1.0, 3, "max_steps", 1, 1, None))
         self.assertGreater(rec["gpu_hours"], 0)
+        self.assertEqual(rec["device"], {"requested": "auto", "resolved": C.resolve_device("auto"),
+                                         "class": "cuda-or-cpu", "dtype": "float32"})
         ev = self.ledger_events(run)
         self.assertEqual([(e["event"], e.get("status")) for e in ev], [("started", None), ("ended", "finished")])
         self.assertEqual(D.sampling_charge(cfg, warm.adapter_sha256, cfg.preference_samples, sha, rec)["gpu_hours"],
