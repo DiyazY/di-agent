@@ -206,20 +206,75 @@ def _frozen_candidates_by_id(records: list[dict]) -> dict[str, dict]:
     return by_id
 
 
+def _public_json(value) -> str:
+    """Canonical JSON of a value without private (``_``) keys. Not dict equality: Python treats 1, 1.0 and True
+    as equal, JSON does not."""
+    if isinstance(value, dict):
+        value = {k: v for k, v in value.items() if not k.startswith("_")}
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=True)
+
+
+# What gen/tier2_tasks.py copies from a tier-1 record into an Explain question (its ANCHOR_FIELDS), and the
+# fields an Explain question adds. Kept here, not imported, so the guard does not depend on the generator.
+_EXPLAIN_ANCHOR_FIELDS = ("candidate_id", "source", "scenario", "family", "seed", "review_at_seconds", "cycle",
+                          "from", "to", "undirected", "label", "label_reverse", "stratum", "h1_stratum", "tier0",
+                          "snapshot_id")
+_EXPLAIN_OWN_FIELDS = ("id", "anchor_id", "tier", "task", "registry", "template", "question", "answer_type",
+                       "explain_truth", "explain_tolerance", "gate_require")
+
+
+def _frozen_parent(rid: str, field: str, value, frozen: dict[str, dict]) -> dict:
+    parent = frozen.get(value) if isinstance(value, str) else None
+    if parent is None:
+        raise HeldOutError(f"real record {rid}: its {field} {value!r} is not in the frozen candidates")
+    return parent
+
+
+def _verify_derived_real_record(rec: dict, frozen: dict[str, dict]) -> None:
+    """A real tier-2 record is not itself in candidates.jsonl: it is verified through its tier-1 parent, which
+    must be frozen, and every field it copies from the parent must equal the frozen parent's. An Explain
+    question's own fields (question, truth) come from the snapshot, which the lock does not pin."""
+    rid = item_key(rec)
+    if "tier1_id" in rec and "anchor_id" in rec:
+        raise HeldOutError(f"real record {rid} has both tier1_id and anchor_id")
+    if "tier1_id" in rec:  # gen/tier2_tasks.review_task: the parent itself, plus review fields
+        parent = _frozen_parent(rid, "tier1_id", rec["tier1_id"], frozen)
+        pid = rec["tier1_id"]
+        expected = dict(parent, id=pid + "/review", tier1_id=pid, tier=2, task="review", registry="review",
+                        gate_require=[{"kind": "property", "id": parent.get("from")},
+                                      {"kind": "property", "id": parent.get("to")}])
+        if _public_json(rec) != _public_json(expected):
+            raise HeldOutError(f"real record {rid} differs from the review task of its frozen candidate {pid}")
+        return
+    # gen/tier2_tasks.explain_tasks: ANCHOR_FIELDS copied from the anchor, plus the question's own fields
+    parent = _frozen_parent(rid, "anchor_id", rec["anchor_id"], frozen)
+    extra = set(k for k in rec if not k.startswith("_")) - set(_EXPLAIN_ANCHOR_FIELDS) - set(_EXPLAIN_OWN_FIELDS)
+    if extra:
+        raise HeldOutError(f"real record {rid} has fields an Explain question does not carry: {sorted(extra)}")
+    for k in _EXPLAIN_ANCHOR_FIELDS:
+        if (k in rec) != (k in parent) or (k in parent and _public_json(rec[k]) != _public_json(parent[k])):
+            raise HeldOutError(f"real record {rid} field {k!r} differs from its frozen anchor {rec['anchor_id']}")
+    if _public_json(rec.get("tier")) != "2" or rec.get("task") != "explain":
+        raise HeldOutError(f"real record {rid} is not a tier-2 Explain question")
+    template = rec.get("template")
+    if not isinstance(template, str) or rid != f"{parent.get('snapshot_id')}/explain/{template}":
+        raise HeldOutError(f"real record {rid} id does not follow from its frozen anchor {rec['anchor_id']}")
+
+
 def _verify_real_records(records: list[dict], frozen_records: list[dict]) -> None:
     frozen = _frozen_candidates_by_id(frozen_records)
     for rec in records:
         rid = item_key(rec)
+        if "tier1_id" in rec or "anchor_id" in rec:
+            _verify_derived_real_record(rec, frozen)
+            continue
         candidate = frozen.get(rid)
         if candidate is None:
             raise HeldOutError(f"real record {rid} is not in the frozen candidates")
         if (rec.get("label") != candidate.get("label")
                 or rec.get("label_reverse") != candidate.get("label_reverse")):
             raise HeldOutError(f"real record {rid} label differs from the frozen candidates")
-        # Canonical JSON, not dict equality: Python treats 1, 1.0 and True as equal, JSON does not.
-        public = lambda r: json.dumps({k: v for k, v in r.items() if not k.startswith("_")},
-                                      sort_keys=True, ensure_ascii=False, allow_nan=True)
-        if public(rec) != public(candidate):
+        if _public_json(rec) != _public_json(candidate):
             raise HeldOutError(f"real record {rid} differs from the frozen candidates")
 
 
@@ -309,6 +364,12 @@ def guard_real_predictions(path: str, predictions: list[dict], allow_heldout: bo
             raise DataError(f"real prediction in {path} has no item_id")
         rid = str(item_id)
         candidate = frozen.get(rid)
+        if candidate is None and rid.endswith("/review"):  # a tier-2 review task: its tier-1 parent is frozen
+            candidate = frozen.get(rid[:-len("/review")])
+        if candidate is None and "/explain/" in rid:  # an Explain question: its anchor is the first frozen
+            snapshot_id = rid.rsplit("/explain/", 1)[0]  # record (by id) of that snapshot
+            anchors = sorted((r for r in frozen.values() if r.get("snapshot_id") == snapshot_id), key=item_key)
+            candidate = anchors[0] if anchors else None
         if candidate is None:
             raise HeldOutError(f"real record {rid} is not in the frozen candidates")
         if "label" in pred or "label_reverse" in pred:
