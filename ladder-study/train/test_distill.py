@@ -34,7 +34,12 @@ def tr1(rec, question, completion, correct, variant="answer", reasoning="the sou
     return t
 
 
-TOOLS = [{"type": "function", "function": {"name": "get_property", "parameters": {"type": "object"}}}]
+def tool(name):
+    return {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+
+
+TOOLS = [tool(n) for n in D.registry_tool_names("review")]           # STUDY.lock tier2_tools
+EXPLAIN_TOOLS = [tool(n) for n in D.registry_tool_names("explain")]  # STUDY.lock explain_served_from_snapshots
 
 
 def tr2(task, gate, correct, variant="answer", **kw):
@@ -194,6 +199,34 @@ class TestRejection(DistillFixture):
                 D.build(self.dcfg([tr2(task, True, True), row], tier=2))
 
 
+class TestTier2Tools(DistillFixture):  # final review of #115: the offered tools are the registry's
+    def test_tools_must_be_the_registrys_and_one_per_item(self):
+        task = t2_review(R[0])
+        good = [tr2(task, True, True), tr2(task, True, True, variant="reasoning")]
+        self.assertEqual(D.build(self.dcfg(good, tier=2))[1]["kept"], 1)
+        bad = {"other tools": [dict(good[0], tools=[tool("drop_everything")])],
+               "a subset of the registry": [dict(good[0], tools=TOOLS[:1])],
+               "the registry plus one": [dict(good[0], tools=TOOLS + [tool("drop_everything")])],
+               "the explain registry on a review item": [dict(good[0], tools=EXPLAIN_TOOLS)],
+               "same names, other schema on one trace of the item": [good[0], dict(good[1], tools=[dict(TOOLS[0], x=1)]
+                                                                                 + TOOLS[1:])],
+               "a malformed tool entry": [dict(good[0], tools=[{"type": "function", "function": "get_state"}]
+                                               + TOOLS[1:])],
+               "a tool entry that is not an object": [dict(good[0], tools=["get_state"] + TOOLS[1:])]}
+        for name, rows in bad.items():
+            with self.subTest(name), self.assertRaises(D.TraceError):
+                D.build(self.dcfg(rows, tier=2))
+
+    def test_explain_item_takes_the_explain_registry(self):
+        ex = dict(t2_review(R[0]), id=R[0]["scenario"] + ".t000300/explain/property_value", task="explain",
+                  registry="explain", question="What is the current value of the property m1?")
+        write_jsonl(Path(self.t2_path), [t2_review(R[0]), ex])
+        (c,), _, _ = D.build(self.dcfg([tr2(ex, True, True, tools=EXPLAIN_TOOLS)], tier=2), explain_prompt="E")
+        self.assertEqual(c.tools, tuple(EXPLAIN_TOOLS))
+        with self.assertRaisesRegex(D.TraceError, "registry"):
+            D.build(self.dcfg([tr2(ex, True, True)], tier=2), explain_prompt="E")  # the review tools
+
+
 class TestVariants(DistillFixture):
     def test_answer_strips_reasoning_reasoning_keeps_it(self):
         ans = {c.item_id: c for c in D.build(self.dcfg(variant="answer"))[0]}
@@ -223,7 +256,7 @@ class TestVariants(DistillFixture):
         ex = dict(t2_review(R[0]), id=R[0]["scenario"] + ".t000300/explain/property_value", task="explain",
                   registry="explain", question="What is the current value of the property m1?")
         write_jsonl(Path(self.t2_path), [t2_review(R[0]), ex])
-        cfg = self.dcfg([tr2(ex, True, True)], tier=2)
+        cfg = self.dcfg([tr2(ex, True, True, tools=EXPLAIN_TOOLS)], tier=2)
         with self.assertRaises(D.TraceError):
             D.build(cfg)
         (c,), _, _ = D.build(cfg, explain_prompt="EXPLAIN PROMPT")
@@ -308,12 +341,17 @@ class TestRun(DistillFixture):
         data, tok, man = self.run_main({"distill_variant": "answer", "tier": 2, "train_data": [self.t2_path]},
                                        [tr2(task, True, True)], self.root / "run2")
         self.assertEqual(man["training"]["steps"], 5)
-        ex = L.encode(tok, data[0])
-        target = tok.decode([t for t, lab in zip(ex.input_ids, ex.labels) if lab != L.IGNORE_INDEX])
-        self.assertIn("get_property", target)                 # the tool call is a target
-        self.assertIn('{"suggested_action":"confirm"}', target)  # and the answer
-        self.assertNotIn('{"value":0.5}', target)              # the tool result is not
-        self.assertNotIn("look up both ends", target)          # nor the stripped reasoning
+        call, answer = L.encode_turns(tok, data[0])  # one example per assistant turn
+        targets = [tok.decode([t for t, lab in zip(ex.input_ids, ex.labels) if lab != L.IGNORE_INDEX])
+                   for ex in (call, answer)]
+        self.assertIn("get_property", targets[0])                 # the tool call is a target
+        self.assertIn('{"suggested_action":"confirm"}', targets[1])  # and the answer
+        self.assertNotIn('{"suggested_action":"confirm"}', targets[0])
+        self.assertTrue(all('{"value":0.5}' not in t for t in targets))       # the tool result is not
+        self.assertIn('{"value":0.5}', tok.decode(answer.input_ids))          # it is the answer's context
+        self.assertTrue(all("look up both ends" not in tok.decode(ex.input_ids) for ex in (call, answer)))
+        with self.assertRaises(L.ChatTemplateError):  # encode is the single-turn (tier-1) example only
+            L.encode(tok, data[0])
 
 
 if __name__ == "__main__":
