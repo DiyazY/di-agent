@@ -40,8 +40,10 @@ All randomness flows from ``numpy.random.default_rng(seed)``; the default
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Callable, Mapping, Optional, Sequence
 
 import numpy as np
@@ -506,8 +508,11 @@ class PermutationResult:
 
 def kendall_permutation_test(x: Sequence[float], y: Sequence[float], n_permutations: int = N_RESAMPLES,
                              seed: int = DEFAULT_SEED) -> PermutationResult:
-    """One-sided permutation test of H1: tau > 0. y is permuted against x;
-    p = (1 + #{tau* >= tau_obs}) / (1 + B)."""
+    """One-sided Monte Carlo permutation test of H1: tau > 0. y is permuted
+    against x; p = (1 + #{tau* >= tau_obs}) / (1 + B).
+
+    Exploratory only: never used for the H4 gate, which uses the exact
+    ``kendall_exact_test``."""
     rng = np.random.default_rng(seed)
     obs = kendall_tau_b(x, y)
     ya = np.asarray(y, dtype=float)
@@ -516,6 +521,181 @@ def kendall_permutation_test(x: Sequence[float], y: Sequence[float], n_permutati
         if kendall_tau_b(x, rng.permutation(ya)) >= obs - 1e-12:
             ge += 1
     return PermutationResult(obs, (1 + ge) / (1 + n_permutations), n_permutations)
+
+
+# The H4 gate's test. Exact, over all n! pairings, with ties in either ranking.
+
+KENDALL_EXACT_MAX_N = 20
+
+
+@dataclass
+class ExactPermutationResult:
+    """``p_value`` = ``n_at_least / n_permutations_total`` = P(S* >= S_obs)
+    over all n! permutations of y against fixed x; ``p_exact`` is the same
+    number as a Fraction."""
+    tau: float
+    p_value: float
+    n: int
+    n_permutations_total: int
+    s_observed: int = 0
+    n_at_least: int = 0
+    p_exact: Fraction = field(default_factory=Fraction)
+
+
+def _kendall_s(x: Sequence[float], y: Sequence[float]) -> int:
+    """S = sum_{i<j} sign(x_i - x_j) sign(y_i - y_j), as an exact integer."""
+    def sgn(v):
+        return (v > 0) - (v < 0)
+    n = len(x)
+    return sum(sgn(x[i] - x[j]) * sgn(y[i] - y[j]) for i in range(n) for j in range(i + 1, n))
+
+
+def _tie_counts(v: Sequence[float]) -> list[int]:
+    """Multiplicities of the distinct values, in increasing value order."""
+    vals, counts = np.unique(np.asarray(v, dtype=float), return_counts=True)
+    return [int(c) for c in counts]
+
+
+@functools.lru_cache(maxsize=None)
+def _qbinom(n: int, k: int) -> tuple:
+    """Coefficients of the Gaussian binomial [n choose k]_q (index = power of q),
+    by the q-Pascal rule [n;k] = [n-1;k-1] + q^k [n-1;k]."""
+    if k < 0 or k > n:
+        return ()
+    if k == 0 or k == n:
+        return (1,)
+    out = [0] * (k * (n - k) + 1)
+    for t, c in enumerate(_qbinom(n - 1, k - 1)):
+        out[t] += c
+    for t, c in enumerate(_qbinom(n - 1, k)):
+        out[t + k] += c
+    return tuple(out)
+
+
+def _polymul(a: list[int], b: list[int]) -> list[int]:
+    out = [0] * (len(a) + len(b) - 1)
+    for i, ca in enumerate(a):
+        if ca:
+            for j, cb in enumerate(b):
+                out[i + j] += ca * cb
+    return out
+
+
+def _s_distribution_one_side_untied(blocks: list[int]) -> dict[int, int]:
+    """S distribution when one ranking has no ties and the other has tie blocks
+    of the given sizes. Reading the blocks in the untied ranking's order gives a
+    word over block labels; S = P - 2 * inversions, P = pairs not tied in the
+    blocked ranking. Inversions of a multiset word follow the q-multinomial
+    prod_i [B_i choose b_i]_q (B_i = b_1 + ... + b_i); each word stands for
+    prod_i b_i! labelled permutations."""
+    n = sum(blocks)
+    poly, used = [1], 0
+    for b in blocks:
+        used += b
+        poly = _polymul(poly, _qbinom(used, b))
+    pairs = n * (n - 1) // 2 - sum(b * (b - 1) // 2 for b in blocks)
+    mult = math.prod(math.factorial(b) for b in blocks)
+    return {pairs - 2 * inv: c * mult for inv, c in enumerate(poly) if c}
+
+
+def _submultisets(c: tuple, b: int, k: int = 0):
+    """Vectors a with 0 <= a_l <= c_l (l >= k) and sum a = b."""
+    if k == len(c):
+        if b == 0:
+            yield ()
+        return
+    rest = sum(c[k + 1:])
+    for a in range(max(0, b - rest), min(c[k], b) + 1):
+        for tail in _submultisets(c, b - a, k + 1):
+            yield (a,) + tail
+
+
+def _s_distribution_dp(x_blocks: list[int], y_counts: list[int]) -> dict[int, int]:
+    """S distribution over all n! labelled permutations, general ties.
+
+    x tie blocks are taken in increasing x order; pairs inside a block add 0.
+    The state is the vector of y items not yet placed, per distinct y value
+    (increasing). Placing sub-multiset a in the next block: prod_l C(c_l, a_l)
+    ways to pick the labelled items, b! orders inside the block, and each placed
+    item is compared with every later (larger-x) item, adding
+    sum_k a_k * (#later items with larger y - #later items with smaller y)."""
+    n = sum(y_counts)
+    m = n * (n - 1) // 2
+    width = 2 * m + 1
+    layer = {tuple(y_counts): np.zeros(width, dtype=np.int64)}
+    layer[tuple(y_counts)][m] = 1
+    for b in x_blocks:
+        nxt: dict = {}
+        fb = math.factorial(b)
+        for c, poly in layer.items():
+            nz = np.nonzero(poly)[0]
+            lo, hi = int(nz[0]), int(nz[-1]) + 1
+            for a in _submultisets(c, b):
+                rem = [cl - al for cl, al in zip(c, a)]
+                cross, below, above = 0, 0, sum(rem)
+                for al, rl in zip(a, rem):
+                    above -= rl
+                    cross += al * (above - below)
+                    below += rl
+                coef = fb * math.prod(math.comb(cl, al) for cl, al in zip(c, a))
+                key = tuple(rem)
+                tgt = nxt.get(key)
+                if tgt is None:
+                    tgt = nxt[key] = np.zeros(width, dtype=np.int64)
+                tgt[lo + cross:hi + cross] += coef * poly[lo:hi]
+        layer = nxt
+    (poly,) = layer.values()
+    return {int(i) - m: int(v) for i, v in enumerate(poly) if v}
+
+
+def kendall_exact_test(x: Sequence[float], y: Sequence[float]) -> ExactPermutationResult:
+    """Exact one-sided permutation test of H1: tau-b > 0 -- the H4 gate's test.
+
+    Null: all n! permutations of y against fixed x are equally likely (y items
+    labelled, so tied y values count as distinct permutations; every distinct
+    arrangement is counted equally often, so p is the same). The tau-b
+    denominator depends only on the tie counts, which no permutation changes,
+    so p = P(S* >= S_obs) with S = sum_{i<j} sign(x_i - x_j) sign(y_i - y_j)
+    compared as integers, counted with Python integers and divided once.
+
+    Ties on one side only use the q-multinomial closed form; ties on both use a
+    DP over x tie blocks whose state is the multiset of y values left (the side
+    with fewer such states plays y; S is symmetric and so is the null). Both
+    assert the total is exactly n!.
+
+    Raises ValueError for unequal lengths, n < 2, NaN or inf, a constant
+    ranking (tau-b undefined), and n > KENDALL_EXACT_MAX_N: the DP state space
+    is up to 2^n vectors of n(n-1)+1 counts and the counts must fit int64.
+    Cost: one side untied is milliseconds at any allowed n; ties on both sides
+    near the worst case (one tie pair each) take ~2 s at n = 16, ~45 s at n = 20."""
+    if len(x) != len(y):
+        raise ValueError(f"rankings differ in length: {len(x)} vs {len(y)}")
+    n = len(x)
+    if n < 2:
+        raise ValueError("need at least two items")
+    if n > KENDALL_EXACT_MAX_N:
+        raise ValueError(f"n = {n} exceeds KENDALL_EXACT_MAX_N = {KENDALL_EXACT_MAX_N}: the exact "
+                         f"distribution costs up to 2^n DP states (and n! must fit int64)")
+    xa, ya = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    if not (np.isfinite(xa).all() and np.isfinite(ya).all()):
+        raise ValueError("rankings must be finite (no NaN or inf)")
+    xc, yc = _tie_counts(xa), _tie_counts(ya)
+    if len(xc) == 1 or len(yc) == 1:
+        raise ValueError("a constant ranking: tau-b is undefined")
+    s_obs = _kendall_s(xa.tolist(), ya.tolist())
+    if len(yc) == n:
+        dist = _s_distribution_one_side_untied(xc)
+    elif len(xc) == n:
+        dist = _s_distribution_one_side_untied(yc)
+    else:
+        sx, sy = math.prod(c + 1 for c in xc), math.prod(c + 1 for c in yc)
+        dist = _s_distribution_dp(yc, xc) if sx < sy else _s_distribution_dp(xc, yc)
+    total = sum(dist.values())
+    if total != math.factorial(n):
+        raise AssertionError(f"exact S distribution sums to {total}, not {n}! = {math.factorial(n)}")
+    ge = sum(c for s, c in dist.items() if s >= s_obs)
+    p = Fraction(ge, total)
+    return ExactPermutationResult(kendall_tau_b(xa, ya), float(p), n, total, s_obs, ge, p)
 
 
 # --- Holm ----------------------------------------------------------------------
