@@ -34,7 +34,8 @@ Encoding (``encode_turns``). A ``Conversation`` is a chat (system, user, assista
 template, as the served model renders it. Each assistant message ``k`` is one training
 example, built as inference sees it: the context is the template's rendering of
 ``messages[:k]`` with the generation prompt (thinking on or off per ``template_kwargs``),
-all ``-100``; the target is what rendering ``messages[:k+1]`` -- turn ``k`` as the final
+earlier assistant turns without their reasoning (``pilot/tier2_llm.py`` never sends it
+back), all ``-100``; the target is what rendering ``messages[:k+1]`` -- turn ``k`` as the final
 message -- adds after that context (the turn's tokens and its end of turn). Qwen3's
 template renders the final assistant turn with a ``<think>…</think>`` block (empty
 without reasoning) but an earlier turn without reasoning bare, so one sequence for the
@@ -143,6 +144,17 @@ def _ids(tokenizer, text: str) -> list:
     return list(tokenizer(text, add_special_tokens=False)["input_ids"]) if text else []
 
 
+REASONING_KEYS = ("reasoning_content", "reasoning")
+
+
+def _without_reasoning(m: dict) -> dict:
+    """An earlier assistant turn as the served loop sends it back: without its reasoning
+    (``pilot/tier2_llm.run_episode`` appends only content and tool calls)."""
+    if m.get("role") != "assistant":
+        return m
+    return {k: v for k, v in m.items() if k not in REASONING_KEYS}
+
+
 def encode_turns(tokenizer, conv: Conversation) -> tuple:
     """One ``Example`` per assistant message, in order; see the module docstring.
 
@@ -150,7 +162,9 @@ def encode_turns(tokenizer, conv: Conversation) -> tuple:
     ``messages[:k]`` with the generation prompt -- exactly what the served model is given
     when it generates that turn (thinking on or off as ``conv.template_kwargs`` say) -- and
     the target is what the rendering of ``messages[:k+1]``, turn ``k`` as the final message,
-    adds after that context. Refused (``ChatTemplateError``) when that rendering does not
+    adds after that context. Earlier assistant turns are rendered without their reasoning
+    (``reasoning_content`` / ``reasoning``), as the served loop sends them back; turn ``k``
+    keeps its own reasoning, which is part of its target. Refused (``ChatTemplateError``) when that rendering does not
     extend the context, when tokenizing context and target apart differs from tokenizing
     them whole, or when a turn has no target tokens."""
     msgs = list(conv.messages)
@@ -158,8 +172,9 @@ def encode_turns(tokenizer, conv: Conversation) -> tuple:
     for k, m in enumerate(msgs):
         if m.get("role") != "assistant":
             continue
-        context = _render(tokenizer, msgs[:k], conv, gen=True)
-        whole = _render(tokenizer, msgs[:k + 1], conv, gen=False)
+        before = [_without_reasoning(x) for x in msgs[:k]]  # inference never sends reasoning back
+        context = _render(tokenizer, before, conv, gen=True)
+        whole = _render(tokenizer, before + [m], conv, gen=False)
         if not whole.startswith(context):
             raise ChatTemplateError(f"{conv.item_id}: message {k}: the chat template does not render the turn as an "
                                     "extension of its generation prompt (the context the model sees at inference)")
@@ -190,14 +205,19 @@ def encode_all(tokenizer, data: Sequence[Conversation]) -> list:
     return [ex for c in data for ex in encode_turns(tokenizer, c)]
 
 
-def preflight_encode(tokenizer, data: Sequence) -> None:
+def preflight_encode(tokenizer, data: Sequence) -> Optional[int]:
     """Encode every ``Conversation`` in ``data`` -- directly, or as a preference pair's
     ``chosen`` / ``rejected`` -- so a chat-template refusal happens before the out dir is
-    claimed and before any model is loaded. Items of other kinds are left to ``make_step``."""
+    claimed and before any model is loaded. Items of other kinds are left to ``make_step``.
+    Returns the number of per-turn examples (both sides of a pair counted), or None when
+    no item holds a ``Conversation`` (e.g. GRPO prompts)."""
+    n, seen = 0, False
     for x in data:
         for c in (x,) if isinstance(x, Conversation) else (getattr(x, "chosen", None), getattr(x, "rejected", None)):
             if isinstance(c, Conversation):
-                encode_turns(tokenizer, c)
+                n += len(encode_turns(tokenizer, c))
+                seen = True
+    return n if seen else None
 
 
 def load_tokenizer(cfg: TrainConfig):
@@ -423,6 +443,10 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     ``supervised_step``). ``model`` and ``tokenizer`` are injected together or not at
     all (then the pinned student is loaded). ``out_dir`` must not hold a run already.
     ``data_report`` (what was kept or dropped building ``data``) goes into the manifest.
+    The manifest's ``training`` records ``n_data_items`` (``len(data)``: conversations, DPO
+    pairs, GRPO prompts), ``n_turn_examples`` (``preflight_encode``'s count, null for data
+    that are not conversations) and ``n_examples``, the older name of ``n_data_items``,
+    kept for readers of earlier manifests.
     ``read_hashes`` maps every dataset file (train data, teacher traces) to the sha256 of
     the bytes that were parsed into ``data`` (``hash_read``); the manifest records those
     and flags any file whose bytes changed since (``manifest.build_manifest``).
@@ -442,7 +466,8 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
         raise ValueError("no training data")
     MF.check_read_hashes(cfg, read_hashes)  # before the out dir, the clock and any model work
     warm = check_warm_start(cfg, read_hashes) if cfg.technique in WARM_STARTED else None
-    preflight_encode(tokenizer if tokenizer is not None else load_tokenizer(cfg), data)  # a template refusal: no model
+    # a template refusal before any model work; the per-turn example count goes to the manifest
+    n_turn_examples = preflight_encode(tokenizer if tokenizer is not None else load_tokenizer(cfg), data)
     out = Path(out_dir)
     if (out / MF.MANIFEST_NAME).exists() or (out / ADAPTER_DIR).exists():
         raise FileExistsError(f"{out} holds a run already; a run is never overwritten")
@@ -494,7 +519,8 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
             m["training"] = {"steps": steps, "stopped_by": stopped_by,
                              "final_loss": losses[-1] if losses else None, "lora_targets": LORA_TARGETS,
                              "lora_dropout": LORA_DROPOUT, "optimizer": "AdamW", "lr_schedule": "constant",
-                             "n_examples": len(data), "adapter_sha256": adapter_hash}
+                             "n_examples": len(data), "n_data_items": len(data),
+                             "n_turn_examples": n_turn_examples, "adapter_sha256": adapter_hash}
             m["budget"]["pre_charged_gpu_hours"] = budget.pre_charged_hours
             m["run_dir"] = str(out.resolve())  # a warm start checks it: a copied or moved run is refused
             if warm is not None:
