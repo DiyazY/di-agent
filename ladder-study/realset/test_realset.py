@@ -1188,6 +1188,8 @@ curl() { return 0; }
 pgrep() { return 1; }
 systemctl() { return 1; }
 jetson_facts() { echo null; }
+remove_stale_pagecache_files() { :; }
+netdata_sample_wait() { echo 4; }
 system_pods_preflight() {
     printf '%s\n' "$SYSTEM_REPORT"
     return "$SYSTEM_RC"
@@ -1240,7 +1242,8 @@ netdata_ram() { echo "REACHED_PROBES" >&2; echo '{}'; }
                     d, ("preflight_refuse", "preflight"), self.PREFLIGHT_STUBS,
                     {"SYSTEM_RC": str(rc), "SYSTEM_REPORT": json.dumps(report) if report else ""})
                 if expected is None:
-                    self.assertNotIn("preflight refused", result.stderr)
+                    # past the refusal gate (a refusal returns before the probes; whether the
+                    # probes then pass is the page-cache test's concern)
                     self.assertIn("REACHED_PROBES", result.stderr)
                     continue
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -1250,13 +1253,99 @@ netdata_ram() { echo "REACHED_PROBES" >&2; echo '{}'; }
                 if rc == 1:
                     self.assertEqual(pre["system_pods"], healthy["pods"])
 
+    # The stages after the refusal gate, for the page-cache tests: the probe's report and the
+    # interval come from the environment; psi_probe marks that preflight went past the probe.
+    PAGECACHE_STUBS = PREFLIGHT_STUBS + r'''
+netdata_sample_wait() { [ -n "${SAMPLE_WAIT:-}" ] || return 1; echo "$SAMPLE_WAIT"; }
+ram_shmem_after_write() { echo '{}'; }
+ram_dims_rising() { echo '[]'; }
+k0s_storage_kind() { echo nvme; }
+pagecache_storage_snapshot() { printf '%s\n' "$PAGECACHE_STORAGE"; return "${PAGECACHE_RC:-0}"; }
+psi_probe() { echo "REACHED_PSI" >&2; echo '{}'; }
+'''
+
+    def test_preflight_refuses_a_failed_pagecache_probe(self):
+        """Final review of #104: the probe's refusals act through preflight() — an error the
+        probe reports, a report of the wrong shape, a failed snapshot and an unreadable
+        update interval each stop preflight before the PSI probe; a clean report passes."""
+        check = {"meminfo_cached_rise_mib": 3.0, "netdata_rises_mib": {"cached": 1.0}}
+
+        def report(**pc):
+            pagecache = dict({"dims": ["cached"], "probe": "file", "check": check, "error": None}, **pc)
+            return json.dumps({"pagecache": pagecache, "storage": {}})
+
+        probe_failed = ("page-cache probe failed (writing, dropping or rereading a 256 MiB file under "
+                        "/var/lib/k0s, or reading system.ram from Netdata)")
+        cases = (
+            ("ok", {"PAGECACHE_STORAGE": report()}, None),
+            ("cache drop failed", {"PAGECACHE_STORAGE": report(dims=[], error="cache drop failed")},
+             "cache drop failed"),
+            ("netdata blind", {"PAGECACHE_STORAGE": report(dims=[], error="Netdata did not see the page cache")},
+             "Netdata did not see the page cache"),
+            ("dims not a list", {"PAGECACHE_STORAGE": report(dims="cached")}, probe_failed),
+            ("error not a string", {"PAGECACHE_STORAGE": report(error=1)}, probe_failed),
+            ("snapshot failed", {"PAGECACHE_STORAGE": report(), "PAGECACHE_RC": "1"}, probe_failed),
+            ("no update interval", {"PAGECACHE_STORAGE": report(), "SAMPLE_WAIT": ""},
+             "could not read a valid system.ram update interval from Netdata"),
+        )
+        functions = ("preflight_refuse", "pagecache_refuse_if_needed", "preflight")
+        for name, env, expected in cases:
+            env = dict({"SYSTEM_RC": "0", "SAMPLE_WAIT": "4",
+                        "SYSTEM_REPORT": json.dumps({"pods": [], "reasons": []})}, **env)
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                result, pre = self._preflight(d, functions, self.PAGECACHE_STUBS, env)
+                if expected is None:
+                    self.assertNotIn("preflight refused", result.stderr)
+                    self.assertIn("REACHED_PSI", result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("REACHED_PSI", result.stderr)
+                self.assertIn("preflight refused", result.stderr)
+                self.assertEqual(pre["preflight_errors"], [expected])
+                if name in ("cache drop failed", "netdata blind"):
+                    self.assertEqual(pre["ram_pagecache_check"], check)
+
+    def test_device_kind_and_k0s_storage_kind(self):
+        """Final review of #104: the gate deciding whether the page-cache probe runs at all."""
+        functions = "".join(subprocess.check_output(["sed", "-n", f"/^{f}()/,/^}}/p", COLLECT], text=True)
+                            for f in ("device_kind", "k0s_storage_kind"))
+        for disk, kind in (("nvme0n1p1", "nvme"), ("nvme0n1", "nvme"), ("mmcblk0p2", "sd"),
+                           ("mmcblk0", "sd"), ("dm-0", "other"), ("sda1", "other"), ("", "other")):
+            with self.subTest(device_kind=disk):
+                out = subprocess.run(["bash", "-c", f'{functions}\ndevice_kind "$1"\n', "_", disk],
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out.strip(), kind)
+        # k0s_storage_kind as the script runs it (errexit, pipefail): the parent disk from lsblk,
+        # else the mount source's own name, else "unknown"; a failing findmnt or lsblk is not fatal
+        cases = (
+            ("/dev/nvme0n1p1", "nvme0n1", "nvme"),
+            ("/dev/mmcblk0p2", "mmcblk0", "sd"),
+            ("/dev/dm-0", "", "other"),
+            ("/dev/nvme0n1p2", None, "nvme"),     # lsblk fails: the source's own name decides
+            (None, None, "other"),                # findmnt fails: no source at all
+        )
+        for src, pkname, kind in cases:
+            with self.subTest(src=src, pkname=pkname), tempfile.TemporaryDirectory() as d:
+                fakebin = os.path.join(d, "bin")
+                os.makedirs(fakebin)
+                for tool, value in (("findmnt", src), ("lsblk", pkname)):
+                    body = "exit 1" if value is None else f'echo "{value}"'
+                    with open(os.path.join(fakebin, tool), "w") as fh:
+                        fh.write(f"#!/bin/sh\n{body}\n")
+                    os.chmod(os.path.join(fakebin, tool), 0o755)
+                script = f'set -euo pipefail\n{functions}\nk0s_storage_kind\n'
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                        env=dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"]))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), kind)
+
     def test_preflight_refusal_prints_the_retry_hint(self):
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "session")
             os.makedirs(out)
             function = subprocess.check_output(
                 ["sed", "-n", "/^preflight_refuse()/,/^}/p", COLLECT], text=True)
-            script = f'OUT="{out}"\n{function}\npreflight_refuse "$OUT" \'[]\' "agent missing"\n'
+            script = f'OUT="{out}"\n{function}\npreflight_refuse "$OUT" \'[]\' null "agent missing"\n'
             result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
             self.assertIn("keep the evidence in " + out + " and retry with a new directory", result.stderr)
