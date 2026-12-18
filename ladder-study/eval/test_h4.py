@@ -55,6 +55,15 @@ FLIP = {"s1": 0.2, "s2": 0.8}
 EVEN = {"s1": 0.5, "s2": 0.5}
 
 
+def at_2080(rows):
+    """The same rows at a 20/80 s1:s2 mix (each s2 row four times): unweighted, they score
+    as the FLIP-weighted rows (A_2080, B_2080). A target must be the real runs' own mix."""
+    return [r for r in rows if r["h1_stratum"] == "s1"] + [r for r in rows if r["h1_stratum"] == "s2"] * 4
+
+
+A_REAL_2080, B_REAL_2080 = at_2080(A_ROWS), at_2080(B_ROWS)
+
+
 class TestTier1Score(unittest.TestCase):
     def test_toy_flip_hand_values(self):
         self.assertAlmostEqual(h4.tier1_score(A_ROWS), A_5050, delta=TOL)
@@ -119,13 +128,23 @@ class TestH4Tier(unittest.TestCase):
         self.assertAlmostEqual(even.sim["B"], B_5050, delta=TOL)
         self.assertEqual(even.tau, 1.0)
         self.assertEqual(even.exact.p_exact, Fraction(1, 2))  # n = 2: S >= 1 in 1 of 2 orders
-        flip = h4.h4_tier(sim, real, tier=1, target=FLIP)
+        # A real set at 50/50 with a 20/80 target: the target is not the real mix (final review of #111).
+        with self.assertRaisesRegex(ValueError, "not the real h1_stratum mix.*has shares"):
+            h4.h4_tier(sim, real, tier=1, target=FLIP)
+        # The real set at 20/80 (target = its mix): reweighting flips the simulated ranking to
+        # match the real one -- B above A on both sides.
+        real_flip = {"A": {0: A_REAL_2080}, "B": {0: B_REAL_2080}}
+        flip = h4.h4_tier(sim, real_flip, tier=1, target=FLIP)
         self.assertAlmostEqual(flip.sim["A"], A_2080, delta=TOL)
         self.assertAlmostEqual(flip.sim["B"], B_2080, delta=TOL)
-        self.assertAlmostEqual(flip.real["A"], A_5050, delta=TOL)  # real is never reweighted
-        self.assertAlmostEqual(flip.real["B"], B_5050, delta=TOL)
-        self.assertEqual(flip.tau, -1.0)
-        self.assertEqual(flip.p_value, 1.0)
+        self.assertAlmostEqual(flip.real["A"], A_2080, delta=TOL)  # real is never reweighted
+        self.assertAlmostEqual(flip.real["B"], B_2080, delta=TOL)
+        self.assertEqual(flip.tau, 1.0)
+        self.assertEqual(flip.exact.p_exact, Fraction(1, 2))
+        # Without reweighting the simulated side would rank A above B: tau -1 against that real set.
+        self.assertAlmostEqual(h4.tier1_score(A_ROWS), A_5050, delta=TOL)
+        # A target equal to the real mix up to normalisation is accepted.
+        self.assertEqual(h4.h4_tier(sim, real_flip, tier=1, target={"s1": 1, "s2": 4}).tau, 1.0)
         self.assertEqual(flip.reweighting["A"][0]["shares"], {"s1": 0.2, "s2": 0.8})
         self.assertEqual((flip.missing, flip.excluded), ([], []))
 
@@ -182,20 +201,20 @@ class TestH4Tier(unittest.TestCase):
     def test_refusals(self):
         sim = {"A": {0: A_ROWS}, "B": {0: B_ROWS}}
         with self.assertRaisesRegex(ValueError, r"only simulated \['B'\], only real \['C'\]"):
-            h4.h4_tier(sim, {"A": {0: A_ROWS}, "C": {0: B_ROWS}}, tier=1, target=FLIP)
+            h4.h4_tier(sim, {"A": {0: A_ROWS}, "C": {0: B_ROWS}}, tier=1, target=EVEN)
         with self.assertRaisesRegex(ValueError, "at least 2 configurations"):
-            h4.h4_tier({"A": {0: A_ROWS}}, {"A": {0: A_ROWS}}, tier=1, target=FLIP)
+            h4.h4_tier({"A": {0: A_ROWS}}, {"A": {0: A_ROWS}}, tier=1, target=EVEN)
         nostratum = {"A": {0: A_ROWS + [{"y_true": 1, "y_pred": 1, "p_causal": 1.0}]}, "B": {0: B_ROWS}}
         with self.assertRaisesRegex(ValueError, "h1_stratum"):
-            h4.h4_tier(nostratum, sim, tier=1, target=FLIP)
+            h4.h4_tier(nostratum, sim, tier=1, target=EVEN)
         # B's seed 1 is single-class in the simulated set: NaN macro-F1 must not drop out.
         nan_sim = {"A": {0: A_ROWS}, "B": {0: B_ROWS, 1: stratum("s1", tp=2) + stratum("s2", tp=1, fn=1)}}
         nan_real = {"A": {0: A_ROWS}, "B": {0: B_ROWS, 1: B_ROWS}}
         with self.assertRaisesRegex(ValueError, "'B' seed 1.*NaN"):
-            h4.h4_tier(nan_sim, nan_real, tier=1, target=FLIP)
+            h4.h4_tier(nan_sim, nan_real, tier=1, target=EVEN)
         # Different seeds on the two sides of one configuration.
         with self.assertRaisesRegex(ValueError, "'B': simulated seeds"):
-            h4.h4_tier({"A": {0: A_ROWS}, "B": {1: B_ROWS}}, sim, tier=1, target=FLIP)
+            h4.h4_tier({"A": {0: A_ROWS}, "B": {1: B_ROWS}}, sim, tier=1, target=EVEN)
         # Labels and forced choices must be 0/1; grounded_correct must be a bool.
         with self.assertRaisesRegex(ValueError, "`y_pred` must be 0 or 1"):
             h4.tier1_score(A_ROWS + [{"y_true": 1, "y_pred": 0.9, "p_causal": 0.9, "h1_stratum": "s1"}])
@@ -204,14 +223,14 @@ class TestH4Tier(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be a bool"):
             h4.tier2_score([{"grounded_correct": "False"}])
         with self.assertRaisesRegex(ValueError, "unknown tier-1 metric"):
-            h4.h4_tier(sim, sim, tier=1, target=FLIP, metric="ece")
+            h4.h4_tier(sim, sim, tier=1, target=EVEN, metric="ece")
 
     def test_missing_refused_excluded_surface(self):
         # Config B's run also holds s4, which the target omits (excluded, weight 0): allowed
         # and reported; shares stay .2/.8 in every run.
         b = B_ROWS + stratum("s4", tp=1, tn=1)
         sim = {"A": {0: A_ROWS}, "B": {0: b}}
-        real = {"A": {0: A_ROWS}, "B": {0: B_ROWS}}
+        real = {"A": {0: A_REAL_2080}, "B": {0: B_REAL_2080}}
         # A target stratum a run lacks (missing) cannot be reweighted to: refused, naming the run.
         with self.assertRaisesRegex(ValueError, r"lack target strata.*'A', 0, \['s3'\]"):
             h4.h4_tier(sim, real, tier=1, target={"s1": 0.2, "s2": 0.8, "s3": 0.5})
@@ -223,7 +242,7 @@ class TestH4Tier(unittest.TestCase):
         # The target must be the real mix: a real run holding a stratum the target omits
         # (here s4, which the simulated side would weigh 0) is refused, as is a misspelt one.
         with self.assertRaisesRegex(ValueError, "not the real h1_stratum mix.*'B' seed 0"):
-            h4.h4_tier(sim, {"A": {0: A_ROWS}, "B": {0: b}}, tier=1, target=FLIP)
+            h4.h4_tier(sim, {"A": {0: A_REAL_2080}, "B": {0: B_REAL_2080 + stratum("s4", tp=1, tn=1)}}, tier=1, target=FLIP)
         with self.assertRaisesRegex(ValueError, "lack target strata"):
             h4.h4_tier(sim, real, tier=1, target={"s1": 0.2, "S2": 0.8})
         with self.assertRaisesRegex(ValueError, "`p_causal` must be a probability"):

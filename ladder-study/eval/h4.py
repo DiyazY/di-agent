@@ -225,12 +225,18 @@ def _check_same_mix(reweighting: Mapping[str, Mapping]) -> None:
                          f"{[(c, s, m) for c, s, m in gaps[:5]]}")
 
 
+MIX_TOLERANCE = 1e-6
+
+
 def _check_real_matches_target(real: Mapping[str, BySeed], target: Mapping[str, float]) -> None:
     """``target`` must be the real ``h1_stratum`` mix: every real run holds exactly
-    the target's positive strata. Otherwise rows the target omits would weigh 0 on
+    the target's positive strata, in the target's (normalised) shares within
+    ``MIX_TOLERANCE``. Otherwise rows the target omits would weigh 0 on
     the simulated side but count on the (unweighted) real side, and a misspelt
     stratum would drop out silently."""
     want = {s for s, v in target.items() if v > 0}
+    total = sum(target[s] for s in want)
+    target_share = {s: target[s] / total for s in want}
     for c, by_seed in real.items():
         for seed, rows in by_seed.items():
             missing = [i for i, r in enumerate(rows) if not r.get("h1_stratum")]
@@ -240,6 +246,14 @@ def _check_real_matches_target(real: Mapping[str, BySeed], target: Mapping[str, 
             if have != want:
                 raise ValueError(f"target is not the real h1_stratum mix: real run {c!r} seed {seed!r} holds "
                                  f"{sorted(have)}, target's positive strata are {sorted(want)}")
+            counts = {s: 0 for s in want}
+            for r in rows:
+                counts[r["h1_stratum"]] += 1
+            share = {s: n / len(rows) for s, n in counts.items()}
+            if any(abs(share[s] - target_share[s]) > MIX_TOLERANCE for s in want):
+                raise ValueError(f"target is not the real h1_stratum mix: real run {c!r} seed {seed!r} has shares "
+                                 f"{ {s: round(v, 6) for s, v in sorted(share.items())} }, the target (normalised) "
+                                 f"{ {s: round(v, 6) for s, v in sorted(target_share.items())} }")
 
 
 def h4_tier_verdict(tau: float, p: float, alpha: float = 0.05) -> str:
