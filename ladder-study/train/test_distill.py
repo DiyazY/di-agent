@@ -341,6 +341,8 @@ class TestRun(DistillFixture):
         data, tok, man = self.run_main({"distill_variant": "answer", "tier": 2, "train_data": [self.t2_path]},
                                        [tr2(task, True, True)], self.root / "run2")
         self.assertEqual(man["training"]["steps"], 5)
+        # one conversation, two assistant turns: two training examples
+        self.assertEqual((man["training"]["n_data_items"], man["training"]["n_turn_examples"]), (1, 2))
         call, answer = L.encode_turns(tok, data[0])  # one example per assistant turn
         targets = [tok.decode([t for t, lab in zip(ex.input_ids, ex.labels) if lab != L.IGNORE_INDEX])
                    for ex in (call, answer)]
