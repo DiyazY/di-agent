@@ -546,9 +546,11 @@ def _gate(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[s
 
 def grounded_reward(pred: dict, rec: dict, gate: Callable, snapshots: Optional[str] = None,
                     require_transcript: bool = True) -> float:
-    """The RL reward of one tier-2 episode: 1.0 when the item is grounded-correct
-    (redacted gate, transcript required by default), else 0.0. The gate's violations
-    are not returned: they must never be fed back to the model."""
+    """The grounded-correct indicator of one tier-2 episode: 1.0 when the item is
+    grounded-correct (redacted gate, transcript required by default), else 0.0. It is
+    not the RL reward: the pre-registered reward (−1 / +1 / −1 / −0.3) is
+    ``train/reward.py::rl_reward``. The gate's violations are not returned: they must
+    never be fed back to the model."""
     _require_verified_real_record(rec)
     row = score_item(pred, rec, gate, snapshots, "full", require_transcript=require_transcript, redact=True)
     if row["kind"] not in ("tier2", "explain"):
