@@ -10,7 +10,8 @@ one the config sets (``GpuBudget.from_config``); its cap, warm start, the run's
 remaining cap and whether the run overran are recorded under a top-level ``budget``
 key (``track.validate_manifest`` allows extra fields). An overrun is recorded and warned
 about, never dropped. A distillation run's teacher-traces file is hashed with the
-training data, and its teacher version is required (and refused for any other technique).
+training data, and its teacher version is required (and refused for any other technique);
+a DPO run's preference samples are hashed likewise.
 ``read_hashes`` (the sha256 of the bytes the run parsed, keyed by resolved path) replace
 track's manifest-time hashes; a file changed since it was read is flagged, not hidden.
 """
@@ -76,8 +77,10 @@ def dataset_key(path: str | os.PathLike) -> str:
 
 
 def dataset_paths(cfg: TrainConfig) -> list[str]:
-    """Every file a run of ``cfg`` reads: its train data and, for distillation, the traces."""
-    return list(cfg.train_data) + ([cfg.teacher_traces] if cfg.teacher_traces else [])
+    """Every file a run of ``cfg`` reads: its train data and, for distillation, the
+    traces; for DPO, the preference samples."""
+    return (list(cfg.train_data) + ([cfg.teacher_traces] if cfg.teacher_traces else [])
+            + ([cfg.preference_samples] if cfg.preference_samples else []))
 
 
 def check_read_hashes(cfg: TrainConfig, read_hashes) -> None:

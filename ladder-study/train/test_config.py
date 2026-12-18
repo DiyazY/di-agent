@@ -129,8 +129,10 @@ class TestConfig(unittest.TestCase):
         del r["seed"]
         with self.assertRaises(C.ConfigError):
             C.make_config(r)
-        self.assertEqual(C.make_config(self.raw(technique="grpo", warm_start_gpu_hours=1.5)).warm_start_gpu_hours,
-                         1.5)
+        warm_dir = self.root / "sft-run"
+        warm_dir.mkdir()
+        self.assertEqual(C.make_config(self.raw(technique="grpo", warm_start_gpu_hours=1.5,
+                                                warm_start_adapter=str(warm_dir))).warm_start_gpu_hours, 1.5)
 
     def test_duplicate_json_keys_refused(self):
         p = self.root / "dup.json"
@@ -186,9 +188,11 @@ class TestManifest(unittest.TestCase):
         data.parent.mkdir(parents=True)
         data.write_text('{"id": "x"}\n', encoding="utf-8")
         self.data = data
-        self.cfg = C.make_config({"technique": "dpo", "tier": 1, "student": "student_1_7b", "seed": 2, "lr": 1e-5,
+        (self.root / "sft-run").mkdir()
+        self.cfg = C.make_config({"technique": "grpo", "tier": 1, "student": "student_1_7b", "seed": 2, "lr": 1e-5,
                                   "batch": 8, "lora_r": 8, "lora_alpha": 16, "max_steps": 10, "cap_gpu_hours": 2.0,
-                                  "n_gpus": 2, "warm_start_gpu_hours": 0.5, "train_data": [str(data)]})
+                                  "n_gpus": 2, "warm_start_gpu_hours": 0.5, "train_data": [str(data)],
+                                  "warm_start_adapter": str(self.root / "sft-run")})
         self.clock = [0.0]
 
     def tearDown(self):
@@ -203,18 +207,18 @@ class TestManifest(unittest.TestCase):
         return b
 
     def build(self, b):
-        return MF.build_manifest(self.cfg, run_id="dpo-1.7b-t1-s2", budget=b,
+        return MF.build_manifest(self.cfg, run_id="grpo-1.7b-t1-s2", budget=b,
                                  started_at="2026-12-17T10:00:00+00:00", ended_at="2026-12-17T10:15:00+00:00",
                                  status="finished")
 
     def test_written_and_valid(self):
         m = self.build(self.budget_after(900.0))
-        path = MF.write_run_manifest(self.root / "runs" / "dpo-1.7b-t1-s2", m)
+        path = MF.write_run_manifest(self.root / "runs" / "grpo-1.7b-t1-s2", m)
         got = json.loads(path.read_text(encoding="utf-8"))
         C.T.validate_manifest(got)
         self.assertEqual(got["model_id"], "Qwen/Qwen3-1.7B")
         self.assertEqual(got["student_checkpoint_revision"], "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e")
-        self.assertEqual((got["technique"], got["tier"], got["seed"]), ("dpo", 1, 2))
+        self.assertEqual((got["technique"], got["tier"], got["seed"]), ("grpo", 1, 2))
         self.assertEqual(got["gpu_hours"], 0.5)  # 900 s x 2 GPUs
         self.assertEqual(got["wall_time_seconds"], 900.0)
         self.assertEqual(got["budget"], {"cap_gpu_hours": 2.0, "warm_start_gpu_hours": 0.5,

@@ -12,7 +12,21 @@ re-raises.
 A technique plugs in through ``make_step(model, tokenizer, data, cfg) -> step_fn``:
 ``step_fn(step)`` performs exactly one optimizer step and returns its loss.
 ``supervised_step`` is that factory for SFT and distillation (next-token loss on the
-target tokens only); DPO and GRPO (slice b2) bring their own and reuse the rest.
+target tokens only); DPO (``dpo.py``) and GRPO bring their own and reuse the rest.
+
+Warm start (DPO, GRPO). Plan, Matched budget: "DPO and RL start from the Task 1.5
+gold-label SFT checkpoint (never from the distilled model), and their cap = cap − the
+warm start's hours." The config's ``warm_start_adapter`` names that SFT run's output
+directory; ``check_warm_start`` reads its manifest before the out dir is claimed or a
+model is touched and refuses anything but a finished ``sft`` run of the same tier,
+student pin, seed, LoRA r/alpha and cap, trained on the same train-data bytes, whose
+``gpu_hours`` equal the config's ``warm_start_gpu_hours`` exactly (copy the manifest's
+value; no tolerance) and whose adapter files hash to the ``adapter_sha256`` its manifest
+recorded. The policy then continues from that adapter (trainable, no fresh LoRA), and
+the new manifest records the warm start (run id, run dir, adapter hash, GPU-hours)
+under ``warm_start``. Every run records its own adapter's hash under
+``training.adapter_sha256`` (``adapter_sha256``: sha256 over each adapter file's
+relative path and sha256, in path order).
 
 Encoding (``encode_turns``). A ``Conversation`` is a chat (system, user, assistant, tool
 … messages, optionally the tool schemas offered) rendered with the tokenizer's own chat
@@ -56,7 +70,7 @@ from typing import Callable, Optional, Sequence
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from budget import GpuBudget, run_steps  # noqa: E402
-from config import TrainConfig, seed_everything  # noqa: E402
+from config import WARM_STARTED, T, TrainConfig, seed_everything  # noqa: E402
 import manifest as MF  # noqa: E402
 
 try:
@@ -73,6 +87,10 @@ LORA_DROPOUT = 0.0
 
 class ChatTemplateError(ValueError):
     """A conversation the tokenizer's chat template cannot be trained on safely."""
+
+
+class WarmStartError(ValueError):
+    """A warm start a DPO or GRPO run must not continue from."""
 
 
 def require_torch() -> None:
@@ -295,6 +313,97 @@ def add_lora(model, cfg: TrainConfig):
     return peft.get_peft_model(model, lc)
 
 
+# --- warm start ------------------------------------------------------------------------
+
+WARM_START_TECHNIQUE = "sft"  # plan: the Task 1.5 gold-label SFT checkpoint, never the distilled model
+
+
+def adapter_sha256(adapter_dir: str | os.PathLike) -> str:
+    """One hash of a saved adapter: sha256 over ``<relative posix path>\0<file sha256>\n``
+    for every file under the directory, in path order."""
+    root = Path(adapter_dir)
+    files = sorted(p for p in root.rglob("*") if p.is_file())
+    if not files:
+        raise WarmStartError(f"{root}: no adapter files")
+    h = hashlib.sha256()
+    for p in files:
+        h.update(f"{p.relative_to(root).as_posix()}\0{hashlib.sha256(p.read_bytes()).hexdigest()}\n".encode())
+    return h.hexdigest()
+
+
+@dataclass(frozen=True)
+class WarmStart:
+    run_id: str
+    run_dir: str
+    adapter_dir: str
+    adapter_sha256: str
+    gpu_hours: float
+
+    def record(self) -> dict:
+        return {"run_id": self.run_id, "run_dir": self.run_dir, "technique": WARM_START_TECHNIQUE,
+                "adapter_sha256": self.adapter_sha256, "gpu_hours": self.gpu_hours}
+
+
+def check_warm_start(cfg: TrainConfig, read_hashes: Optional[dict] = None) -> WarmStart:
+    """The warm start ``cfg`` names, verified from its run's manifest (module docstring).
+    With ``read_hashes`` (this run's, keyed as ``hash_key``) the SFT run's train data must
+    be the same bytes as this run's ``train_data``. Torch-free; raises ``WarmStartError``."""
+    if cfg.technique not in WARM_STARTED:
+        raise WarmStartError(f"{cfg.technique} runs are not warm-started")
+    run_dir = Path(cfg.warm_start_adapter)
+    mpath = run_dir / MF.MANIFEST_NAME
+    try:
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        T.validate_manifest(m)
+    except (OSError, ValueError) as e:
+        raise WarmStartError(f"{mpath}: not a readable run manifest: {e}") from e
+    where = f"warm start {run_dir}"
+    if m["technique"] != WARM_START_TECHNIQUE:
+        raise WarmStartError(f"{where}: a {m['technique']!r} run; {cfg.technique} starts from the Task 1.5 "
+                             "gold-label SFT checkpoint, never from another technique's")
+    if m["status"] != "finished":
+        raise WarmStartError(f"{where}: status {m['status']!r}; only a finished SFT run has a checkpoint")
+    pin = cfg.student_pin
+    mc = m.get("config") or {}
+    checks = (("tier", m["tier"], cfg.tier), ("seed", m["seed"], cfg.seed),
+              ("student", mc.get("student"), cfg.student),
+              ("student_checkpoint_id", m["student_checkpoint_id"], pin.repo),
+              ("student_checkpoint_revision", m["student_checkpoint_revision"], pin.revision),
+              ("lora_r", mc.get("lora_r"), cfg.lora_r), ("lora_alpha", mc.get("lora_alpha"), cfg.lora_alpha),
+              ("cap_gpu_hours", (m.get("budget") or {}).get("cap_gpu_hours"), cfg.cap_gpu_hours))
+    for name, got, want in checks:
+        if got != want or type(got) is bool:
+            raise WarmStartError(f"{where}: {name} {got!r}, this config's is {want!r}")
+    if m["gpu_hours"] != cfg.warm_start_gpu_hours:
+        raise WarmStartError(f"{where}: its manifest records {m['gpu_hours']!r} GPU-h, the config charges "
+                             f"warm_start_gpu_hours={cfg.warm_start_gpu_hours!r}; copy the manifest's gpu_hours "
+                             "exactly (no tolerance)")
+    recorded = (m.get("training") or {}).get("adapter_sha256")
+    adir = run_dir / ADAPTER_DIR
+    if not adir.is_dir():
+        raise WarmStartError(f"{where}: no {ADAPTER_DIR}/ directory")
+    if not isinstance(recorded, str) or adapter_sha256(adir) != recorded:
+        raise WarmStartError(f"{where}: the adapter files do not hash to the manifest's adapter_sha256 "
+                             f"({recorded!r}); the checkpoint is not the one that run saved")
+    if read_hashes is not None:
+        mine = sorted(read_hashes[hash_key(p)] for p in cfg.train_data)
+        theirs = sorted(d["sha256"] for d in m["datasets"])
+        if mine != theirs:
+            raise WarmStartError(f"{where}: trained on other train-data bytes than this run's train_data "
+                                 "(plan: all arms draw from the same training items)")
+    return WarmStart(m["run_id"], str(run_dir.resolve()), str(adir.resolve()), recorded, float(m["gpu_hours"]))
+
+
+def load_warm_start(model, warm: WarmStart):
+    """The base ``model`` with the warm start's adapter loaded, trainable: the policy
+    continues from the SFT checkpoint instead of a fresh LoRA."""
+    require_torch()
+    import peft
+    if adapter_sha256(warm.adapter_dir) != warm.adapter_sha256:
+        raise WarmStartError(f"{warm.adapter_dir}: the adapter changed after it was checked")
+    return peft.PeftModel.from_pretrained(model, warm.adapter_dir, is_trainable=True)
+
+
 # --- the run ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -345,6 +454,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     if not data:
         raise ValueError("no training data")
     MF.check_read_hashes(cfg, read_hashes)  # before the out dir, the clock and any model work
+    warm = check_warm_start(cfg, read_hashes) if cfg.technique in WARM_STARTED else None
     # a template refusal before any model work; the per-turn example count goes to the manifest
     n_turn_examples = preflight_encode(tokenizer if tokenizer is not None else load_tokenizer(cfg), data)
     out = Path(out_dir)
@@ -359,10 +469,11 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     losses: list[float] = []
     status, stopped_by = "failed", "error"
     error: Optional[BaseException] = None
+    adapter_hash: Optional[str] = None
     try:
         if model is None:
             model, tokenizer = load_student(cfg)
-        model = add_lora(model, cfg)
+        model = add_lora(model, cfg) if warm is None else load_warm_start(model, warm)
         step_fn = make_step(model, tokenizer, data, cfg)
         with open(out / TRAIN_LOG, "w", encoding="utf-8") as log:
             def logged(n: int) -> None:
@@ -376,6 +487,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
         if done != len(losses):
             raise RuntimeError(f"run_steps counted {done} steps, {len(losses)} were logged")
         model.save_pretrained(out / ADAPTER_DIR)
+        adapter_hash = adapter_sha256(out / ADAPTER_DIR)
         status = "finished"
     except BaseException as e:
         error = e
@@ -392,7 +504,9 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
                              "final_loss": losses[-1] if losses else None, "lora_targets": LORA_TARGETS,
                              "lora_dropout": LORA_DROPOUT, "optimizer": "AdamW", "lr_schedule": "constant",
                              "n_examples": len(data), "n_data_items": len(data),
-                             "n_turn_examples": n_turn_examples}
+                             "n_turn_examples": n_turn_examples, "adapter_sha256": adapter_hash}
+            if warm is not None:
+                m["warm_start"] = warm.record()
             if data_report is not None:
                 m["data"] = data_report
             path = MF.write_run_manifest(out, m)
