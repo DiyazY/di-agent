@@ -5,6 +5,7 @@ interface and the harness. Run:
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -13,6 +14,9 @@ import stat
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -24,6 +28,7 @@ import metrics as M  # noqa: E402
 import name_cells as NC  # noqa: E402
 import split as SP  # noqa: E402  (ladder-study/gen, put on the path by name_cells)
 import stats as S  # noqa: E402
+import tier2_tasks as T2  # noqa: E402  (ladder-study/gen)
 
 
 class TestCausalProb(unittest.TestCase):
@@ -189,6 +194,120 @@ class TestTier1(unittest.TestCase):
 
     def test_brier(self):
         self.assertAlmostEqual(M.brier([0.8, 0.3], [1, 0]), (0.04 + 0.09) / 2)
+
+
+class TestCalibration(unittest.TestCase):
+    """Temperature scaling and bias-corrected ECE, on synthetic data only."""
+
+    @staticmethod
+    def calibrated(n=20000, n_clusters=200, seed=7):
+        rng = np.random.default_rng(seed)
+        p = rng.random(n)
+        y = (rng.random(n) < p).astype(int)  # y ~ Bernoulli(p): perfectly calibrated
+        cluster = [f"scn-{i % n_clusters}" for i in range(n)]
+        return p, y, cluster
+
+    def test_bias_corrected_ece_near_zero_when_calibrated(self):
+        p, y, cl = self.calibrated()
+        r = M.ece_bias_corrected(p, y, cl, n_boot=200, seed=3)
+        self.assertAlmostEqual(r.ece, M.ece(p, y))  # raw ECE is the existing ece
+        self.assertGreater(r.bias, 0)
+        self.assertLess(r.value, r.ece)
+        self.assertLess(abs(r.value), 0.01)
+        self.assertAlmostEqual(r.value, 2 * r.ece - (r.bias + r.ece))
+
+    def test_bias_corrected_ece_deterministic(self):
+        p, y, cl = self.calibrated(n=2000, n_clusters=40)
+        a = M.ece_bias_corrected(p, y, cl, n_boot=50, seed=11)
+        self.assertEqual(a, M.ece_bias_corrected(p, y, cl, n_boot=50, seed=11))
+        perm = np.random.default_rng(0).permutation(p.size)  # item order does not matter
+        b = M.ece_bias_corrected(p[perm], y[perm], [cl[i] for i in perm], n_boot=50, seed=11)
+        self.assertAlmostEqual(a.value, b.value, places=12)
+        self.assertNotEqual(a.value, M.ece_bias_corrected(p, y, cl, n_boot=50, seed=12).value)
+        with self.assertRaises(ValueError):
+            M.ece_bias_corrected(p, y, cl[:-1])
+
+    def test_fit_temperature_direction(self):
+        p, y, _ = self.calibrated()
+        self.assertAlmostEqual(M.fit_temperature(p, y), 1.0, delta=0.1)
+        over = M.apply_temperature(p, 0.5)   # logits doubled: overconfident
+        under = M.apply_temperature(p, 2.0)  # logits halved: underconfident
+        t_over, t_under = M.fit_temperature(over, y), M.fit_temperature(under, y)
+        self.assertGreater(t_over, 1.0)
+        self.assertLess(t_under, 1.0)
+        self.assertAlmostEqual(t_over, 2.0, delta=0.3)
+        self.assertAlmostEqual(t_under, 0.5, delta=0.1)
+        self.assertLess(M.brier(M.apply_temperature(over, t_over), y), M.brier(over, y))
+        self.assertEqual(M.fit_temperature(over, y), M.fit_temperature(over, y))  # deterministic
+        # exact 0/1 probabilities are clipped (logit +-13.8), not fatal
+        self.assertTrue(math.isfinite(M.fit_temperature([0.0, 1.0, 0.3, 0.8], [0, 1, 1, 0])))
+
+    def test_fit_temperature_refuses_degenerate_input(self):
+        with self.assertRaisesRegex(ValueError, "single class"):
+            M.fit_temperature([0.2, 0.7, 0.9], [1, 1, 1])
+        with self.assertRaisesRegex(ValueError, "optimiser bound.*perfectly separated"):
+            M.fit_temperature([0.1, 0.3, 0.6, 0.8], [0, 0, 1, 1])  # separated: loss falls as T -> 0
+        with self.assertRaisesRegex(ValueError, "optimiser bound"):
+            M.fit_temperature([0.9, 0.8, 0.2, 0.1], [0, 0, 1, 1])  # anti-separated: T -> inf
+        with self.assertRaisesRegex(ValueError, "0.5"):
+            M.fit_temperature([0.5] * 6, [0, 1, 0, 1, 1, 0])
+
+    def test_apply_temperature_refuses_malformed_p(self):
+        for bad in ([0.2, float("nan")], [0.2, float("inf")], [0.2, 1.5], [-0.1, 0.5], []):
+            with self.assertRaisesRegex(ValueError, "p must be"):
+                M.apply_temperature(bad, 1.0)
+        with self.assertRaisesRegex(ValueError, "1-D"):
+            M.apply_temperature([[0.2, 0.7]], 1.0)
+        with self.assertRaisesRegex(ValueError, "temperature"):
+            M.apply_temperature([0.2], 0.0)
+        np.testing.assert_allclose(M.apply_temperature([0.0, 0.5, 1.0], 1.0), [1e-6, 0.5, 1 - 1e-6])
+
+    def test_crossfit_propagates_fold_failure(self):
+        sc = ["a", "a", "b", "b", "c", "c", "d", "d"]  # folds: a, c -> 0; b, d -> 1
+        p = [0.2, 0.7, 0.3, 0.6, 0.4, 0.9, 0.8, 0.1]
+        with self.assertRaisesRegex(ValueError, "fold 1: .*single class"):
+            M.crossfit_temperature(p, [0, 1, 1, 1, 1, 1, 1, 1], sc)  # fold 1 one-class, fold 0 fits
+        with self.assertRaisesRegex(ValueError, "fold 0: .*optimiser bound"):
+            M.crossfit_temperature(p, [0, 1, 1, 0, 0, 1, 1, 0], sc)  # fold 0 perfectly separated
+        with self.assertRaisesRegex(ValueError, "fold 0: .*0.5"):
+            M.crossfit_temperature([0.5, 0.5, 0.3, 0.6, 0.5, 0.5, 0.8, 0.1],
+                                   [0, 1, 1, 0, 0, 1, 1, 0], sc)  # fold 0 all 0.5
+
+    def test_scenario_folds_sorted_alternating(self):
+        self.assertEqual(M.scenario_folds(["c", "a", "b", "a"]), {"a": 0, "b": 1, "c": 0})
+        folds = M.scenario_folds([f"scn-{i}" for i in range(7)])
+        self.assertLessEqual(abs(sum(folds.values()) - (len(folds) - sum(folds.values()))), 1)  # balanced
+
+    def test_crossfit_never_uses_own_fold(self):
+        p, y, cl = self.calibrated(n=6000, n_clusters=60)
+        over = M.apply_temperature(p, 0.5)
+        r = M.crossfit_temperature(over, y, cl)
+        folds = M.scenario_folds(cl)
+        np.testing.assert_array_equal(r.fold, [folds[str(s)] for s in cl])
+        f0, f1 = r.fold == 0, r.fold == 1
+        self.assertTrue(f0.any() and f1.any())
+        np.testing.assert_allclose(r.q[f1], M.apply_temperature(over[f1], r.temperatures[0]))
+        np.testing.assert_allclose(r.q[f0], M.apply_temperature(over[f0], r.temperatures[1]))
+        self.assertGreater(min(r.temperatures), 1.0)
+        # flipping labels in fold 0 (a random 30%; flipping all would push T to the
+        # bound) changes T fitted on fold 0, so only fold 1's scaled probabilities
+        # move; fold 0's are untouched by its own labels
+        y2 = y.copy()
+        flip = f0 & (np.random.default_rng(5).random(y.size) < 0.3)
+        y2[flip] = 1 - y2[flip]
+        r2 = M.crossfit_temperature(over, y2, cl)
+        self.assertNotAlmostEqual(r2.temperatures[0], r.temperatures[0], places=3)
+        self.assertEqual(r2.temperatures[1], r.temperatures[1])
+        np.testing.assert_array_equal(r2.q[f0], r.q[f0])
+        self.assertFalse(np.allclose(r2.q[f1], r.q[f1]))
+        # deterministic
+        r3 = M.crossfit_temperature(over, y, cl)
+        np.testing.assert_array_equal(r3.q, r.q)
+        self.assertEqual(r3.temperatures, r.temperatures)
+
+    def test_crossfit_empty_fold_raises(self):
+        with self.assertRaisesRegex(ValueError, "fold 1 is empty"):
+            M.crossfit_temperature([0.2, 0.7], [0, 1], ["one", "one"])
 
 
 class TestTier2(unittest.TestCase):
@@ -542,6 +661,274 @@ class TestKendallHolm(unittest.TestCase):
         np.testing.assert_allclose(S.holm([0.5, 0.9]), [1.0, 1.0])
 
 
+def _brute_force_exact(x, y):
+    """(#perms with S* >= S_obs, n!) over every labelled permutation of y."""
+    import itertools
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    i, j = np.triu_indices(x.size, k=1)
+    sx = np.sign(x[i] - x[j]).astype(np.int64)
+    perms = y[np.array(list(itertools.permutations(range(y.size))))]
+    s = (np.sign(perms[:, i] - perms[:, j]).astype(np.int64) * sx).sum(axis=1)
+    s_obs = int((np.sign(y[i] - y[j]).astype(np.int64) * sx).sum())
+    return int((s >= s_obs).sum()), len(perms)
+
+
+class TestKendallExact(unittest.TestCase):
+    def test_hand_untied(self):
+        # x = [1,2,3,4], y = [1,3,2,4]: one discordant pair, S_obs = 5 - 1 = 4.
+        # S = 6 - 2 * inversions, so S >= 4 iff inversions <= 1: the identity and
+        # the 3 adjacent swaps of the 24 permutations -> p = 4/24.
+        r = S.kendall_exact_test([1, 2, 3, 4], [1, 3, 2, 4])
+        self.assertEqual((r.s_observed, r.n_at_least, r.n_permutations_total, r.n), (4, 4, 24, 4))
+        self.assertEqual(r.p_exact, Fraction(4, 24))
+        self.assertEqual(r.p_value, 4 / 24)
+        self.assertAlmostEqual(r.tau, 4 / 6)
+        # y identical to x: only the identity reaches S = 6 -> p = 1/24.
+        r = S.kendall_exact_test([1, 2, 3, 4], [1, 2, 3, 4])
+        self.assertEqual((r.s_observed, r.n_at_least, r.p_exact), (6, 1, Fraction(1, 24)))
+
+    def test_hand_ties_both(self):
+        # x = [1,1,2,3], y = [1,2,2,3]: S_obs = 4 (pairs (0,1) tied in x and (1,2)
+        # tied in y add 0; the other four are concordant). Labelled y items
+        # {1, 2a, 2b, 3}; positions: block {p0,p1} (x=1), p2 (x=2), p3 (x=3).
+        # S counts block-p2 (2 pairs), block-p3 (2), p2-p3 (1); max 5 would need
+        # both block values < y(p2) < y(p3), impossible with the two 2s.
+        # S = 4 only for block = {1, one 2}, p2 = the other 2, p3 = 3:
+        # 2 (which 2) x 2 (order in block) = 4 permutations -> p = 4/24.
+        r = S.kendall_exact_test([1, 1, 2, 3], [1, 2, 2, 3])
+        self.assertEqual((r.s_observed, r.n_at_least, r.n_permutations_total), (4, 4, 24))
+        self.assertEqual(r.p_exact, Fraction(1, 6))
+        self.assertAlmostEqual(r.tau, 0.8)
+
+    def test_brute_force(self):
+        rng = np.random.default_rng(20261217)
+        kinds = {"none": 0, "x": 0, "y": 0, "both": 0}
+        for case in range(80):
+            n = int(rng.integers(2, 9))
+            kind = list(kinds)[case % 4]
+            x = rng.permutation(n).astype(float)
+            y = rng.permutation(n).astype(float)
+            if kind in ("x", "both"):
+                x = rng.integers(0, max(2, n // 2), n).astype(float)
+            if kind in ("y", "both"):
+                y = rng.integers(0, max(2, n // 2), n).astype(float)
+            if len(set(x)) < 2 or len(set(y)) < 2:
+                continue
+            ge, total = _brute_force_exact(x, y)
+            r = S.kendall_exact_test(x, y)
+            self.assertEqual((r.n_at_least, r.n_permutations_total), (ge, total), (x, y))
+            self.assertEqual(r.p_exact, Fraction(ge, total))
+            kinds[kind] += 1
+        self.assertTrue(all(v >= 12 for v in kinds.values()), kinds)
+        self.assertGreaterEqual(sum(kinds.values()), 50)
+
+    def test_dp_matches_closed_form(self):
+        # one side untied takes the q-multinomial path; the general DP must agree
+        for blocks in ([1] * 12, [2, 1, 3, 1, 1], [4, 4], [1, 2, 3, 4, 2]):
+            n = sum(blocks)
+            self.assertEqual(S._s_distribution_dp(blocks, [1] * n), S._s_distribution_one_side_untied(blocks))
+            self.assertEqual(S._s_distribution_dp([1] * n, blocks), S._s_distribution_one_side_untied(blocks))
+
+    def test_scipy_untied(self):
+        try:
+            from scipy.stats import kendalltau
+        except ImportError:
+            self.skipTest("scipy not installed")
+        rng = np.random.default_rng(7)
+        for n in range(3, 11):
+            for _ in range(5):
+                x, y = rng.permutation(n), rng.permutation(n)
+                ref = kendalltau(x, y, alternative="greater", method="exact").pvalue
+                self.assertTrue(math.isclose(S.kendall_exact_test(x, y).p_value, ref, rel_tol=1e-12, abs_tol=0),
+                                (x, y))
+
+    def test_timing(self):
+        import time
+        rng = np.random.default_rng(11)
+        cases = {
+            "n12 untied": (np.arange(12), rng.permutation(12)),
+            "n12 ties": (np.arange(12) // 2, rng.permutation(12) // 3),
+            "n16 untied": (np.arange(16), rng.permutation(16)),
+            "n16 ties": (np.arange(16) // 2, rng.permutation(16) // 3),
+            # near the DP's worst case: one tie pair on each side, ~3 * 2^14 states
+            "n16 one tie pair each": (list(range(15)) + [14], list(rng.permutation(15)) + [3]),
+        }
+        for name, (x, y) in cases.items():
+            t0 = time.perf_counter()
+            r = S.kendall_exact_test(x, y)
+            self.assertLess(time.perf_counter() - t0, 60, name)
+            self.assertEqual(r.n_permutations_total, math.factorial(len(x)))
+            self.assertTrue(0 < r.p_value <= 1)
+        # identity at n = 12 and n = 16: only the identity reaches S = max -> 1/n!
+        self.assertEqual(S.kendall_exact_test(range(12), range(12)).p_exact, Fraction(1, math.factorial(12)))
+        self.assertEqual(S.kendall_exact_test(range(16), range(16)).p_exact, Fraction(1, math.factorial(16)))
+
+    def test_refusals(self):
+        bad = [
+            ([1, 2, 3], [1, 2]),                     # unequal lengths
+            ([1], [1]),                              # n < 2
+            ([], []),
+            ([1, float("nan"), 3], [1, 2, 3]),       # NaN
+            ([1, 2, 3], [1, float("inf"), 3]),       # inf
+            ([2, 2, 2], [1, 2, 3]),                  # constant x
+            ([1, 2, 3], [5, 5, 5]),                  # constant y
+            (list(range(S.KENDALL_EXACT_MAX_N + 1)), list(range(S.KENDALL_EXACT_MAX_N + 1))),  # above the cap
+        ]
+        for x, y in bad:
+            with self.assertRaises(ValueError, msg=(x, y)):
+                S.kendall_exact_test(x, y)
+def _lin(lo, hi):
+    """1001 evenly spaced resamples: numpy's linear quantile q is lo + q (hi - lo)."""
+    obs = (lo + hi) / 2
+    return obs, np.linspace(lo, hi, 1001)
+
+
+GOOD_ARM = {"delta_f1": _lin(-0.05, 0.02), "delta_brier": _lin(-0.02, 0.01)}
+FAST = {"rpi4": 250.0, "jetson_8gb": 120.0}
+
+
+class TestH1Verdict(unittest.TestCase):
+    def test_k1_holds(self):
+        v = S.h1_verdict({"qwen": GOOD_ARM}, FAST)
+        self.assertEqual(v["verdict"], S.HOLDS)
+        self.assertEqual((v["k"], v["failed"], v["refuted_by"]), (1, [], []))
+        self.assertAlmostEqual(v["alpha_refute"], 0.05 / 3)
+        f1 = v["per_arm"]["qwen"]["delta_f1"]
+        # holds: two-sided, the 0.975 quantile = -0.05 + 0.975 * 0.07 = 0.01825 < 0.03
+        self.assertAlmostEqual(f1["upper_bound_holds"], 0.01825)
+        self.assertAlmostEqual(f1["holds_level"], 0.975)
+        self.assertAlmostEqual(v["holds_level"], 0.975)
+        # refute: two-sided at 0.05/3, the 0.05/6 quantile = -0.05 + 0.07 / 120
+        self.assertAlmostEqual(f1["lower_bound_refute"], -0.05 + 0.07 / 120)
+        self.assertAlmostEqual(f1["refute_level"], 1 - 0.05 / 6)
+        self.assertAlmostEqual(v["refute_level"], 1 - 0.05 / 6)
+        self.assertAlmostEqual(f1["observed"], -0.015)
+        br = v["per_arm"]["qwen"]["delta_brier"]
+        self.assertAlmostEqual(br["upper_bound_holds"], -0.02 + 0.975 * 0.03)  # 0.00925 < 0.015
+        self.assertLess(br["p_holds"], 0.025)
+        self.assertTrue(v["latency"]["holds"])
+        self.assertIsNone(v["latency"]["interval"])
+
+    def test_k3_one_arm_breaks_conjunction(self):
+        # arm c: ΔF1 0.975 quantile = 0.029 + 0.975 * 0.04 = 0.068 >= 0.03 -> holds fails.
+        # At one-sided alpha = 0.05 its lower bound would refute (0.05 quantile 0.031 > 0.03), but
+        # the refutation bound is two-sided at 0.05/7: the 0.05/14 quantile is 0.029 + 0.002/14.
+        arms = {"a": GOOD_ARM, "b": GOOD_ARM,
+                "c": {"delta_f1": _lin(0.029, 0.069), "delta_brier": _lin(-0.02, 0.01)}}
+        v = S.h1_verdict(arms, FAST)
+        self.assertAlmostEqual(v["alpha_refute"], 0.05 / 7)
+        self.assertEqual(v["k"], 3)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["failed"], ["c.delta_f1"])
+        self.assertEqual(v["refuted_by"], [])
+        c = v["per_arm"]["c"]["delta_f1"]
+        self.assertAlmostEqual(c["upper_bound_holds"], 0.068)
+        self.assertAlmostEqual(c["lower_bound_refute"], 0.029 + 0.002 / 14)
+        self.assertAlmostEqual(c["refute_level"], 1 - 0.05 / 14)
+        self.assertFalse(c["refuted"])
+        self.assertTrue(v["per_arm"]["a"]["holds"])
+        self.assertFalse(v["per_arm"]["c"]["holds"])
+        # shift arm c up: 0.05/14 quantile = 0.035 + 0.045 * 0.05/14 > 0.03 -> refuted
+        arms["c"] = {"delta_f1": _lin(0.035, 0.08), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict(arms, FAST)
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["c.delta_f1"])
+        self.assertAlmostEqual(v["per_arm"]["c"]["delta_f1"]["lower_bound_refute"], 0.035 + 0.045 * 0.05 / 14)
+
+    def test_refuted_by_brier_lower_bound_only(self):
+        # arm b: ΔF1 fine; ΔBrier (0.01/2) quantile = 0.02 + 0.02 * 0.005 = 0.0201 > 0.015
+        arms = {"a": GOOD_ARM, "b": {"delta_f1": _lin(-0.05, 0.02), "delta_brier": _lin(0.02, 0.04)}}
+        v = S.h1_verdict(arms, FAST)
+        self.assertAlmostEqual(v["alpha_refute"], 0.01)
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["b.delta_brier"])
+        b = v["per_arm"]["b"]
+        self.assertAlmostEqual(b["delta_brier"]["lower_bound_refute"], 0.0201)
+        self.assertFalse(b["delta_f1"]["refuted"])
+        self.assertTrue(b["delta_f1"]["holds_ok"])
+        self.assertLess(b["delta_brier"]["p_refute"], 0.005)
+        self.assertFalse(v["latency"]["refuted"])
+
+    def test_refuted_by_latency_on_one_machine(self):
+        v = S.h1_verdict({"qwen": GOOD_ARM}, {"rpi4": 150.0, "jetson_8gb": 99.9})
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["latency.jetson_8gb"])
+        self.assertEqual(v["latency"]["failed"], ["jetson_8gb"])
+        self.assertFalse(v["per_arm"]["qwen"]["refuted"])
+        # exactly 100 is enough
+        self.assertEqual(S.h1_verdict({"qwen": GOOD_ARM}, {"rpi4": 100.0, "jetson_8gb": 100.0})["verdict"],
+                         S.HOLDS)
+
+    def test_two_sided_levels_pinned(self):
+        """Samples where the one-sided reading would give a different verdict."""
+        # holds side: 0.95 quantile = -0.07 + 0.95 * 0.103 = 0.02785 < 0.03, but the
+        # 0.975 quantile = -0.07 + 0.975 * 0.103 = 0.030425 >= 0.03 -> not holds
+        arm = {"delta_f1": _lin(-0.07, 0.033), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict({"a": arm}, FAST)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["failed"], ["a.delta_f1"])
+        self.assertAlmostEqual(v["per_arm"]["a"]["delta_f1"]["upper_bound_holds"], 0.030425)
+        self.assertLess(np.quantile(arm["delta_f1"][1], 0.95), 0.03)
+        # refutation side, K = 1, alpha_refute = 0.05/3: the one-sided 0.05/3 quantile
+        # 0.0293 + 0.06/60 = 0.0303 > 0.03 would refute; the two-sided 0.05/6 quantile
+        # 0.0293 + 0.06/120 = 0.0298 does not
+        arm = {"delta_f1": _lin(0.0293, 0.0893), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict({"a": arm}, FAST)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["refuted_by"], [])
+        self.assertAlmostEqual(v["per_arm"]["a"]["delta_f1"]["lower_bound_refute"], 0.0298)
+        self.assertGreater(np.quantile(arm["delta_f1"][1], 0.05 / 3), 0.03)
+
+    def test_latency_per_arm_mapping_uses_minimum(self):
+        arms = {"a": GOOD_ARM, "b": GOOD_ARM}
+        v = S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 99.0}, "jetson_8gb": 150.0})
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["latency.rpi4"])
+        self.assertEqual(v["latency"]["ratios"], {"rpi4": 99.0, "jetson_8gb": 150.0})
+        self.assertEqual(v["latency"]["given"]["rpi4"], {"a": 300.0, "b": 99.0})
+        v = S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 101.0}, "jetson_8gb": {"a": 120.0, "b": 500.0}})
+        self.assertEqual(v["verdict"], S.HOLDS)
+        self.assertEqual(v["latency"]["ratios"], {"rpi4": 101.0, "jetson_8gb": 120.0})
+        with self.assertRaises(ValueError):  # keys must equal the arms
+            S.h1_verdict(arms, {"rpi4": {"a": 300.0}, "jetson_8gb": 150.0})
+        with self.assertRaises(ValueError):
+            S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 200.0, "c": 200.0}, "jetson_8gb": 150.0})
+
+    def test_alpha_refute_k3(self):
+        v = S.h1_verdict({"a": GOOD_ARM, "b": GOOD_ARM, "c": GOOD_ARM}, FAST)
+        self.assertEqual(v["alpha_refute"], 0.05 / 7)
+        self.assertEqual(v["verdict"], S.HOLDS)
+
+    def test_bootstrap_results_and_basic_bounds(self):
+        rng = np.random.default_rng(11)
+        sessions = np.repeat(np.arange(6), 10)
+        configs = np.tile(np.repeat([0, 1], 5), 6)
+        d = S.ClusteredDesign(sessions, configs)
+        x, g = rng.normal(0.0, 0.05, 60), rng.normal(0.0, 0.05, 60)
+        r = S.paired_bootstrap(np.mean, x, g, n_resamples=500, design=d)
+        v = S.h1_verdict({"x": {"delta_f1": r, "delta_brier": r}}, FAST)
+        self.assertAlmostEqual(v["per_arm"]["x"]["delta_f1"]["upper_bound_holds"], r.upper_bound(0.975))
+        self.assertAlmostEqual(v["per_arm"]["x"]["delta_f1"]["lower_bound_refute"], r.lower_bound(1 - 0.05 / 6))
+        self.assertEqual(v["per_arm"]["x"]["delta_f1"]["p_holds"], r.p_less(0.03))
+        vb = S.h1_verdict({"x": {"delta_f1": r, "delta_brier": r}}, FAST, bounds="basic")
+        self.assertAlmostEqual(vb["per_arm"]["x"]["delta_f1"]["upper_bound_holds"], r.basic_upper_bound(0.975))
+        self.assertEqual(vb["per_arm"]["x"]["delta_f1"]["p_holds"], r.p_less(0.03, "recentred"))
+
+    def test_rejects_bad_input(self):
+        with self.assertRaises(ValueError):
+            S.h1_verdict({}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, {"rpi4": 200.0})
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, {"rpi4": 200.0, "jetson_8gb": float("nan")})
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": {"delta_f1": GOOD_ARM["delta_f1"]}}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": {"delta_f1": [0.1, 0.2, 0.3], "delta_brier": GOOD_ARM["delta_brier"]}}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, FAST, bounds="bogus")
+
+
 class TestGate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -637,6 +1024,15 @@ class TestHarness(unittest.TestCase):
                 f.write(json.dumps(r) + "\n")
         return p
 
+    def write_lock(self, candidate_path, digest=None):
+        if digest is None:
+            with open(candidate_path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+        p = os.path.join(self.root, "STUDY.lock")
+        with open(p, "w") as f:
+            f.write(f"real_set_candidates_sha256: {digest}\n")
+        return p
+
     def tier1_dataset(self, family="linear"):
         return [
             rec("s1/c1", "causal", family, scenario="s1"),
@@ -683,6 +1079,43 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         r3 = next(r for r in rows if r["item_id"] == "s2/c3")
         self.assertEqual((r3["scenario"], r3["scenario_seed"], r3["seed"]), ("s2", 1001, 1))
+
+    def test_cli_records_input_identity(self):
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        pr = self.write("p.jsonl", self.preds())
+        out = os.path.join(self.root, "out.json")
+        self.assertEqual(H.main(["--dataset", ds, "--predictions", pr, "--out", out]), 0)
+        with open(out) as f:
+            s = json.load(f)
+        sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()  # noqa: E731
+        ds_abs, pr_abs = str(Path(ds).resolve()), str(Path(pr).resolve())
+        self.assertEqual(s["dataset"], [ds])
+        self.assertEqual(s["dataset_resolved"], [ds_abs])
+        self.assertEqual(s["dataset_sha256"], {ds_abs: sha(ds)})
+        self.assertEqual((s["predictions_resolved"], s["predictions_sha256"]), (pr_abs, sha(pr)))
+        self.assertIs(s["allow_heldout"], False)
+
+    def test_cli_refuses_input_changed_between_hash_and_read(self):
+        # The file changes after the harness hashed it but before it is parsed: the summary would carry the
+        # first hash with metrics from the new bytes. The post-scoring re-check must refuse it.
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        pr = self.write("p.jsonl", self.preds())
+        out = os.path.join(self.root, "changed.json")
+        real_load = H.load_dataset
+
+        def load_after_edit(paths, *args, **kwargs):
+            with open(ds, "a") as f:
+                f.write("\n")  # same records, different bytes
+            return real_load(paths, *args, **kwargs)
+
+        with mock.patch.object(H, "load_dataset", side_effect=load_after_edit):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(H.main(["--dataset", ds, "--predictions", pr, "--out", out]), 2)
+        self.assertIn("changed while being scored", err.getvalue())
+        self.assertFalse(os.path.exists(out))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(H.main(["--dataset", os.path.join(self.root, "missing.jsonl"),
+                                     "--predictions", pr, "--out", out]), 2)  # unreadable input: refused, no traceback
 
     def test_join_on_id_not_candidate_id(self):
         # the same candidate in two scenarios with different labels
@@ -745,7 +1178,18 @@ class TestHarness(unittest.TestCase):
         real = self.write("data/real/candidates.jsonl", self.tier1_dataset())
         with self.assertRaises(H.HeldOutError):
             H.load_dataset([real])
-        H.load_dataset([real], allow_heldout=True)
+        no_hash_lock = os.path.join(self.root, "no-hash.lock")
+        with open(no_hash_lock, "w") as f:
+            f.write("study: test\n")
+        hand_lock = self.write_lock(real)
+        with mock.patch.object(H, "default_study_lock", return_value=no_hash_lock):
+            with self.assertRaisesRegex(H.HeldOutError, "no real_set_candidates_sha256"):
+                H.load_dataset([real], allow_heldout=True)
+            with self.assertRaises(SystemExit) as exc:
+                H.main(["--dataset", real, "--predictions", self.write("p.jsonl", self.preds()),
+                        "--out", os.path.join(self.root, "hand-lock.json"), "--allow-heldout",
+                        "--study-lock", hand_lock])
+            self.assertEqual(exc.exception.code, 2)
         real2 = self.write("data/realset-2027/tier1/x.jsonl", self.tier1_dataset())
         with self.assertRaises(H.HeldOutError):
             H.load_dataset([real2])
@@ -753,6 +1197,299 @@ class TestHarness(unittest.TestCase):
         with self.assertRaises(H.HeldOutError):
             H.load_dataset([tagged])
         H.load_dataset([self.write("data/tier1/y.jsonl", [dict(self.tier1_dataset()[0], source="sim")])])
+        candidate_file = self.write("data/real/candidates.jsonl",
+                                    [dict(r, source="real") for r in self.tier1_dataset()])  # as frozen: tagged real
+        lock = self.write_lock(candidate_file)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            tagged_ds = H.load_dataset([tagged], allow_heldout=True, real_candidates=candidate_file)
+        H.evaluate(tagged_ds, [dict(self.preds()[0], item_id="s1/c1")], allow_heldout=True)  # in the frozen file
+
+    def test_real_guard_hardening(self):
+        # An id or scenario shaped like a real session marks a record real even with every other marker removed.
+        real_by_id = dict(self.tier1_dataset()[0], id="s01-rpi4/c1", scenario="s01-rpi4", family="synthetic")
+        real_by_id.pop("source", None)
+        with self.assertRaises(H.HeldOutError):
+            H.load_dataset([self.write("data/tier1/ids.jsonl", [real_by_id])], allow_heldout=True)
+        # A caller writing _frozen_verified=True cannot unlock scoring; only load_dataset's private marker can.
+        forged = dict(self.tier1_dataset()[0], source="real", _frozen_verified=True)
+        with self.assertRaises(H.HeldOutError):
+            H.score_item(self.preds()[0], forged, None, None, "full")
+        with self.assertRaises(H.HeldOutError):
+            H.evaluate({forged["id"]: forged}, [self.preds()[0]], allow_heldout=True)
+        # After the freeze, a record with the frozen id and labels but another field changed is refused.
+        candidates = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        lock = self.write_lock(candidates)
+        changed = [dict(r) for r in self.tier1_dataset()]
+        changed[2]["from"], changed[2]["to"] = changed[2]["to"], changed[2]["from"]
+        changed_file = self.write("data/real/sessions/s.jsonl", changed)
+        retyped = [dict(r) for r in self.tier1_dataset()]
+        retyped[0]["seed"] = float(retyped[0]["seed"])  # 1000 -> 1000.0: equal in Python, not in JSON
+        retyped_file = self.write("data/real/sessions/t.jsonl", retyped)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            with self.assertRaisesRegex(H.HeldOutError, "differs from the frozen candidates"):
+                H.load_dataset([changed_file], allow_heldout=True, real_candidates=candidates)
+            with self.assertRaisesRegex(H.HeldOutError, "differs from the frozen candidates"):
+                H.load_dataset([retyped_file], allow_heldout=True, real_candidates=candidates)
+            ok = H.load_dataset([candidates], allow_heldout=True)
+        H.score_item(self.preds()[0], ok["s1/c1"], None, None, "full")  # verified by the load: allowed
+
+    def test_real_record_detection_and_frozen_membership(self):
+        base = self.tier1_dataset()
+        marked = [  # each record real by a different marker; the frozen file holds the same records
+            dict(base[0], source="Real"),
+            dict(base[1], family="REAL"),
+            dict(base[2], session="r01-session-a"),
+            dict(base[3], session="s12-session-b"),
+        ]
+        candidates = self.write("data/real/candidates.jsonl", marked)
+        lock = self.write_lock(candidates)
+        tagged = self.write("data/tier1/tagged-real.jsonl", marked)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([tagged], allow_heldout=True, real_candidates=candidates)
+        self.assertTrue(all(rec["_frozen_verified"] for rec in ds.values()))
+
+        unknown = self.write("data/tier1/unknown-real.jsonl", [
+            dict(rec("new/item", "causal", source="real"))
+        ])
+        changed_label = self.write("data/tier1/changed-real.jsonl", [
+            dict(base[0], source="real", label="spurious")
+        ])
+        changed_reverse = self.write("data/tier1/changed-reverse.jsonl", [
+            dict(base[2], source="real", label_reverse="causal")
+        ])
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            with self.assertRaisesRegex(H.HeldOutError, "real record new/item is not in the frozen candidates"):
+                H.load_dataset([unknown], allow_heldout=True, real_candidates=candidates)
+            with self.assertRaisesRegex(H.HeldOutError, "real record s1/c1 label differs"):
+                H.load_dataset([changed_label], allow_heldout=True, real_candidates=candidates)
+            with self.assertRaisesRegex(H.HeldOutError, "real record s2/c3 label differs"):
+                H.load_dataset([changed_reverse], allow_heldout=True, real_candidates=candidates)
+
+    def test_real_library_entry_points_require_verified_records(self):
+        rec_real = rec("s1/c1", "causal", source="real")
+        pred = dict(self.preds()[0], item_id="s1/c1")
+        with self.assertRaisesRegex(H.HeldOutError, "not been verified"):
+            H.score_item(pred, rec_real, None, None, "full")
+        with self.assertRaisesRegex(H.HeldOutError, "not been verified"):
+            H.grounded_reward(pred, rec_real, G.FakeGate())
+        with self.assertRaisesRegex(H.HeldOutError, "not been verified"):
+            H.evaluate({"s1/c1": rec_real}, [pred], allow_heldout=True)
+
+    def test_real_set_requires_matching_frozen_hash(self):
+        real = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        wrong_lock = self.write_lock(real, "0" * 64)
+        refused_out = os.path.join(self.root, "mismatch.json")
+        pr = self.write("p.jsonl", self.preds())
+        with mock.patch.object(H, "default_study_lock", return_value=wrong_lock):
+            with self.assertRaisesRegex(H.HeldOutError, "does not match the frozen hash"):
+                H.load_dataset([real], allow_heldout=True)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(H.main(["--dataset", real, "--predictions", pr, "--out", refused_out,
+                                         "--allow-heldout"]), 2)
+        self.assertFalse(os.path.exists(refused_out))
+
+        lock = self.write_lock(real)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([real], allow_heldout=True)
+        out = os.path.join(self.root, "out.json")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            self.assertEqual(H.main(["--dataset", real, "--predictions", pr, "--out", out,
+                                     "--allow-heldout"]), 0)
+        self.assertTrue(os.path.exists(out))
+        self.assertEqual(set(ds), {r["id"] for r in self.tier1_dataset()})
+
+    def test_real_predictions_require_frozen_candidates_argument(self):
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        real_predictions = self.write("data/real/predictions.jsonl",
+                                      [dict(p, source="real") for p in self.preds()])
+        out = os.path.join(self.root, "refused.json")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(H.main(["--dataset", ds, "--predictions", real_predictions,
+                                     "--out", out, "--allow-heldout"]), 2)
+        self.assertIn("--real-candidates", err.getvalue())
+        self.assertFalse(os.path.exists(out))
+
+        candidates = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        lock = self.write_lock(candidates)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            # real predictions scored against a simulated dataset: refused (they belong to the frozen set)
+            self.assertEqual(H.main(["--dataset", ds, "--predictions", real_predictions,
+                                     "--out", out, "--allow-heldout",
+                                     "--real-candidates", candidates]), 2)
+            self.assertFalse(os.path.exists(out))
+            # against the frozen candidates themselves: allowed
+            self.assertEqual(H.main(["--dataset", candidates, "--predictions", real_predictions,
+                                     "--out", out, "--allow-heldout",
+                                     "--real-candidates", candidates]), 0)
+        self.assertTrue(os.path.exists(out))
+
+        tagged_predictions = self.write("data/tier1/tagged-predictions.jsonl",
+                                        [dict(p, source="real") for p in self.preds()])
+        tagged_out = os.path.join(self.root, "tagged-refused.json")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(H.main(["--dataset", ds, "--predictions", tagged_predictions,
+                                     "--out", tagged_out, "--allow-heldout"]), 2)
+        self.assertIn("--real-candidates", err.getvalue())
+        self.assertFalse(os.path.exists(tagged_out))
+
+    def test_frozen_hash_parses_the_bytes_it_checked(self):
+        candidates = self.write("data/real/candidates.jsonl", self.tier1_dataset())
+        lock = self.write_lock(candidates)
+        original_read = H._read_jsonl_bytes
+
+        def read_then_replace(path):
+            data = original_read(path)
+            changed = [dict(r, label="spurious") if r["id"] == "s1/c1" else r
+                       for r in self.tier1_dataset()]
+            with open(path, "wb") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in changed).encode("utf-8"))
+            return data
+
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            with mock.patch.object(H, "_read_jsonl_bytes", side_effect=read_then_replace) as read:
+                frozen = H._load_frozen_candidates(candidates)
+        read.assert_called_once_with(candidates)
+        self.assertEqual(frozen[0]["label"], "causal")
+
+    def frozen_real(self):
+        """Synthetic frozen candidates tagged real, and a lock pinning them."""
+        cands = [dict(r, source="real") for r in self.tier1_dataset()]
+        path = self.write("data/real/candidates.jsonl", cands)
+        return cands, path, self.write_lock(path)
+
+    @staticmethod
+    def explain_item(anchor, template="subject_count"):
+        """An Explain question as gen/tier2_tasks.explain_tasks builds it, with a synthetic question and truth."""
+        task = {k: anchor[k] for k in T2.ANCHOR_FIELDS if k in anchor}
+        task.update(id=f"{anchor['snapshot_id']}/explain/{template}", anchor_id=anchor["id"], tier=2,
+                    task="explain", registry="explain", template=template, question="how many subjects?",
+                    answer_type="integer", explain_truth=3, explain_tolerance=0, gate_require=[])
+        return task
+
+    def test_real_review_tasks_verified_through_frozen_parent(self):
+        cands, candidates, lock = self.frozen_real()
+        review = T2.review_task(cands[2])
+        ok = self.write("data/real/tier2/val.jsonl", [review])
+        path = os.path.join(self.root, "p.jsonl")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([ok], allow_heldout=True, real_candidates=candidates)
+            self.assertIs(ds[review["id"]]["_frozen_verified"], H._VERIFIED)
+            preds = [{"item_id": review["id"], "model_id": "m", "seed": 1, "source": "real"}]
+            H.guard_real_predictions(path, preds, True, candidates)  # accepted by the same parent
+            self.assertIs(preds[0]["_frozen_verified"], H._VERIFIED)
+
+            refused = {
+                "copied field changed": (dict(review, label="spurious"), "differs from the review task"),
+                "copied field retyped": (dict(review, seed=float(review["seed"])), "differs from the review task"),
+                "parent not frozen": (T2.review_task(rec("s9/c9", "causal", source="real")),
+                                      "tier1_id 's9/c9' is not in the frozen candidates"),
+                "forged tier": (dict(review, tier=1), "differs from the review task"),
+                "bool tier": (dict(review, tier=True), "differs from the review task"),
+                "forged gate_require": (dict(review, gate_require=[]), "differs from the review task"),
+            }
+            for n, (name, (bad, msg)) in enumerate(refused.items()):
+                with self.subTest(name):
+                    bad_path = self.write(f"data/real/tier2/bad-{n}.jsonl", [bad])
+                    with self.assertRaisesRegex(H.HeldOutError, msg):
+                        H.load_dataset([bad_path], allow_heldout=True, real_candidates=candidates)
+            with self.assertRaisesRegex(H.HeldOutError, "not in the frozen candidates"):
+                H.guard_real_predictions(path, [{"item_id": "s9/c9/review", "model_id": "m", "seed": 1,
+                                                 "source": "real"}], True, candidates)
+
+    def test_real_explain_items_refused_until_pinned(self):
+        cands, candidates, lock = self.frozen_real()
+        explain = self.explain_item(cands[0])  # anchored exactly as the generator anchors it
+        variants = {
+            "anchor_id": explain,
+            "explain id only": {k: v for k, v in explain.items() if k not in ("anchor_id", "task")},
+            "task explain only": dict({k: v for k, v in explain.items() if k != "anchor_id"}, id="s1/c1/q"),
+            "with tier1_id too": dict(explain, tier1_id=cands[0]["id"]),
+        }
+        path = os.path.join(self.root, "p.jsonl")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            for n, (name, item) in enumerate(variants.items()):
+                with self.subTest(name):
+                    f = self.write(f"data/real/tier2/explain-{n}.jsonl", [item])
+                    with self.assertRaisesRegex(H.HeldOutError, "Explain items need a STUDY.lock pin"):
+                        H.load_dataset([f], allow_heldout=True, real_candidates=candidates)
+            # its prediction too, although a frozen candidate carries that snapshot
+            pred = {"item_id": explain["id"], "model_id": "m", "seed": 1, "source": "real", "answer": {}}
+            with self.assertRaisesRegex(H.HeldOutError, "Explain items need a STUDY.lock pin"):
+                H.guard_real_predictions(path, [pred], True, candidates)
+            self.assertNotIn("_frozen_verified", pred)
+
+    def test_real_prediction_cannot_retask_its_record(self):
+        cands, candidates, lock = self.frozen_real()
+        review = T2.review_task(cands[0])
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([candidates, self.write("data/real/tier2/r.jsonl", [review])],
+                                allow_heldout=True, real_candidates=candidates)
+            path = os.path.join(self.root, "p.jsonl")
+            # tier 2 on a frozen tier-1 record: would score a gated review of a tier-1 item
+            up = [dict(self.preds()[0], source="real", tier=2)]
+            # tier 1 on a frozen tier-2 review record: would score the forced choice with no gate
+            down = [dict(self.preds()[0], item_id=review["id"], source="real", tier=1)]
+            for preds in (up, down):
+                H.guard_real_predictions(path, preds, True, candidates)
+        for preds, msg in ((up, "has tier 2, but its frozen record is tier 1"),
+                           (down, "has tier 1, but its frozen record is tier 2")):
+            with self.subTest(msg):
+                with self.assertRaisesRegex(H.HeldOutError, msg):
+                    H.evaluate(ds, preds, G.FakeGate(), allow_heldout=True)
+                with mock.patch.object(H, "score_item") as scored:  # refused at the join, before any scoring
+                    with self.assertRaisesRegex(H.HeldOutError, msg):
+                        H.evaluate(ds, preds, G.FakeGate(), allow_heldout=True)
+                scored.assert_not_called()
+                with self.assertRaisesRegex(H.HeldOutError, msg):  # a library caller scoring one item
+                    H.score_item(preds[0], ds[str(preds[0]["item_id"])], G.FakeGate(), None, "full")
+        # agreeing (or absent) tier is scored as before
+        same = [dict(self.preds()[0], source="real", tier=1)]
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), same, True, candidates)
+        H.evaluate({"s1/c1": ds["s1/c1"]}, same, allow_heldout=True)
+
+    def test_evaluate_refuses_unverified_real_prediction(self):
+        ds = H.load_dataset([self.write("data/tier1/val.jsonl", self.tier1_dataset())])  # simulated, verified-free
+        pred = dict(self.preds()[0], source="real")  # marked real, never through guard_real_predictions
+        with self.assertRaisesRegex(H.HeldOutError, "real record s1/c1 has not been verified"):
+            H.evaluate(ds, [pred], allow_heldout=True)
+        s01 = dict(self.preds()[0], item_id="s1/c1", scenario="s01-rpi4")  # real by an id-shaped field only
+        with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
+            H.evaluate(ds, [s01], allow_heldout=True)
+
+    def test_guard_real_predictions_membership_and_labels(self):
+        _, candidates, lock = self.frozen_real()
+        path = os.path.join(self.root, "p.jsonl")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            unknown = [{"item_id": "new/item", "model_id": "m", "seed": 1, "source": "real"}]  # no label
+            with self.assertRaisesRegex(H.HeldOutError, "real record new/item is not in the frozen candidates"):
+                H.guard_real_predictions(path, unknown, True, candidates)
+            self.assertNotIn("_frozen_verified", unknown[0])
+            relabelled = [dict(self.preds()[0], source="real", label="spurious")]
+            with self.assertRaisesRegex(H.HeldOutError, "real record s1/c1 label differs"):
+                H.guard_real_predictions(path, relabelled, True, candidates)
+            reversed_ = [dict(self.preds()[2], source="real", label="causal", label_reverse="causal")]
+            with self.assertRaisesRegex(H.HeldOutError, "real record s2/c3 label differs"):
+                H.guard_real_predictions(path, reversed_, True, candidates)
+            same = [dict(self.preds()[0], source="real", label="causal")]
+            H.guard_real_predictions(path, same, True, candidates)
+            self.assertIs(same[0]["_frozen_verified"], H._VERIFIED)
+
+    def test_lock_with_two_different_hashes_refused(self):
+        _, candidates, lock = self.frozen_real()
+        with open(lock, "a") as f:
+            f.write("real_set_candidates_sha256: " + "0" * 64 + "\n")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            with self.assertRaisesRegex(H.HeldOutError, "ambiguous real_set_candidates_sha256"):
+                H.load_dataset([candidates], allow_heldout=True)
+        # the same hash twice is not ambiguous
+        _, candidates, lock = self.frozen_real()
+        with open(lock) as f:
+            line = f.read()
+        with open(lock, "a") as f:
+            f.write(line)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            H.load_dataset([candidates], allow_heldout=True)
 
     def test_join_errors(self):
         ds = H.load_dataset([self.write("data/tier1/val.jsonl", self.tier1_dataset())])

@@ -25,6 +25,19 @@ ladder-study/.venv/bin/pip install -r ladder-study/requirements.txt
    are refused, along with paths rejected by the harness's `real*` guard.
    `--analysis-run` requires
    `--selected-configs <json>` to document configurations selected using validation.
+   Before logging to MLflow, the harness summary is bound to the manifest by
+   content: its `dataset_sha256` map (resolved path to SHA-256 of the bytes the
+   harness scored) must equal the manifest's datasets exactly, and its
+   `predictions_resolved`/`predictions_sha256` must match the predictions file
+   being logged; a summary without these hashes, or without a boolean
+   `allow_heldout`, is refused (rerun the harness). A summary that records
+   `allow_heldout: true` or scored a held-out path is refused unless the manifest
+   is an analysis run with non-empty selected configs. A refused run leaves
+   `manifest.json` in the run directory but creates no MLflow run. The hashes
+   catch a summary from other data or a different working directory by accident;
+   they do not authenticate the summary — someone who edits it by hand to copy the
+   manifest's paths and hashes is not detected (the run manifests and git history
+   are the audit trail).
 
 ## Example
 
