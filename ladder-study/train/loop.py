@@ -1,0 +1,404 @@
+"""The trainer loop every Stage-1 technique shares (plan Tasks 1.5–1.8).
+
+One run: ``config`` (already loaded, so a val/test path was refused before any model
+work) → output directory claimed → ``seed_everything`` → tokenizer, conversations
+encoded → model (the pinned student, ``from_pretrained(repo, revision=<40-hex>)``; an
+injected model and tokenizer in tests) → LoRA (``peft``, r / alpha from the config) →
+``budget.run_steps`` drives every optimizer step under ``GpuBudget.from_config``, so the
+matched cap stops the run → adapter saved → ``manifest.write_run_manifest``. A run
+that raises still writes a ``failed`` manifest (GPU time spent is GPU time spent) and
+re-raises.
+
+A technique plugs in through ``make_step(model, tokenizer, data, cfg) -> step_fn``:
+``step_fn(step)`` performs exactly one optimizer step and returns its loss.
+``supervised_step`` is that factory for SFT and distillation (next-token loss on the
+target tokens only); DPO and GRPO (slice b2) bring their own and reuse the rest.
+
+Encoding (``encode_turns``). A ``Conversation`` is a chat (system, user, assistant, tool
+… messages, optionally the tool schemas offered) rendered with the tokenizer's own chat
+template, as the served model renders it. Each assistant message ``k`` is one training
+example, built as inference sees it: the context is the template's rendering of
+``messages[:k]`` with the generation prompt (thinking on or off per ``template_kwargs``),
+earlier assistant turns without their reasoning (``pilot/tier2_llm.py`` never sends it
+back), all ``-100``; the target is what rendering ``messages[:k+1]`` -- turn ``k`` as the final
+message -- adds after that context (the turn's tokens and its end of turn). Qwen3's
+template renders the final assistant turn with a ``<think>…</think>`` block (empty
+without reasoning) but an earlier turn without reasoning bare, so one sequence for the
+whole chat cannot match what inference renders for every turn; one example per turn
+does. The encoding is refused (``ChatTemplateError``) when a turn's rendering does not
+extend its context, or when tokenizing context and target apart does not give the
+tokens of the whole text -- so a span boundary inside a token fails loudly instead of
+training on mislabelled tokens. ``encode`` is the one example of a single-turn (tier-1)
+conversation. ``run`` encodes the data once (``preflight_encode``) before the out dir is
+claimed and before any model is loaded, so a template refusal costs no model work. No
+truncation: a sequence is trained whole.
+
+Fixed here because the plan does not fix them (each recorded in the manifest's
+config or noted in the README): LoRA on every linear layer (``all-linear``), dropout 0;
+AdamW at the config's ``lr``, constant schedule; batches drawn in seeded epochs; one
+device (``n_gpus`` > 1 is refused, there is no data-parallel launcher yet).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Optional, Sequence
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from budget import GpuBudget, run_steps  # noqa: E402
+from config import TrainConfig, seed_everything  # noqa: E402
+import manifest as MF  # noqa: E402
+
+try:
+    import torch  # type: ignore[import-not-found]
+except ImportError:  # the framework-free modules and their tests run without torch
+    torch = None
+
+IGNORE_INDEX = -100
+ADAPTER_DIR = "adapter"
+TRAIN_LOG = "train_log.jsonl"
+LORA_TARGETS = "all-linear"
+LORA_DROPOUT = 0.0
+
+
+class ChatTemplateError(ValueError):
+    """A conversation the tokenizer's chat template cannot be trained on safely."""
+
+
+def require_torch() -> None:
+    if torch is None:
+        raise ImportError("training needs torch, transformers and peft: install ladder-study/requirements-train.txt "
+                          "into ladder-study/.venv-train (see train/README.md)")
+
+
+# --- data ----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Conversation:
+    """One training chat. ``template_kwargs`` go to ``apply_chat_template`` (e.g.
+    ``enable_thinking``); ``tools`` are the tool schemas the episode offered."""
+    item_id: str
+    messages: tuple
+    tools: Optional[tuple] = None
+    template_kwargs: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.item_id, str) or not self.item_id:
+            raise ValueError("item_id must be a non-empty string")
+        if not self.messages or not any(m.get("role") == "assistant" for m in self.messages):
+            raise ValueError(f"{self.item_id}: a training conversation needs an assistant message")
+        if self.messages[0].get("role") == "assistant":
+            raise ValueError(f"{self.item_id}: a conversation cannot open with the assistant")
+
+
+@dataclass(frozen=True)
+class Example:
+    item_id: str
+    input_ids: tuple
+    labels: tuple
+
+    @property
+    def n_target(self) -> int:
+        return sum(1 for x in self.labels if x != IGNORE_INDEX)
+
+
+def _render(tokenizer, messages, conv: Conversation, gen: bool) -> str:
+    return tokenizer.apply_chat_template(list(messages), tools=list(conv.tools) if conv.tools else None,
+                                         tokenize=False, add_generation_prompt=gen, **conv.template_kwargs)
+
+
+def _ids(tokenizer, text: str) -> list:
+    return list(tokenizer(text, add_special_tokens=False)["input_ids"]) if text else []
+
+
+REASONING_KEYS = ("reasoning_content", "reasoning")
+
+
+def _without_reasoning(m: dict) -> dict:
+    """An earlier assistant turn as the served loop sends it back: without its reasoning
+    (``pilot/tier2_llm.run_episode`` appends only content and tool calls)."""
+    if m.get("role") != "assistant":
+        return m
+    return {k: v for k, v in m.items() if k not in REASONING_KEYS}
+
+
+def encode_turns(tokenizer, conv: Conversation) -> tuple:
+    """One ``Example`` per assistant message, in order; see the module docstring.
+
+    For assistant message ``k`` the context is the chat template's rendering of
+    ``messages[:k]`` with the generation prompt -- exactly what the served model is given
+    when it generates that turn (thinking on or off as ``conv.template_kwargs`` say) -- and
+    the target is what the rendering of ``messages[:k+1]``, turn ``k`` as the final message,
+    adds after that context. Earlier assistant turns are rendered without their reasoning
+    (``reasoning_content`` / ``reasoning``), as the served loop sends them back; turn ``k``
+    keeps its own reasoning, which is part of its target. Refused (``ChatTemplateError``) when that rendering does not
+    extend the context, when tokenizing context and target apart differs from tokenizing
+    them whole, or when a turn has no target tokens."""
+    msgs = list(conv.messages)
+    out = []
+    for k, m in enumerate(msgs):
+        if m.get("role") != "assistant":
+            continue
+        before = [_without_reasoning(x) for x in msgs[:k]]  # inference never sends reasoning back
+        context = _render(tokenizer, before, conv, gen=True)
+        whole = _render(tokenizer, before + [m], conv, gen=False)
+        if not whole.startswith(context):
+            raise ChatTemplateError(f"{conv.item_id}: message {k}: the chat template does not render the turn as an "
+                                    "extension of its generation prompt (the context the model sees at inference)")
+        c_ids, t_ids = _ids(tokenizer, context), _ids(tokenizer, whole[len(context):])
+        if c_ids + t_ids != _ids(tokenizer, whole):
+            raise ChatTemplateError(f"{conv.item_id}: message {k}: tokenizing the context and the turn apart differs "
+                                    "from tokenizing them whole (a span boundary falls inside a token)")
+        if not t_ids:
+            raise ChatTemplateError(f"{conv.item_id}: message {k}: no target tokens")
+        out.append(Example(conv.item_id, tuple(c_ids + t_ids), tuple([IGNORE_INDEX] * len(c_ids) + t_ids)))
+    if not out:
+        raise ChatTemplateError(f"{conv.item_id}: no target tokens")
+    return tuple(out)
+
+
+def encode(tokenizer, conv: Conversation) -> Example:
+    """The one ``Example`` of a conversation with a single assistant turn (tier 1); a
+    multi-turn conversation is refused here -- use ``encode_turns``."""
+    exs = encode_turns(tokenizer, conv)
+    if len(exs) != 1:
+        raise ChatTemplateError(f"{conv.item_id}: {len(exs)} assistant turns encode to {len(exs)} examples; "
+                                "use encode_turns")
+    return exs[0]
+
+
+def encode_all(tokenizer, data: Sequence[Conversation]) -> list:
+    """Every conversation's examples (``encode_turns``), flattened in order."""
+    return [ex for c in data for ex in encode_turns(tokenizer, c)]
+
+
+def preflight_encode(tokenizer, data: Sequence) -> Optional[int]:
+    """Encode every ``Conversation`` in ``data`` -- directly, or as a preference pair's
+    ``chosen`` / ``rejected`` -- so a chat-template refusal happens before the out dir is
+    claimed and before any model is loaded. Items of other kinds are left to ``make_step``.
+    Returns the number of per-turn examples (both sides of a pair counted), or None when
+    no item holds a ``Conversation`` (e.g. GRPO prompts)."""
+    n, seen = 0, False
+    for x in data:
+        for c in (x,) if isinstance(x, Conversation) else (getattr(x, "chosen", None), getattr(x, "rejected", None)):
+            if isinstance(c, Conversation):
+                n += len(encode_turns(tokenizer, c))
+                seen = True
+    return n if seen else None
+
+
+def load_tokenizer(cfg: TrainConfig):
+    """The pinned student's tokenizer alone (``repo@revision`` from STUDY.lock)."""
+    require_torch()
+    from transformers import AutoTokenizer
+    pin = cfg.student_pin
+    return AutoTokenizer.from_pretrained(pin.repo, revision=pin.revision)
+
+
+def hash_read(path: str | os.PathLike) -> tuple[bytes, str]:
+    """The file's bytes and their sha256, read once: parse the bytes returned, record
+    the hash returned, so the manifest names exactly what was trained on."""
+    raw = Path(path).read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+hash_key = MF.dataset_key  # how read_hashes is keyed: the resolved path, as track records datasets
+
+
+def batch_order(n: int, batch: int, seed: int):
+    """Endless index batches: each epoch a permutation fixed by (seed, epoch); a batch
+    may span an epoch boundary. Deterministic for a seed."""
+    if n < 1:
+        raise ValueError("no training examples")
+    buf: list[int] = []
+    epoch = 0
+    while True:
+        while len(buf) < batch:
+            perm = list(range(n))
+            random.Random(f"train-order:{seed}:{epoch}").shuffle(perm)
+            buf += perm
+            epoch += 1
+        yield buf[:batch]
+        buf = buf[batch:]
+
+
+def collate(examples: Sequence[Example], pad_id: int) -> dict:
+    require_torch()
+    width = max(len(e.input_ids) for e in examples)
+    ids, labels, mask = [], [], []
+    for e in examples:
+        pad = width - len(e.input_ids)
+        ids.append(list(e.input_ids) + [pad_id] * pad)
+        labels.append(list(e.labels) + [IGNORE_INDEX] * pad)
+        mask.append([1] * len(e.input_ids) + [0] * pad)
+    return {"input_ids": torch.tensor(ids), "labels": torch.tensor(labels), "attention_mask": torch.tensor(mask)}
+
+
+def supervised_step(model, tokenizer, data: Sequence[Conversation], cfg: TrainConfig) -> Callable[[int], float]:
+    """SFT / distillation: one AdamW step per batch of examples (one per assistant turn,
+    ``encode_all``), loss on target tokens only (the model's mean over labels != -100)."""
+    require_torch()
+    examples = encode_all(tokenizer, data)
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    if pad_id is None:
+        raise ValueError("tokenizer has neither a pad nor an eos token")
+    order = batch_order(len(examples), cfg.batch, cfg.seed)
+    params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=cfg.lr)
+    device = next(model.parameters()).device
+
+    def step(n: int) -> float:
+        batch = collate([examples[i] for i in next(order)], pad_id)
+        batch = {k: v.to(device) for k, v in batch.items()}
+        model.train()
+        loss = model(**batch).loss
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"step {n}: non-finite loss {loss.item()}")
+        loss.backward()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        return float(loss.detach())
+
+    return step
+
+
+# --- model -----------------------------------------------------------------------------
+
+def load_student(cfg: TrainConfig):
+    """The pinned student and its tokenizer, exactly ``repo@revision`` from STUDY.lock."""
+    require_torch()
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    pin = cfg.student_pin
+    tok = AutoTokenizer.from_pretrained(pin.repo, revision=pin.revision)
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(pin.repo, revision=pin.revision, dtype=dtype)
+    if torch.cuda.is_available():
+        model = model.to("cuda")
+    return model, tok
+
+
+def add_lora(model, cfg: TrainConfig):
+    require_torch()
+    import peft
+    lc = peft.LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=LORA_DROPOUT,
+                         target_modules=LORA_TARGETS, task_type="CAUSAL_LM")
+    return peft.get_peft_model(model, lc)
+
+
+# --- the run ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RunResult:
+    steps: int
+    stopped_by: str
+    losses: tuple
+    out_dir: Path
+    manifest_path: Path
+
+
+def default_run_id(cfg: TrainConfig) -> str:
+    tag = f"-{cfg.distill_variant}" if cfg.distill_variant else ""
+    return f"{cfg.technique}{tag}-tier{cfg.tier}-{cfg.student}-seed{cfg.seed}"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
+        make_step: Callable = supervised_step, model=None, tokenizer=None,
+        clock: Callable[[], float] = time.monotonic, run_id: Optional[str] = None,
+        prompt_text: Optional[str] = None, teacher_version_id: Optional[str] = None,
+        repo_dir: Optional[str | os.PathLike] = None, data_report: Optional[dict] = None,
+        read_hashes: dict) -> RunResult:
+    """Train one arm. ``data`` is what ``make_step`` consumes (conversations for
+    ``supervised_step``). ``model`` and ``tokenizer`` are injected together or not at
+    all (then the pinned student is loaded). ``out_dir`` must not hold a run already.
+    ``data_report`` (what was kept or dropped building ``data``) goes into the manifest.
+    The manifest's ``training`` records ``n_data_items`` (``len(data)``: conversations, DPO
+    pairs, GRPO prompts), ``n_turn_examples`` (``preflight_encode``'s count, null for data
+    that are not conversations) and ``n_examples``, the older name of ``n_data_items``,
+    kept for readers of earlier manifests.
+    ``read_hashes`` maps every dataset file (train data, teacher traces) to the sha256 of
+    the bytes that were parsed into ``data`` (``hash_read``); the manifest records those
+    and flags any file whose bytes changed since (``manifest.build_manifest``).
+
+    The budget clock starts here, before the student is loaded, wrapped and the data
+    encoded: GPU-hours are wall time while the run holds its GPUs, busy or not, so setup
+    counts against the cap (a setup that already passes it leaves zero steps, recorded as
+    an overrun)."""
+    require_torch()
+    if (model is None) != (tokenizer is None):
+        raise ValueError("inject model and tokenizer together, or neither")
+    if cfg.n_gpus != 1:
+        raise ValueError(f"n_gpus={cfg.n_gpus}: this loop trains on one device; a multi-GPU launcher is not built")
+    if not data:
+        raise ValueError("no training data")
+    MF.check_read_hashes(cfg, read_hashes)  # before the out dir, the clock and any model work
+    # a template refusal before any model work; the per-turn example count goes to the manifest
+    n_turn_examples = preflight_encode(tokenizer if tokenizer is not None else load_tokenizer(cfg), data)
+    out = Path(out_dir)
+    if (out / MF.MANIFEST_NAME).exists() or (out / ADAPTER_DIR).exists():
+        raise FileExistsError(f"{out} holds a run already; a run is never overwritten")
+    out.mkdir(parents=True, exist_ok=True)
+    run_id = run_id or default_run_id(cfg)
+    started = _now_iso()
+    budget = GpuBudget.from_config(cfg, clock=clock)
+    budget.start()
+    seed_everything(cfg.seed)
+    losses: list[float] = []
+    status, stopped_by = "failed", "error"
+    error: Optional[BaseException] = None
+    try:
+        if model is None:
+            model, tokenizer = load_student(cfg)
+        model = add_lora(model, cfg)
+        step_fn = make_step(model, tokenizer, data, cfg)
+        with open(out / TRAIN_LOG, "w", encoding="utf-8") as log:
+            def logged(n: int) -> None:
+                loss = step_fn(n)
+                if not isinstance(loss, float) or not math.isfinite(loss):
+                    raise FloatingPointError(f"step {n}: loss {loss!r}")
+                losses.append(loss)
+                log.write(json.dumps({"step": n, "loss": loss}) + "\n")
+                log.flush()
+            done, stopped_by = run_steps(logged, budget, cfg.max_steps)
+        if done != len(losses):
+            raise RuntimeError(f"run_steps counted {done} steps, {len(losses)} were logged")
+        model.save_pretrained(out / ADAPTER_DIR)
+        status = "finished"
+    except BaseException as e:
+        error = e
+        raise
+    finally:
+        steps = len(losses)  # steps completed, as train_log.jsonl lists them, whether or not the run failed
+        try:
+            budget.charge()
+            kw = {} if repo_dir is None else {"repo_dir": repo_dir}
+            m = MF.build_manifest(cfg, run_id=run_id, budget=budget, started_at=started, ended_at=_now_iso(),
+                                  status=status, prompt_text=prompt_text, teacher_version_id=teacher_version_id,
+                                  read_hashes=read_hashes, **kw)
+            m["training"] = {"steps": steps, "stopped_by": stopped_by,
+                             "final_loss": losses[-1] if losses else None, "lora_targets": LORA_TARGETS,
+                             "lora_dropout": LORA_DROPOUT, "optimizer": "AdamW", "lr_schedule": "constant",
+                             "n_examples": len(data), "n_data_items": len(data),
+                             "n_turn_examples": n_turn_examples}
+            if data_report is not None:
+                m["data"] = data_report
+            path = MF.write_run_manifest(out, m)
+        except Exception as merr:
+            if error is None:
+                raise
+            # The run's own error propagates; the manifest's failure rides along as a note.
+            error.add_note(f"the failed-run manifest could not be written: {merr!r}")
+    return RunResult(steps, stopped_by, tuple(losses), out, path)

@@ -6,7 +6,7 @@ Code for a comparative study of small models for di-agent's review ladder: tier 
 |---|---|
 | `gen/` | scenario families, the train/val/test split, tier-2 task sets |
 | `eval/` | the evaluation harness: metrics, bootstraps, the grounding gate (calls `labelgen gate`) |
-| `train/` | the shared Stage-1 training code: the pre-registered RL reward, GPU-hour cap, configs and seeds, run manifests, RL sample dumps |
+| `train/` | the Stage-1 training code: the pre-registered RL reward, GPU-hour cap, configs and seeds, run manifests, RL sample dumps, and the LoRA trainers (SFT, distillation; torch in `requirements-train.txt`, venv `.venv-train`) |
 | `realset/` | the real held-out set: session plan, collection, validity gate, labels, power model |
 | `pilot/` | the out-of-the-box pilot that informed the pre-registration |
 | `track/` | per-run manifests and a local MLflow mirror |
