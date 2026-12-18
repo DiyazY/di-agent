@@ -415,4 +415,4 @@ python3 ladder-study/gen/split.py --in <labelgen out> --out ladder-study/data/sp
 python3 -m unittest discover ladder-study/gen
 ```
 
-`ladder-study/data/` is generated and git-ignored.
+`ladder-study/data/` is generated and git-ignored, except its dataset card `data/CARD.md`.
