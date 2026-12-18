@@ -24,6 +24,8 @@ temperature), ``grpo_kl_coef`` (the KL coefficient to the frozen SFT reference) 
 plan does not fix, and other techniques may not name them. ``sample.py`` reads a DPO
 config whose ``preference_samples`` names the file it is about to write
 (``load_config(..., sampling=True)``: same path rules, but the file must not exist yet).
+Every config may set ``device`` (``DEVICES``: ``auto`` by default = CUDA if available, else
+CPU, never ``mps``; ``resolve_device`` refuses an explicit device this machine lacks).
 
 A config is a JSON object with exactly the keys of ``TrainConfig``; unknown and
 duplicate keys are errors, so a typo cannot silently fall back to a default.
@@ -59,6 +61,9 @@ DPO_BETA_DEFAULT = 0.1  # not fixed by the plan: the common default of the DPO p
 # distribution), KL coefficient 0.04 (DeepSeekMath's GRPO), at most 1024 new tokens per turn.
 GRPO_DEFAULTS = {"grpo_group_size": 8, "grpo_temperature": 1.0, "grpo_kl_coef": 0.04, "max_new_tokens": 1024}
 TIERS = (1, 2)
+# The torch device a run trains on (``device`` config key). ``auto`` = CUDA when available,
+# else CPU -- never Apple ``mps``, which must be asked for, so the default reads as before.
+DEVICES = ("auto", "cuda", "mps", "cpu")
 STUDENT_KEYS = ("student_0_6b", "student_1_7b", "student_4b", "student_8b")
 TRAIN_FILE = "train.jsonl"
 TRAIN_DIRS = ("tier1", "tier2")  # gen/split.py and gen/tier2_tasks.py output directories
@@ -75,6 +80,10 @@ def _heldout_dir(p: Path) -> str | None:
 
 class ConfigError(ValueError):
     """A training config that is malformed or points at data training must not see."""
+
+
+class DeviceError(ConfigError):
+    """A ``device`` that is not one of ``DEVICES`` or not available on this machine."""
 
 
 # --- STUDY.lock -------------------------------------------------------------------
@@ -244,6 +253,8 @@ class TrainConfig:
     grpo_temperature: float | None = None
     grpo_kl_coef: float | None = None
     max_new_tokens: int | None = None
+    # The torch device (``DEVICES``; ``resolve_device``): every technique, default auto.
+    device: str = "auto"
     # Resolved from STUDY.lock, not read from the file.
     student_pin: Student = field(default=None, compare=False)  # type: ignore[assignment]
 
@@ -335,6 +346,9 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK, *, samplin
         grpo["max_new_tokens"] = _int(grpo["max_new_tokens"], "max_new_tokens", 1)
     elif any(v is not None for v in grpo.values()):
         raise ConfigError(f"{sorted(GRPO_DEFAULTS)} belong to grpo configs, not {raw['technique']}")
+    device = raw.get("device", "auto")
+    if not isinstance(device, str) or device not in DEVICES:
+        raise DeviceError(f"device must be one of {DEVICES}, got {device!r}")
     cap = _pos(raw["cap_gpu_hours"], "cap_gpu_hours")
     if warm >= cap:
         raise ConfigError(f"warm start ({warm} GPU-h) leaves nothing of the cap ({cap} GPU-h)")
@@ -348,7 +362,7 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK, *, samplin
         sample_dump_every=_int(raw.get("sample_dump_every", 50), "sample_dump_every", 1),
         sample_dump_n=_int(raw.get("sample_dump_n", 20), "sample_dump_n", 1),
         distill_variant=variant, teacher_traces=traces,
-        warm_start_adapter=adapter, preference_samples=samples, dpo_beta=beta, **grpo,
+        warm_start_adapter=adapter, preference_samples=samples, dpo_beta=beta, **grpo, device=device,
         student_pin=resolve_student(raw["student"], lock_path),
     )
 
@@ -371,11 +385,53 @@ def load_config(path: str | os.PathLike, lock_path: str | os.PathLike = STUDY_LO
     return make_config(raw, lock_path, sampling=sampling)
 
 
+# --- device ----------------------------------------------------------------------------
+
+def _import_torch():
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return torch
+
+
+def _mps_available(torch) -> bool:
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    return bool(mps is not None and mps.is_available())
+
+
+def resolve_device(requested: str, torch=None) -> str:
+    """The device a run with ``device=requested`` trains on: ``cuda``, ``mps`` or ``cpu``.
+    ``auto`` is CUDA when available, else CPU -- never ``mps`` (it must be asked for). An
+    explicit device that is not available is refused (``DeviceError``), as is an unknown
+    value; without torch only ``auto`` (→ cpu) and ``cpu`` resolve. ``torch`` is injectable
+    for tests."""
+    if not isinstance(requested, str) or requested not in DEVICES:
+        raise DeviceError(f"device must be one of {DEVICES}, got {requested!r}")
+    torch = torch if torch is not None else _import_torch()
+    cuda = bool(torch is not None and torch.cuda.is_available())
+    if requested == "auto":
+        return "cuda" if cuda else "cpu"
+    if requested == "cuda" and not cuda:
+        raise DeviceError("device 'cuda' requested, but CUDA is not available on this machine"
+                          + ("" if torch is not None else " (torch is not installed)"))
+    if requested == "mps" and not (torch is not None and _mps_available(torch)):
+        raise DeviceError("device 'mps' requested, but Apple MPS is not available on this machine"
+                          + ("" if torch is not None else " (torch is not installed)"))
+    return requested
+
+
+def device_class(resolved: str | None) -> str:
+    """What a warm start must share: ``mps`` or ``cuda-or-cpu`` (a manifest without a
+    ``device`` record, written before the key existed, is ``cuda-or-cpu``)."""
+    return "mps" if resolved == "mps" else "cuda-or-cpu"
+
+
 # --- seeds ---------------------------------------------------------------------------
 
 def seed_everything(seed: int) -> None:
-    """Seed ``random``, numpy's global generator and, when installed, torch (CPU and
-    every CUDA device). ``PYTHONHASHSEED`` must be set before the interpreter starts
+    """Seed ``random``, numpy's global generator and, when installed, torch (CPU, every
+    CUDA device and, when available, Apple MPS). ``PYTHONHASHSEED`` must be set before the interpreter starts
     and is not touched here."""
     _int(seed, "seed", 0)
     random.seed(seed)
@@ -387,3 +443,5 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    if _mps_available(torch):
+        torch.mps.manual_seed(seed)

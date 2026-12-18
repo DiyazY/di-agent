@@ -165,9 +165,11 @@ class Tier2Fixture(unittest.TestCase):
     def base(self):
         return tiny(self.texts())  # the same random base and tokenizer every call
 
-    def sft_run(self, gpu_hours=0.25, real_adapter=True, **kw):
+    def sft_run(self, gpu_hours=0.25, real_adapter=True, device=None, **kw):
         """A finished tier-2 SFT run (tier-2 SFT is not built, D-19): a real LoRA adapter on the tiny
-        base with random lora_B (so the SFT policy is not the base), and its manifest."""
+        base with random lora_B (so the SFT policy is not the base), and its manifest. ``device``
+        (a resolved device) adds the manifest's ``device`` record; without it the manifest is
+        one written before the key existed."""
         self.n += 1
         run = self.root / f"sft-run-{self.n}"
         cfg = C.make_config(self.raw(**kw))
@@ -195,6 +197,8 @@ class Tier2Fixture(unittest.TestCase):
                               read_hashes={L.hash_key(data): hashlib.sha256(Path(data).read_bytes()).hexdigest()})
         m["training"] = {"adapter_sha256": L.adapter_sha256(run / L.ADAPTER_DIR)}
         m["run_dir"] = str(run.resolve())
+        if device is not None:
+            m["device"] = L.device_record(cfg.device, device, "float32")
         MF.write_run_manifest(run, m)
         return run, m
 
@@ -565,20 +569,24 @@ class TestTier2Episode(Tier2Fixture):
             RO.verify_labelgen(info, ["review"])
 
     def test_logprobs_at_the_sampling_temperature(self):
-        model, tok = self.base()
-        ctx = RO.context_ids(tok, [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}])
-        for T in (0.5, 1.0, 1.7):
-            pol = RO.HfPolicy(model, tok, T, 8)
-            gen, text = pol.generate(ctx, 5)
-            turn = RO._turn(pol, ctx, gen, text)
-            self.assertEqual(len(turn.gen_logprobs), len(gen))
-            import torch
-            got = GR.turn_logprobs(model, turn, T).detach()
-            with self.subTest(T=T):
-                self.assertTrue(torch.allclose(got, torch.tensor(turn.gen_logprobs), atol=1e-5), (got, turn.gen_logprobs))
-                if T != 1.0:  # the T = 1 log-probabilities are not the sampling ones
-                    self.assertFalse(torch.allclose(GR.turn_logprobs(model, turn).detach(),
-                                                    torch.tensor(turn.gen_logprobs), atol=1e-5))
+        import torch
+        devices = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else [])
+        for dev in devices:
+            model, tok = self.base()
+            model = model.to(dev)
+            ctx = RO.context_ids(tok, [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}])
+            for T in (0.5, 1.0, 1.7):
+                pol = RO.HfPolicy(model, tok, T, 8)
+                gen, text = pol.generate(ctx, 5)
+                turn = RO._turn(pol, ctx, gen, text)
+                self.assertEqual(len(turn.gen_logprobs), len(gen))
+                got = GR.turn_logprobs(model, turn, T).detach().cpu()  # compared on the CPU, whatever the device
+                with self.subTest(device=dev, T=T):
+                    self.assertTrue(torch.allclose(got, torch.tensor(turn.gen_logprobs), atol=1e-5),
+                                    (got, turn.gen_logprobs))
+                    if T != 1.0:  # the T = 1 log-probabilities are not the sampling ones
+                        self.assertFalse(torch.allclose(GR.turn_logprobs(model, turn).detach().cpu(),
+                                                        torch.tensor(turn.gen_logprobs), atol=1e-5))
 
     def test_held_out_snapshots_refused_at_the_prompt(self):
         held = self.root / "data" / "test" / "snapshots"

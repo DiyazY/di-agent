@@ -53,6 +53,10 @@ and executed is the same one.
 Defaults the plan does not fix (unregistered; recorded in the sampling record): K = 4
 samples per prompt, temperature 1.0 (the policy's own distribution, no top-k / top-p), at
 most 16 new tokens per turn at tier 1 (the decider reads one letter) and 1024 at tier 2.
+
+Device: the config's ``device`` (``config.resolve_device``, before the ledger or any model
+work), the model placed there; the record's ``device`` block is the loop manifest's, and
+the warm start must share the device class (``loop.check_warm_start``).
 """
 
 from __future__ import annotations
@@ -73,7 +77,8 @@ import gate as G  # noqa: E402
 import loop as L  # noqa: E402
 import sft  # noqa: E402
 from budget import GpuBudget, run_steps  # noqa: E402
-from config import ConfigError, TrainConfig, check_input_path, load_config, seed_everything  # noqa: E402
+from config import (ConfigError, TrainConfig, check_input_path, load_config, resolve_device,  # noqa: E402
+                    seed_everything)
 
 SAMPLES_PER_PROMPT = 4
 TEMPERATURE = 1.0
@@ -119,6 +124,7 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
         raise ValueError("inject model and tokenizer together, or neither")
     if cfg.n_gpus != 1:
         raise ValueError(f"n_gpus={cfg.n_gpus}: sampling runs on one device")
+    device = resolve_device(cfg.device)  # an unavailable or unknown device: refused before any model work
     out = Path(cfg.preference_samples)
     side = D.sampling_record_path(out)
     if out.exists() or side.exists():
@@ -129,7 +135,7 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
         check_input_path(snapshots, "the snapshots directory", is_dir=True)
     hashes: dict = {}
     recs = sft.read_records(cfg, hashes)
-    warm = L.check_warm_start(cfg, hashes)
+    warm = L.check_warm_start(cfg, hashes, device)
     record = {"status": "failed", "seed": cfg.seed, "tier": cfg.tier, "samples_per_prompt": samples_per_prompt,
               "temperature": float(temperature), "max_new_tokens": max_new_tokens, "thinking": False,
               "warm_start": warm.record(), "student": cfg.student, "student_checkpoint_id": cfg.student_pin.repo,
@@ -137,7 +143,9 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
               "train_data": {k: hashes[k] for k in sorted(hashes)}, "n_gpus": cfg.n_gpus,
               "cap_gpu_hours": cfg.cap_gpu_hours, "warm_start_gpu_hours": cfg.warm_start_gpu_hours,
               "generation": "pure temperature sampling, seeded per (seed, item, question, draw, turn)",
-              "gate_pinned": None}
+              "gate_pinned": None, "device": L.device_record(cfg.device, device, None)}
+    if device == "mps":
+        record["budget_note"] = L.MPS_BUDGET_NOTE
     lg = None
     if cfg.tier == 1:
         units = [(rec, q, f"{rec['id']}#{q}") for rec, q in RO.tier1_units(recs)]
@@ -166,7 +174,13 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
     body = None
     try:
         if model is None:
-            model, tokenizer = L.load_student(cfg)
+            model, tokenizer = L.load_student(cfg, device)
+        else:  # under auto the class is cuda-or-cpu either way (an injected mps model is refused here)
+            device = L.injected_device(cfg, model, device)
+            record["device"]["resolved"] = device
+            if cfg.device != "auto":
+                model = L.place(model, device)
+        record["device"]["dtype"] = L.base_dtype(model)
         model, adapter_hash = load_adapter(model, warm)
         policy = RO.HfPolicy(model, tokenizer, temperature, max_new_tokens)
 
@@ -258,7 +272,8 @@ def main(argv=None, **inject) -> int:
             ap.error("--record-lost-attempt needs --gpu-hours")
         cfg = load_config(a.config, sampling=not Path(json.loads(Path(a.config).read_text())
                                                       .get("preference_samples") or "").exists())
-        warm = L.check_warm_start(cfg)
+        # bookkeeping, not model work: the class check uses the config's device without requiring it here
+        warm = L.check_warm_start(cfg, device=cfg.device if cfg.device != "auto" else None)
         D.record_lost_attempt(cfg, warm.adapter_sha256, a.record_lost_attempt, a.gpu_hours)
         print(f"recorded attempt {a.record_lost_attempt}: failed, {a.gpu_hours} GPU-h charged to the DPO arm")
         return 0

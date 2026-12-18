@@ -51,7 +51,10 @@ truncation: a sequence is trained whole.
 Fixed here because the plan does not fix them (each recorded in the manifest's
 config or noted in the README): LoRA on every linear layer (``all-linear``), dropout 0;
 AdamW at the config's ``lr``, constant schedule; batches drawn in seeded epochs; one
-device (``n_gpus`` > 1 is refused, there is no data-parallel launcher yet).
+device (``n_gpus`` > 1 is refused, there is no data-parallel launcher yet). The device is
+the config's ``device`` (``auto``: CUDA if available, else CPU; ``mps`` only when asked for);
+dtype bf16 on CUDA, fp32 on CPU and MPS. A warm start must share the run's device class
+(``mps`` vs ``cuda-or-cpu``).
 """
 
 from __future__ import annotations
@@ -61,6 +64,7 @@ import json
 import math
 import os
 import random
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -71,7 +75,8 @@ from typing import Callable, Optional, Sequence
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from budget import GpuBudget, run_steps  # noqa: E402
-from config import WARM_STARTED, T, TrainConfig, seed_everything  # noqa: E402
+from config import (DEVICES, WARM_STARTED, T, DeviceError, TrainConfig, device_class,  # noqa: E402
+                    resolve_device, seed_everything)
 import manifest as MF  # noqa: E402
 
 try:
@@ -297,17 +302,107 @@ def supervised_step(model, tokenizer, data: Sequence[Conversation], cfg: TrainCo
 
 # --- model -----------------------------------------------------------------------------
 
-def load_student(cfg: TrainConfig):
-    """The pinned student and its tokenizer, exactly ``repo@revision`` from STUDY.lock."""
+def model_dtype(device: str):
+    """The base weights' dtype on ``device``: bf16 on CUDA; fp32 on CPU and on MPS (bf16 on
+    MPS is not used)."""
+    require_torch()
+    return torch.bfloat16 if device == "cuda" else torch.float32
+
+
+def load_student(cfg: TrainConfig, device: Optional[str] = None):
+    """The pinned student and its tokenizer, exactly ``repo@revision`` from STUDY.lock, on
+    ``device`` (resolved from ``cfg.device`` when not given) in ``model_dtype``."""
     require_torch()
     from transformers import AutoModelForCausalLM, AutoTokenizer
+    device = device or resolve_device(cfg.device)
     pin = cfg.student_pin
     tok = AutoTokenizer.from_pretrained(pin.repo, revision=pin.revision)
-    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(pin.repo, revision=pin.revision, dtype=dtype)
-    if torch.cuda.is_available():
-        model = model.to("cuda")
-    return model, tok
+    model = AutoModelForCausalLM.from_pretrained(pin.repo, revision=pin.revision, dtype=model_dtype(device))
+    return place(model, device), tok
+
+
+def place(model, device: str):
+    """``model`` moved to ``device`` (in place, as ``nn.Module.to`` does)."""
+    return model.to(device)
+
+
+def injected_device(cfg: TrainConfig, model, resolved: str) -> str:
+    """The device a run with an injected ``model`` trains on. An explicit ``cfg.device``:
+    ``resolved`` (the model is moved there). ``auto``: the injected model is not moved,
+    so the run's device is the one it sits on (a CUDA host's tests stay on the CPU, as
+    before the key existed); a model on mps under ``auto`` is refused (auto never means mps)."""
+    if cfg.device != "auto":
+        return resolved
+    p = next(iter(model.parameters()), None)
+    here = resolved if p is None else p.device.type
+    if here not in ("cuda", "cpu"):
+        raise DeviceError(f"device 'auto' with an injected model on {here!r}: auto never trains on mps; set "
+                          "\"device\": \"mps\" in the config")
+    return here
+
+
+def _chip() -> tuple[Optional[str], Optional[str]]:
+    try:
+        r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"sysctl -n machdep.cpu.brand_string: {e!r}"
+    out = r.stdout.strip()
+    return (out, None) if r.returncode == 0 and out else (None, f"sysctl exit {r.returncode}: {r.stderr.strip()[:200]}")
+
+
+MPS_BUDGET_NOTE = ("Mac wall hours (torch on Apple mps, n_gpus=1): not comparable to CSC GPU-hours; never part of a "
+                   "Stage-1 matched budget (smoke tests and local iteration only)")
+
+
+def base_dtype(model) -> Optional[str]:
+    """The dtype of the model's first parameter (the base weights, read before LoRA), e.g. ``float32``."""
+    p = next(iter(model.parameters()), None)
+    return None if p is None else str(p.dtype).removeprefix("torch.")
+
+
+def device_record(requested: str, resolved: str, dtype: Optional[str]) -> dict:
+    """The manifest's ``device`` block: requested and resolved device, its warm-start class,
+    the base weights' dtype (null when the run failed before a model was placed) and, on
+    mps, the chip (null with ``chip_unavailable`` when it cannot be read)."""
+    rec: dict = {"requested": requested, "resolved": resolved, "class": device_class(resolved), "dtype": dtype}
+    if resolved == "mps":
+        rec["chip"], why = _chip()
+        if why:
+            rec["chip_unavailable"] = why
+    return rec
+
+
+DEVICE_RECORD_DTYPES = ("float32", "bfloat16", "float16")
+
+
+def device_record_problem(rec) -> Optional[str]:
+    """Why ``rec`` is not a device record as ``device_record`` writes it for a run that placed
+    a model (None when it is one): exactly ``requested``, ``resolved``, ``class``, ``dtype``
+    and, on mps only, an optional ``chip`` (text or null) with ``chip_unavailable`` (text) only when the
+    chip is null; ``requested`` one of ``DEVICES`` and equal to ``resolved`` unless ``auto``;
+    ``resolved`` a concrete device; ``class`` its ``device_class``; ``dtype`` a torch float
+    dtype name."""
+    if not isinstance(rec, dict):
+        return "not an object"
+    base = {"requested", "resolved", "class", "dtype"}
+    resolved = rec.get("resolved")
+    allowed = base | ({"chip", "chip_unavailable"} if resolved == "mps" else set())
+    if not base <= set(rec) or not set(rec) <= allowed:
+        return f"fields must be {sorted(base)}" + (" plus chip (and chip_unavailable)" if resolved == "mps" else "")
+    if resolved not in DEVICES[1:]:
+        return f"resolved must be one of {DEVICES[1:]}"
+    if rec["requested"] not in DEVICES or rec["requested"] not in ("auto", resolved):
+        return f"requested must be 'auto' or the resolved device {resolved!r}"
+    if rec["class"] != device_class(resolved):
+        return "class must be config.device_class(resolved)"
+    if rec["dtype"] not in DEVICE_RECORD_DTYPES:
+        return f"dtype must be one of {DEVICE_RECORD_DTYPES}"
+    if resolved == "mps":
+        if "chip" in rec and not (rec["chip"] is None or (isinstance(rec["chip"], str) and rec["chip"])):
+            return "an mps record's chip is non-empty text or null"
+        if "chip_unavailable" in rec and (rec.get("chip") is not None or not isinstance(rec["chip_unavailable"], str)):
+            return "chip_unavailable (text) only when chip is null"
+    return None
 
 
 def add_lora(model, cfg: TrainConfig):
@@ -349,10 +444,14 @@ class WarmStart:
                 "adapter_sha256": self.adapter_sha256, "gpu_hours": self.gpu_hours}
 
 
-def check_warm_start(cfg: TrainConfig, read_hashes: Optional[dict] = None) -> WarmStart:
+def check_warm_start(cfg: TrainConfig, read_hashes: Optional[dict] = None,
+                     device: Optional[str] = None) -> WarmStart:
     """The warm start ``cfg`` names, verified from its run's manifest (module docstring).
     With ``read_hashes`` (this run's, keyed as ``hash_key``) the SFT run's train data must
-    be the same bytes as this run's ``train_data``. Torch-free; raises ``WarmStartError``."""
+    be the same bytes as this run's ``train_data``. ``device`` is this run's resolved
+    device (``resolve_device(cfg.device)`` when not given): the SFT run's device class
+    (``config.device_class``: ``mps`` or ``cuda-or-cpu``; a manifest without a ``device``
+    record is ``cuda-or-cpu``) must be this run's. Torch-free; raises ``WarmStartError``."""
     if cfg.technique not in WARM_STARTED:
         raise WarmStartError(f"{cfg.technique} runs are not warm-started")
     run_dir = Path(cfg.warm_start_adapter)
@@ -367,6 +466,19 @@ def check_warm_start(cfg: TrainConfig, read_hashes: Optional[dict] = None) -> Wa
         raise WarmStartError(f"{where}: a {m.get('backend')!r} run (train/mlx_sft.py); its adapter is in that "
                              "backend's format, not peft's, and its hours are not CSC GPU-hours -- a DPO/GRPO "
                              "warm start is a torch SFT run")
+    mine = device_class(device or resolve_device(cfg.device))
+    if "device" not in m:
+        theirs = device_class(None)  # a manifest written before the device record existed
+    else:
+        rec = m["device"]
+        why = device_record_problem(rec)
+        if why:
+            raise WarmStartError(f"{where}: its manifest's device record {rec!r} is malformed: {why}")
+        theirs = device_class(rec["resolved"])
+    if mine != theirs:
+        raise WarmStartError(f"{where}: trained on device class {theirs!r}, this run's is {mine!r}; an mps SFT run "
+                             "warm-starts only an mps smoke run (its hours are not CSC GPU-hours), and an mps run "
+                             "only from an mps SFT run")
     if m["technique"] != WARM_START_TECHNIQUE:
         raise WarmStartError(f"{where}: a {m['technique']!r} run; {cfg.technique} starts from the Task 1.5 "
                              "gold-label SFT checkpoint, never from another technique's")
@@ -460,7 +572,13 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     counts against the cap (a setup that already passes it leaves zero steps: ``NoStepsError``
     is raised and the manifest is ``failed``, with the hours charged and the overrun recorded). ``pre_charged_gpu_hours`` is GPU time the arm spent before this run (a DPO
     arm's preference sampling): charged to the budget before step 1
-    (``GpuBudget.pre_charge``) and recorded under the manifest's ``budget``."""
+    (``GpuBudget.pre_charge``) and recorded under the manifest's ``budget``.
+
+    Device: ``cfg.device`` is resolved (``config.resolve_device``) before anything else is
+    touched; the loaded model is placed there (``load_student``), an injected one only when
+    the config names a device (``auto`` leaves it where it is: ``injected_device``), and
+    the manifest records ``device`` {requested, resolved, class, dtype, chip on mps}; an mps
+    run's ``budget.note`` says its hours are not CSC GPU-hours."""
     require_torch()
     if (model is None) != (tokenizer is None):
         raise ValueError("inject model and tokenizer together, or neither")
@@ -468,8 +586,9 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
         raise ValueError(f"n_gpus={cfg.n_gpus}: this loop trains on one device; a multi-GPU launcher is not built")
     if not data:
         raise ValueError("no training data")
+    device = resolve_device(cfg.device)  # an unavailable or unknown device: refused before any model work
     MF.check_read_hashes(cfg, read_hashes)  # before the out dir, the clock and any model work
-    warm = check_warm_start(cfg, read_hashes) if cfg.technique in WARM_STARTED else None
+    warm = check_warm_start(cfg, read_hashes, device) if cfg.technique in WARM_STARTED else None
     # a template refusal before any model work; the per-turn example count goes to the manifest
     n_turn_examples = preflight_encode(tokenizer if tokenizer is not None else load_tokenizer(cfg), data)
     out = Path(out_dir)
@@ -486,9 +605,15 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     status, stopped_by = "failed", "error"
     error: Optional[BaseException] = None
     adapter_hash: Optional[str] = None
+    dtype: Optional[str] = None
     try:
         if model is None:
-            model, tokenizer = load_student(cfg)
+            model, tokenizer = load_student(cfg, device)
+        else:  # under auto the class is cuda-or-cpu either way (an injected mps model is refused here)
+            device = injected_device(cfg, model, device)
+            if cfg.device != "auto":
+                model = place(model, device)
+        dtype = base_dtype(model)
         model = add_lora(model, cfg) if warm is None else load_warm_start(model, warm)
         step_fn = make_step(model, tokenizer, data, cfg)
         with open(out / TRAIN_LOG, "w", encoding="utf-8") as log:
@@ -527,6 +652,9 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
                              "n_turn_examples": n_turn_examples, "adapter_sha256": adapter_hash}
             m["budget"]["pre_charged_gpu_hours"] = budget.pre_charged_hours
             m["run_dir"] = str(out.resolve())  # a warm start checks it: a copied or moved run is refused
+            m["device"] = device_record(cfg.device, device, dtype)
+            if device == "mps":
+                m["budget"]["note"] = MPS_BUDGET_NOTE
             if warm is not None:
                 m["warm_start"] = warm.record()
             if data_report is not None:

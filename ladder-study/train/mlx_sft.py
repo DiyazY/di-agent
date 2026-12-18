@@ -53,7 +53,7 @@ import loop as L  # noqa: E402  (torch-free parts: encode, batch_order, adapter_
 import manifest as MF  # noqa: E402
 import sft  # noqa: E402
 from budget import GpuBudget, run_steps  # noqa: E402
-from config import TrainConfig, load_config, seed_everything  # noqa: E402
+from config import ConfigError, TrainConfig, load_config, seed_everything  # noqa: E402
 
 try:
     import mlx.core as mx  # type: ignore[import-not-found]
@@ -345,6 +345,13 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def refuse_device(cfg: TrainConfig) -> None:
+    """``device`` is a torch-path key: the MLX path runs on Metal, so only ``auto`` (unset) is accepted."""
+    if cfg.device != "auto":
+        raise ConfigError(f"device {cfg.device!r}: device is a torch-path key (train/loop.py); the MLX path runs "
+                          "on Metal and takes only the default 'auto'")
+
+
 def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversation], *,
         make_step: Optional[Callable] = None, model=None, tokenizer=None,
         clock: Callable[[], float] = time.monotonic, run_id: Optional[str] = None,
@@ -354,6 +361,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversat
     checks before the out dir, the same budget clock from the start, the same manifest
     (plus ``backend``, ``hardware``, ``versions``, ``student_snapshot``, peak memory).
     ``student_download`` (``cache_dir``, ``local_files_only``) goes to ``download_student``."""
+    refuse_device(cfg)
     require_mlx()
     if (model is None) != (tokenizer is None):
         raise ValueError("inject model and tokenizer together, or neither")
@@ -445,6 +453,7 @@ def main(argv=None, **inject) -> int:
     ap.add_argument("--run-id")
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
+    refuse_device(cfg)
     hashes: dict = {}
     data = sft.build(cfg, hashes)  # refuses another technique and tier 2 (D-19), before any model work
     t0 = time.monotonic()
