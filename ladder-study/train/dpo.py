@@ -101,7 +101,8 @@ generation settings; it must match the bytes read and goes into the manifest's
 Prompts are rebuilt from the record by the evaluation's own code, as in ``distill.py``.
 Loss: standard (sigmoid) DPO, ``-log σ(β·((π_c − ρ_c) − (π_r − ρ_r)))``, with π / ρ the
 policy's / reference's log-probabilities summed over the completion's tokens only
-(assistant turns, as ``loop.encode`` labels them for SFT). The reference is the frozen
+(every assistant turn, as ``loop.encode_turns`` labels them for SFT: a multi-turn
+completion's log-probability is the sum over its turns' examples). The reference is the frozen
 warm start: its log-probabilities are computed once, before step 1, by the policy as
 loaded (it *is* the SFT checkpoint then), inside the run's budget clock -- so the
 precomputation is charged to the cap. At step 1 policy = reference and the loss is log 2.
@@ -144,21 +145,15 @@ CORRECT, WRONG, UNDECIDED = "correct", "wrong", "undecided"
 OUTCOMES = (CORRECT, WRONG, UNDECIDED)
 CHOSEN, REJECTED = "chosen", "rejected"
 THINKING_OFF = {"enable_thinking": False}
-# The tools a tier-2 episode is offered are its record's toolserver registry's, pinned in
-# STUDY.lock by name (``pilot/tier2_llm.schemas`` asks ``labelgen tools -schemas`` for them).
-REGISTRY_TOOLS = {"review": "tier2_tools", "explain": "explain_served_from_snapshots"}
+# The tools a tier-2 episode is offered: the record's toolserver registry's, pinned in
+# STUDY.lock by name -- one shared definition with distillation (``distill.registry_tool_names``).
+REGISTRY_TOOLS = distill.REGISTRY_TOOLS
 
 
 def registry_tool_names(registry, lock_path=None) -> list[str]:
-    """The tool names STUDY.lock pins for a toolserver registry."""
-    key = REGISTRY_TOOLS.get(registry)
-    if key is None:
-        raise SampleError(f"registry {registry!r} has no tools pinned in STUDY.lock ({sorted(REGISTRY_TOOLS)})")
-    lock = read_lock(lock_path) if lock_path else read_lock()
-    raw = lock.get(key, "")
-    if not (raw.startswith("[") and raw.endswith("]")):
-        raise SampleError(f"STUDY.lock {key} is not a [name, ...] list: {raw!r}")
-    return [n.strip() for n in raw[1:-1].split(",") if n.strip()]
+    """The tool names STUDY.lock pins for a toolserver registry (``distill.registry_tool_names``,
+    refusing with ``SampleError``)."""
+    return distill.registry_tool_names(registry, lock_path, err=SampleError)
 
 
 class SampleError(ValueError):
@@ -554,13 +549,7 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
         raise SampleError(f"{where}: tools must be the non-empty list of tool schemas offered")
     if rec.get("task") == "explain" and s["outcome"] == UNDECIDED:
         raise SampleError(f"{where}: an Explain answer has no undecided outcome")
-    if not all(isinstance(t, dict) and isinstance(t.get("function"), dict) for t in s["tools"]):
-        raise SampleError(f"{where}: every offered tool must be a schema object with a 'function' object")
-    names = [t["function"].get("name") for t in s["tools"]]
-    want = registry_tool_names(rec.get("registry") or "review")  # as pilot/tier2_llm.py defaults it
-    if sorted(map(str, names)) != sorted(want):
-        raise SampleError(f"{where}: offered tools {names}, the record's registry {rec.get('registry')!r} offers "
-                          f"{want} (STUDY.lock)")
+    distill.check_offered_tools(s["tools"], rec, where, SampleError)  # the record's registry's (STUDY.lock)
     _check_tier2_messages(s["messages"], where,
                           P.EXPLAIN_MAX_CALLS if rec.get("task") == "explain" else P.REASON_MAX_CALLS)
 
@@ -577,7 +566,7 @@ def _item_key(s: dict) -> str:
 
 
 def _tools_key(s: dict) -> str:
-    return json.dumps(s["tools"], sort_keys=True)
+    return distill.tools_key(s["tools"])
 
 
 def _content(s: dict) -> str:
@@ -712,14 +701,26 @@ def dpo_loss(pi_c, pi_r, ref_c, ref_r, beta: float):
     return -torch.nn.functional.logsigmoid(beta * ((pi_c - ref_c) - (pi_r - ref_r))).mean()
 
 
+def side_logprobs(model, sides: Sequence[tuple], pad_id: int, to):
+    """Per side (a completion's examples, one per assistant turn, ``loop.encode_turns``):
+    the sum of its examples' target-token log-probabilities, all rows in one forward pass."""
+    torch = L.torch
+    rows = [ex for side in sides for ex in side]
+    owner = torch.tensor([j for j, side in enumerate(sides) for _ in side])
+    lp = sequence_logprobs(model, to(L.collate(rows, pad_id)))
+    return torch.zeros(len(sides), dtype=lp.dtype, device=lp.device).index_add(0, owner.to(lp.device), lp)
+
+
 def dpo_step(model, tokenizer, pairs: Sequence[PreferencePair], cfg: TrainConfig) -> Callable[[int], float]:
     """``make_step`` for ``loop.run``: reference log-probabilities first (the policy as
-    loaded is the warm start), then one AdamW step per batch of ``cfg.batch`` pairs."""
+    loaded is the warm start), then one AdamW step per batch of ``cfg.batch`` pairs. A
+    completion's log-probability is the sum over its assistant turns' examples
+    (``loop.encode_turns``: each turn in the context inference renders for it)."""
     L.require_torch()
     torch = L.torch
-    enc = [(L.encode(tokenizer, p.chosen), L.encode(tokenizer, p.rejected)) for p in pairs]
+    enc = [(L.encode_turns(tokenizer, p.chosen), L.encode_turns(tokenizer, p.rejected)) for p in pairs]
     for p, (c, r) in zip(pairs, enc):
-        if c.input_ids == r.input_ids:
+        if [e.input_ids for e in c] == [e.input_ids for e in r]:
             raise ValueError(f"{p.item_id}: chosen and rejected encode to the same tokens")
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     if pad_id is None:
@@ -731,15 +732,14 @@ def dpo_step(model, tokenizer, pairs: Sequence[PreferencePair], cfg: TrainConfig
 
     model.eval()
     with torch.no_grad():
-        ref = torch.stack([sequence_logprobs(model, to(L.collate([c, r], pad_id))).cpu() for c, r in enc])
+        ref = torch.stack([side_logprobs(model, [c, r], pad_id, to).cpu() for c, r in enc])
     order = L.batch_order(len(enc), cfg.batch, cfg.seed)
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=cfg.lr)
 
     def step(n: int) -> float:
         idx = next(order)
-        batch = to(L.collate([enc[i][0] for i in idx] + [enc[i][1] for i in idx], pad_id))
         model.train()
-        lp = sequence_logprobs(model, batch)
+        lp = side_logprobs(model, [enc[i][0] for i in idx] + [enc[i][1] for i in idx], pad_id, to)
         k = len(idx)
         r = ref[idx].to(device)
         loss = dpo_loss(lp[:k], lp[k:], r[:, 0], r[:, 1], cfg.dpo_beta)

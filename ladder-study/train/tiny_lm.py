@@ -3,8 +3,8 @@
 ``TRAIN_STACK`` says whether torch, transformers, peft and tokenizers are installed
 (they are in ``.venv-train``, not in the main ``.venv``); tests that need them skip
 with ``SKIP_REASON`` otherwise. ``tiny(texts)`` returns ``(model, tokenizer)``: a
-word-level tokenizer trained on ``texts`` with a Qwen-like chat template (thinking
-on/off, tool schemas and tool calls), and a 2-layer ``Qwen3ForCausalLM`` with hidden
+word-level tokenizer trained on ``texts`` with a Qwen3-like chat template (thinking
+on/off, the final assistant turn rendered with a think block, tool schemas and tool calls), and a 2-layer ``Qwen3ForCausalLM`` with hidden
 size 32 and random weights. Every chat element is whitespace-delimited, so the span
 encoding in ``loop.encode`` tokenizes the same apart and whole.
 """
@@ -24,10 +24,16 @@ SKIP_REASON = ("torch/transformers/peft not installed in this interpreter; run t
 SPECIALS = ["<unk>", "<pad>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
             "<tools>", "</tools>"]
 
+# Like Qwen3's: an assistant turn after the last user message is rendered with a think
+# block when it is the final message (empty without reasoning) or carries reasoning, and
+# bare otherwise; turns before the last user message never show reasoning.
 CHAT_TEMPLATE = (
+    "{% set ns = namespace(last_user=-1) %}{% for m in messages %}{% if m.role == 'user' %}"
+    "{% set ns.last_user = loop.index0 %}{% endif %}{% endfor %}"
     "{% if tools %}<tools> {% for t in tools %}{{ t.function.name }} {% endfor %}</tools> {% endif %}"
     "{% for m in messages %}<|im_start|> {{ m.role }} "
-    "{% if m.role == 'assistant' and m.reasoning_content %}<think> {{ m.reasoning_content }} </think> {% endif %}"
+    "{% if m.role == 'assistant' and loop.index0 > ns.last_user and (loop.last or m.reasoning_content) %}"
+    "<think> {% if m.reasoning_content %}{{ m.reasoning_content }} {% endif %}</think> {% endif %}"
     "{{ m.content }} "
     "{% if m.tool_calls %}{% for tc in m.tool_calls %}<tool_call> {{ tc.function.name }} {{ tc.function.arguments }} "
     "</tool_call> {% endfor %}{% endif %}<|im_end|> {% endfor %}"
