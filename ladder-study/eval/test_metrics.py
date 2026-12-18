@@ -26,6 +26,7 @@ import metrics as M  # noqa: E402
 import name_cells as NC  # noqa: E402
 import split as SP  # noqa: E402  (ladder-study/gen, put on the path by name_cells)
 import stats as S  # noqa: E402
+import tier2_tasks as T2  # noqa: E402  (ladder-study/gen)
 
 
 class TestCausalProb(unittest.TestCase):
@@ -928,6 +929,111 @@ class TestHarness(unittest.TestCase):
                 frozen = H._load_frozen_candidates(candidates)
         read.assert_called_once_with(candidates)
         self.assertEqual(frozen[0]["label"], "causal")
+
+    def frozen_real(self):
+        """Synthetic frozen candidates tagged real, and a lock pinning them."""
+        cands = [dict(r, source="real") for r in self.tier1_dataset()]
+        path = self.write("data/real/candidates.jsonl", cands)
+        return cands, path, self.write_lock(path)
+
+    @staticmethod
+    def explain_item(anchor, template="subject_count"):
+        """An Explain question as gen/tier2_tasks.explain_tasks builds it, with a synthetic question and truth."""
+        task = {k: anchor[k] for k in T2.ANCHOR_FIELDS if k in anchor}
+        task.update(id=f"{anchor['snapshot_id']}/explain/{template}", anchor_id=anchor["id"], tier=2,
+                    task="explain", registry="explain", template=template, question="how many subjects?",
+                    answer_type="integer", explain_truth=3, explain_tolerance=0, gate_require=[])
+        return task
+
+    def test_real_tier2_records_verified_through_frozen_parent(self):
+        self.assertEqual(H._EXPLAIN_ANCHOR_FIELDS, T2.ANCHOR_FIELDS)  # the guard's copy follows the generator
+        cands, candidates, lock = self.frozen_real()
+        review = T2.review_task(cands[2])
+        explain = self.explain_item(cands[0])
+        ok = self.write("data/real/tier2/val.jsonl", [review, explain])
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([ok], allow_heldout=True, real_candidates=candidates)
+            self.assertIs(ds[review["id"]]["_frozen_verified"], H._VERIFIED)
+            self.assertIs(ds[explain["id"]]["_frozen_verified"], H._VERIFIED)
+            # predictions for the derived items pass the predictions guard by the same parents
+            preds = [{"item_id": review["id"], "model_id": "m", "seed": 1, "source": "real"},
+                     {"item_id": explain["id"], "model_id": "m", "seed": 1, "source": "real"}]
+            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), preds, True, candidates)
+            self.assertTrue(all(p["_frozen_verified"] is H._VERIFIED for p in preds))
+
+            refused = {
+                "copied field changed (review)": (dict(review, label="spurious"), "differs from the review task"),
+                "copied field changed (explain)": (dict(explain, h1_stratum="other"), "differs from its frozen anchor"),
+                "copied field retyped (explain)": (dict(explain, seed=float(explain["seed"])),
+                                                   "differs from its frozen anchor"),
+                "copied field dropped (explain)": ({k: v for k, v in explain.items() if k != "tier0"},
+                                                   "differs from its frozen anchor"),
+                "parent not frozen (review)": (dict(T2.review_task(rec("s9/c9", "causal", source="real"))),
+                                               "tier1_id 's9/c9' is not in the frozen candidates"),
+                "parent not frozen (explain)": (dict(explain, anchor_id="s9/c9"),
+                                                "anchor_id 's9/c9' is not in the frozen candidates"),
+                "forged tier (review)": (dict(review, tier=1), "differs from the review task"),
+                "forged tier (explain)": (dict(explain, tier=1), "not a tier-2 Explain question"),
+                "bool tier (explain)": (dict(explain, tier=True), "not a tier-2 Explain question"),
+                "forged task (explain)": (dict(explain, task="review"), "not a tier-2 Explain question"),
+                "id not from anchor": (dict(explain, id="other-snap/explain/subject_count"), "id does not follow"),
+                "extra field (explain)": (dict(explain, label_forged="x"), "does not carry"),
+                "both parents": (dict(review, anchor_id=cands[0]["id"]), "both tier1_id and anchor_id"),
+            }
+            for name, (bad, msg) in refused.items():
+                with self.subTest(name):
+                    path = self.write(f"data/real/tier2/bad-{len(name)}-{abs(hash(name))}.jsonl", [bad])
+                    with self.assertRaisesRegex(H.HeldOutError, msg):
+                        H.load_dataset([path], allow_heldout=True, real_candidates=candidates)
+            # a prediction for a derived item whose parent is not frozen is refused
+            for item_id in ("s9/c9/review", "snap9/explain/subject_count"):
+                with self.subTest(item_id), self.assertRaisesRegex(H.HeldOutError, "not in the frozen candidates"):
+                    H.guard_real_predictions(os.path.join(self.root, "p.jsonl"),
+                                             [{"item_id": item_id, "model_id": "m", "seed": 1, "source": "real"}],
+                                             True, candidates)
+
+    def test_evaluate_refuses_unverified_real_prediction(self):
+        ds = H.load_dataset([self.write("data/tier1/val.jsonl", self.tier1_dataset())])  # simulated, verified-free
+        pred = dict(self.preds()[0], source="real")  # marked real, never through guard_real_predictions
+        with self.assertRaisesRegex(H.HeldOutError, "real record s1/c1 has not been verified"):
+            H.evaluate(ds, [pred], allow_heldout=True)
+        s01 = dict(self.preds()[0], item_id="s1/c1", scenario="s01-rpi4")  # real by an id-shaped field only
+        with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
+            H.evaluate(ds, [s01], allow_heldout=True)
+
+    def test_guard_real_predictions_membership_and_labels(self):
+        _, candidates, lock = self.frozen_real()
+        path = os.path.join(self.root, "p.jsonl")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            unknown = [{"item_id": "new/item", "model_id": "m", "seed": 1, "source": "real"}]  # no label
+            with self.assertRaisesRegex(H.HeldOutError, "real record new/item is not in the frozen candidates"):
+                H.guard_real_predictions(path, unknown, True, candidates)
+            self.assertNotIn("_frozen_verified", unknown[0])
+            relabelled = [dict(self.preds()[0], source="real", label="spurious")]
+            with self.assertRaisesRegex(H.HeldOutError, "real record s1/c1 label differs"):
+                H.guard_real_predictions(path, relabelled, True, candidates)
+            reversed_ = [dict(self.preds()[2], source="real", label="causal", label_reverse="causal")]
+            with self.assertRaisesRegex(H.HeldOutError, "real record s2/c3 label differs"):
+                H.guard_real_predictions(path, reversed_, True, candidates)
+            same = [dict(self.preds()[0], source="real", label="causal")]
+            H.guard_real_predictions(path, same, True, candidates)
+            self.assertIs(same[0]["_frozen_verified"], H._VERIFIED)
+
+    def test_lock_with_two_different_hashes_refused(self):
+        _, candidates, lock = self.frozen_real()
+        with open(lock, "a") as f:
+            f.write("real_set_candidates_sha256: " + "0" * 64 + "\n")
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            with self.assertRaisesRegex(H.HeldOutError, "ambiguous real_set_candidates_sha256"):
+                H.load_dataset([candidates], allow_heldout=True)
+        # the same hash twice is not ambiguous
+        _, candidates, lock = self.frozen_real()
+        with open(lock) as f:
+            line = f.read()
+        with open(lock, "a") as f:
+            f.write(line)
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            H.load_dataset([candidates], allow_heldout=True)
 
     def test_join_errors(self):
         ds = H.load_dataset([self.write("data/tier1/val.jsonl", self.tier1_dataset())])
