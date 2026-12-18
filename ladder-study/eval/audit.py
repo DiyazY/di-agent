@@ -615,6 +615,24 @@ def _write_all(files: list[tuple[str, str]], out_dir: str) -> None:
         raise
 
 
+def _replace_atomic(path: str, text: str) -> None:
+    """Writes ``text`` to a temporary file next to ``path`` and renames it over ``path``:
+    an interrupted or failed write leaves the previous file (or none) and no temporary,
+    never a truncated or partial result. Unlike ``_write_all`` it may replace a file (a
+    score result can be recomputed)."""
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".audit-", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
 # --- score --------------------------------------------------------------------------
 
 def check_key(key) -> None:
@@ -789,9 +807,7 @@ def main(argv=None) -> int:
         else:
             res = score(a.key, a.blinded, a.flags, a.rubric, parse_arms(a.arms, "--arms") if a.arms else None,
                         a.allow_heldout)
-            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-            with open(a.out, "w", encoding="utf-8") as f:
-                json.dump(res, f, indent=2, sort_keys=True)
+            _replace_atomic(a.out, json.dumps(res, indent=2, sort_keys=True))
             for arm, b in res["arms"].items():
                 print(f"audit: arm {arm} = ({b['model_id']}, {b['technique']}): n={b['n']} "
                       f"flagged={b['any_flag']['count']} gc {b['grounded_correct_rate']:.3f} -> "

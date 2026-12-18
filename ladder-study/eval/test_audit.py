@@ -14,6 +14,7 @@ import random
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -638,6 +639,21 @@ class TestScore(AuditCase):
         self.assertEqual(res["grounded_correct_rate_flagged_as_fail"], 2 / 8)
         self.assertEqual(res["difference"], -3 / 8)
         self.assertEqual(res["n_grounded_correct_flagged"], 3)
+        # review of #118: the result is replaced atomically -- a failed write keeps the previous
+        # result intact and leaves no temporary behind
+        with open(out, "rb") as f:
+            before = f.read()
+        args = ["score", "--key", self.key_path, "--blinded", self.blinded_path, "--flags", fp, "--out", out]
+        with mock.patch.object(A.os, "replace", side_effect=OSError("disk full")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(A.main(args), 2)
+        with open(out, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(out)) if n.startswith(".audit-")], [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(A.main(args), 0)  # a rerun replaces it
+        with open(out, "rb") as f:
+            self.assertEqual(f.read(), before)
         rv = res["by_kind"]["tier2"]  # items 0,2,4,6: gc T,T,T,F; flagged 0,2 -> 3/4 -> 1/4
         self.assertEqual((rv["n"], rv["grounded_correct_rate"], rv["grounded_correct_rate_flagged_as_fail"]),
                          (4, 3 / 4, 1 / 4))
