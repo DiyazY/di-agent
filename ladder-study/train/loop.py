@@ -320,6 +320,39 @@ def device_record(requested: str, resolved: str, dtype: Optional[str]) -> dict:
     return rec
 
 
+DEVICE_RECORD_DTYPES = ("float32", "bfloat16", "float16")
+
+
+def device_record_problem(rec) -> Optional[str]:
+    """Why ``rec`` is not a device record as ``device_record`` writes it for a run that placed
+    a model (None when it is one): exactly ``requested``, ``resolved``, ``class``, ``dtype``
+    and, on mps only, an optional ``chip`` (text or null) with ``chip_unavailable`` (text) only when the
+    chip is null; ``requested`` one of ``DEVICES`` and equal to ``resolved`` unless ``auto``;
+    ``resolved`` a concrete device; ``class`` its ``device_class``; ``dtype`` a torch float
+    dtype name."""
+    if not isinstance(rec, dict):
+        return "not an object"
+    base = {"requested", "resolved", "class", "dtype"}
+    resolved = rec.get("resolved")
+    allowed = base | ({"chip", "chip_unavailable"} if resolved == "mps" else set())
+    if not base <= set(rec) or not set(rec) <= allowed:
+        return f"fields must be {sorted(base)}" + (" plus chip (and chip_unavailable)" if resolved == "mps" else "")
+    if resolved not in DEVICES[1:]:
+        return f"resolved must be one of {DEVICES[1:]}"
+    if rec["requested"] not in DEVICES or rec["requested"] not in ("auto", resolved):
+        return f"requested must be 'auto' or the resolved device {resolved!r}"
+    if rec["class"] != device_class(resolved):
+        return "class must be config.device_class(resolved)"
+    if rec["dtype"] not in DEVICE_RECORD_DTYPES:
+        return f"dtype must be one of {DEVICE_RECORD_DTYPES}"
+    if resolved == "mps":
+        if "chip" in rec and not (rec["chip"] is None or (isinstance(rec["chip"], str) and rec["chip"])):
+            return "an mps record's chip is non-empty text or null"
+        if "chip_unavailable" in rec and (rec.get("chip") is not None or not isinstance(rec["chip_unavailable"], str)):
+            return "chip_unavailable (text) only when chip is null"
+    return None
+
+
 def add_lora(model, cfg: TrainConfig):
     require_torch()
     import peft
@@ -386,11 +419,10 @@ def check_warm_start(cfg: TrainConfig, read_hashes: Optional[dict] = None,
         theirs = device_class(None)  # a manifest written before the device record existed
     else:
         rec = m["device"]
-        resolved = rec.get("resolved") if isinstance(rec, dict) else None
-        if resolved not in DEVICES[1:] or rec.get("class") != device_class(resolved):
-            raise WarmStartError(f"{where}: its manifest's device record {rec!r} is malformed (resolved must be one "
-                                 f"of {DEVICES[1:]}, class must be config.device_class(resolved))")
-        theirs = device_class(resolved)
+        why = device_record_problem(rec)
+        if why:
+            raise WarmStartError(f"{where}: its manifest's device record {rec!r} is malformed: {why}")
+        theirs = device_class(rec["resolved"])
     if mine != theirs:
         raise WarmStartError(f"{where}: trained on device class {theirs!r}, this run's is {mine!r}; an mps SFT run "
                              "warm-starts only an mps smoke run (its hours are not CSC GPU-hours), and an mps run "

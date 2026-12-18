@@ -250,6 +250,14 @@ class TestWarmStartDevice(_Fixture):
         bad = ["cpu", None, {}, {"resolved": "cpu"}, {"resolved": "mps:0", "class": "mps"},
                {"resolved": "MPS", "class": "mps"}, {"resolved": "auto", "class": "cuda-or-cpu"},
                {"resolved": "mps", "class": "cuda-or-cpu"}, {"resolved": "cpu", "class": "mps"}]
+        full = good["device"]  # review of #120: the whole record shape and types, not just resolved/class
+        self.assertEqual(set(full), {"requested", "resolved", "class", "dtype"})
+        bad += [{"resolved": "cpu", "class": "cuda-or-cpu"},                      # requested, dtype missing
+                dict(full, requested=None), dict(full, requested="cuda"), dict(full, requested="gpu"),
+                dict(full, dtype=None), dict(full, dtype=32), dict(full, dtype="int8"),
+                dict(full, extra=1), dict(full, chip="Apple M5 Pro"),            # chip on a cpu record
+                dict(full, resolved="mps", requested="mps", chip=7, **{"class": "mps"}),
+                dict(full, resolved="mps", requested="mps", chip="M5", chip_unavailable="x", **{"class": "mps"})]
         for rec in bad:
             path.write_text(json.dumps(dict(good, device=rec)))
             with self.subTest(rec=rec), self.assertRaisesRegex(L.WarmStartError, "device record"):
