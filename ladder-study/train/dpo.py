@@ -161,6 +161,7 @@ def _check_tier2_messages(msgs, where: str) -> None:
     last = msgs[-1]
     if last["role"] != "assistant" or last.get("tool_calls") or not (last.get("content") or "").strip():
         raise SampleError(f"{where}: the episode must end in an assistant answer without tool calls")
+    distill.check_tool_protocol(msgs, where, SampleError)
 
 
 def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None, where: str) -> None:
