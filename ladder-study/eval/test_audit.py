@@ -559,6 +559,29 @@ class TestRealSet(AuditCase):
                          {"path": self.candidates, "sha256": A.sha256_file(self.candidates)})
         self.assertIsNone(self.sample(n=5)["real_candidates"])  # simulated: nothing to verify against
 
+    def test_changed_real_candidates_refused_at_score(self):
+        key = self.real_sample(real_candidates=self.candidates)
+        fp = self.flags(key)
+        A.score(self.key_path, self.blinded_path, fp, allow_heldout=True)
+        with open(self.candidates, "a") as f:
+            f.write("\n")
+        with self.assertRaisesRegex(A.AuditError, "real candidates: .* changed after sampling"):
+            A.score(self.key_path, self.blinded_path, fp, allow_heldout=True)
+
+    def test_real_rule_is_the_public_harness_function(self):
+        calls = []
+
+        def rule(r):
+            calls.append(r)
+            return False
+        with mock.patch.object(H, "is_real_record", side_effect=rule):
+            A.guard_rows([{"item_id": "s01-rpi4/c1", "source": "real"}], "rows.jsonl", False)
+            p = self.fx.write("nc/train.jsonl", [{"id": "s01-rpi4/c1", "source": "real", "family": "linear",
+                                                  "from": "a", "to": "b", "undirected": False, "label": "x"}])
+            import name_cells as NC
+            NC.build([p])
+        self.assertEqual(len(calls), 2)
+
     def test_real_review_rows_refused_without_real_candidates(self):
         with self.assertRaisesRegex(H.HeldOutError, "require --real-candidates"):
             self.real_sample()
@@ -707,6 +730,30 @@ class TestScore(AuditCase):
             f.write("\n")
         with self.assertRaisesRegex(A.AuditError, "sha256"):
             A.score(self.key_path, self.blinded_path, fp)
+
+    def test_changed_predictions_or_dataset_refused(self):
+        key = self.sample(n=5)
+        fp = self.flags(key)
+        A.score(self.key_path, self.blinded_path, fp)  # unchanged inputs score
+        for what, path in (("arm distill predictions", self.preds["distill"]), ("dataset", self.fx.dataset)):
+            with self.subTest(what):
+                with open(path) as f:
+                    original = f.read()
+                with open(path, "a") as f:
+                    f.write("\n")
+                with self.assertRaisesRegex(A.AuditError, f"{what}: .* changed after sampling"):
+                    A.score(self.key_path, self.blinded_path, fp)
+                with open(path, "w") as f:
+                    f.write(original)
+        for field in ("datasets", "real_candidates"):
+            with self.subTest(f"key without {field}"):
+                k = json.loads(json.dumps(key))
+                del k[field]
+                p = os.path.join(self.tmp.name, f"nokey-{field}.json")
+                with open(p, "w") as f:
+                    json.dump(k, f)
+                with self.assertRaisesRegex(A.AuditError, f"key: no '{field}'"):
+                    A.score(p, self.blinded_path, fp)
 
     def test_recomputation_on_a_hand_built_fixture(self):
         # One arm, 8 items scored by the harness: each answer correct, grounded on items

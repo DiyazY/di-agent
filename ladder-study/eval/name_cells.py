@@ -111,7 +111,7 @@ def build(paths: list, assignment: dict | None = None, min_minority: int = 1) ->
                     continue
                 r = json.loads(line)
                 # real by the harness's own rule (source/family "real" in any case, a session-style id)
-                if H._is_real_record(r) or r.get("family") in HELDOUT_FAMILIES:
+                if H.is_real_record(r) or r.get("family") in HELDOUT_FAMILIES:
                     raise SystemExit(f"{p}: {r.get('id')} is not training data (source {r.get('source')!r}, "
                                      f"family {r.get('family')!r}): name cells come from the training split only")
                 if assignment is not None and assignment.get(r.get("scenario")) != "train":

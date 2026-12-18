@@ -29,7 +29,8 @@ key, seed, n, sha256 of every input, of the rubric and of blinded.jsonl). ``--se
 drives only the per-arm draw, so the draw is reproducible; the presentation order and
 the blind ids come from ``secrets``, so the seed does not reveal which arm an id is.
 ``score`` joins the filled flags back through the key and recomputes grounded-correct
-with flagged items as fails.
+with flagged items as fails; it refuses when any input recorded in the key (arm rows,
+predictions, datasets, real candidates) no longer has the recorded sha256.
 
 Held-out rule: the audit reads test answers. Without ``--allow-heldout`` (the harness's
 acknowledgement, after the freeze) ``sample`` and ``score`` refuse real-set files and
@@ -211,7 +212,7 @@ def guard_rows(rows: list[dict], path: str, allow_heldout: bool) -> None:
     if allow_heldout:
         return
     for r in rows:
-        if H._is_real_record(r):  # the harness's own rule: source/family "real" (any case), a session-style id
+        if H.is_real_record(r):  # the harness's own rule: source/family "real" (any case), a session-style id
             raise H.HeldOutError(f"{path} holds real-set rows ({r.get('item_id', r.get('id'))!r}); refused before "
                                  "pre-registration")
         if r.get("family") in H.HELDOUT_FAMILIES:
@@ -677,6 +678,36 @@ def check_key(key) -> None:
         raise AuditError(f"key: arms {bad} do not hold exactly n={n} items")
 
 
+def _same_file(what: str, entry, path_field: str, sha_field: str, allow_heldout: bool) -> None:
+    if not isinstance(entry, dict) or not isinstance(entry.get(path_field), str) \
+            or not isinstance(entry.get(sha_field), str):
+        raise AuditError(f"key: {what} must give {path_field} and {sha_field}")
+    p = entry[path_field]
+    guard_paths([p], allow_heldout)
+    try:
+        got = sha256_file(p)
+    except OSError as e:
+        raise AuditError(f"{what}: {p} cannot be read to check it against the key: {e}") from e
+    if got != entry[sha_field]:
+        raise AuditError(f"{what}: {p} changed after sampling (sha256 differs from the key's)")
+
+
+def check_inputs(key: dict, allow_heldout: bool) -> None:
+    """The other inputs the sample was drawn from -- each arm's predictions, the datasets and the frozen
+    real candidates -- must be unchanged: the flags judge answers re-scored from exactly these files."""
+    for a, m in sorted(key["arms"].items()):
+        _same_file(f"arm {a} predictions", m, "predictions", "predictions_sha256", allow_heldout)
+    datasets = key.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        raise AuditError("key: no 'datasets' list")
+    for d in datasets:
+        _same_file("dataset", d, "path", "sha256", allow_heldout)
+    if "real_candidates" not in key:
+        raise AuditError("key: no 'real_candidates' (null when the sample read no real data)")
+    if key["real_candidates"] is not None:
+        _same_file("real candidates", key["real_candidates"], "path", "sha256", allow_heldout)
+
+
 def load_flags(path: str, criteria: list[str], blind_ids: set) -> dict[str, dict]:
     """The rater's flags: exactly one line per blinded id, each with every criterion as
     a boolean and a string ``note``, and nothing else (a repeated key is refused)."""
@@ -747,6 +778,7 @@ def score(key_path: str, blinded_path: str, flags_path: str, rubric: Optional[st
     for a, p in paths.items():
         if sha256_file(p) != key["arms"][a]["items_sha256"]:
             raise AuditError(f"arm {a}: {p} is not the rows file the sample was drawn from (sha256 differs)")
+    check_inputs(key, allow_heldout)
     flags = load_flags(flags_path, criteria, set(key["items"]))
     rows = {a: load_arm_rows(a, p, allow_heldout) for a, p in paths.items()}
 

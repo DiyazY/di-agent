@@ -1202,7 +1202,10 @@ class TestHarness(unittest.TestCase):
         lock = self.write_lock(candidate_file)
         with mock.patch.object(H, "default_study_lock", return_value=lock):
             tagged_ds = H.load_dataset([tagged], allow_heldout=True, real_candidates=candidate_file)
-        H.evaluate(tagged_ds, [dict(self.preds()[0], item_id="s1/c1")], allow_heldout=True)  # in the frozen file
+            tagged_preds = [dict(self.preds()[0], item_id="s1/c1")]
+            # unmarked, but its item_id is a frozen candidate's: guarded as a real prediction
+            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), tagged_preds, True, candidate_file)
+        H.evaluate(tagged_ds, tagged_preds, allow_heldout=True)  # in the frozen file
 
     def test_real_guard_hardening(self):
         # An id or scenario shaped like a real session marks a record real even with every other marker removed.
@@ -1231,7 +1234,9 @@ class TestHarness(unittest.TestCase):
             with self.assertRaisesRegex(H.HeldOutError, "differs from the frozen candidates"):
                 H.load_dataset([retyped_file], allow_heldout=True, real_candidates=candidates)
             ok = H.load_dataset([candidates], allow_heldout=True)
-        H.score_item(self.preds()[0], ok["s1/c1"], None, None, "full")  # verified by the load: allowed
+            ok_preds = [self.preds()[0]]
+            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), ok_preds, True, candidates)
+        H.score_item(ok_preds[0], ok["s1/c1"], None, None, "full")  # both verified (load and guard): allowed
 
     def test_real_record_detection_and_frozen_membership(self):
         base = self.tier1_dataset()
@@ -1293,8 +1298,14 @@ class TestHarness(unittest.TestCase):
             ds = H.load_dataset([real], allow_heldout=True)
         out = os.path.join(self.root, "out.json")
         with mock.patch.object(H, "default_study_lock", return_value=lock):
+            # unmarked predictions of frozen ids are real predictions: without the frozen file they are not guarded
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(H.main(["--dataset", real, "--predictions", pr, "--out", out,
+                                         "--allow-heldout"]), 2)
+            self.assertIn("has not been verified", err.getvalue())
+            self.assertFalse(os.path.exists(out))
             self.assertEqual(H.main(["--dataset", real, "--predictions", pr, "--out", out,
-                                     "--allow-heldout"]), 0)
+                                     "--allow-heldout", "--real-candidates", real]), 0)
         self.assertTrue(os.path.exists(out))
         self.assertEqual(set(ds), {r["id"] for r in self.tier1_dataset()})
 
@@ -1489,6 +1500,70 @@ class TestHarness(unittest.TestCase):
         # a simulated prediction on a simulated record is unaffected
         sim = H.load_dataset([self.write("data/tier2/val.jsonl", [rec("s/t2", "causal", tier=2)])])
         self.assertEqual(H.grounded_reward(dict(base, item_id="s/t2"), sim["s/t2"], G.FakeGate()), 1.0)
+
+    def test_score_item_ties_prediction_to_its_verified_record(self):
+        cands, candidates, lock = self.frozen_real()
+        review = T2.review_task(cands[0])
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([self.write("data/real/tier2/r.jsonl", [review])],
+                                allow_heldout=True, real_candidates=candidates)
+        rec_ = ds[review["id"]]
+        base = {"item_id": review["id"], "model_id": "m", "seed": 1, "transcript": [],
+                "answer": {"suggested_action": "confirm", "grounded": True}}
+        # no real marker of its own (the id s1/c1/review is not session-shaped), never guarded
+        for name, pred in {"unmarked, same id": dict(base), "another id": dict(base, item_id="sim/whatever"),
+                           "no item_id": {k: v for k, v in base.items() if k != "item_id"}}.items():
+            with self.subTest(name):
+                self.assertFalse(H.is_real_record(pred))
+                with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
+                    H.score_item(pred, rec_, G.FakeGate(), None, "full")
+                with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
+                    H.grounded_reward(pred, rec_, G.FakeGate())
+        with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
+            H.evaluate({rec_["id"]: rec_}, [dict(base)], G.FakeGate(), allow_heldout=True)
+        # a guarded prediction of another frozen item is not scored against this record
+        other = [dict(base, item_id=cands[1]["id"] + "/review")]
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), other, True, candidates)
+        with self.assertRaisesRegex(H.HeldOutError, "scored only against its own item"):
+            H.score_item(other[0], rec_, G.FakeGate(), None, "full")
+        # a guarded prediction against an unverified (simulated, relabelled) copy of its record
+        own = [dict(base)]
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), own, True, candidates)
+        sim = H.load_dataset([self.write("data/tier2/copy.jsonl", [dict(review, source="sim", label="spurious")])])
+        with self.assertRaisesRegex(H.HeldOutError, "does not join a verified frozen record"):
+            H.score_item(own[0], sim[review["id"]], G.FakeGate(), None, "full")
+        self.assertEqual(H.score_item(own[0], rec_, G.FakeGate(), None, "full")["grounded_correct"], True)
+
+    def test_guard_marks_unmarked_predictions_of_frozen_ids(self):
+        _, candidates, lock = self.frozen_real()
+        path = os.path.join(self.root, "p.jsonl")
+        preds = [{"item_id": "s1/c1", "model_id": "m", "seed": 1},           # a frozen id
+                 {"item_id": "s2/c3/review", "model_id": "m", "seed": 1},    # its /review parent is frozen
+                 {"item_id": "sim/x", "model_id": "m", "seed": 1}]           # not frozen: simulated
+        self.assertFalse(any(H.is_real_record(p) for p in preds))
+        H.guard_real_predictions(path, preds, False, candidates)  # before the freeze nothing real is read
+        self.assertFalse(any("_frozen_verified" in p for p in preds))
+        H.guard_real_predictions(path, preds, True, None)  # no frozen file to compare with: left alone
+        self.assertFalse(any("_frozen_verified" in p for p in preds))
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            H.guard_real_predictions(path, preds, True, candidates)
+            self.assertEqual([p.get("_frozen_verified") is H._VERIFIED for p in preds], [True, True, False])
+            relabelled = [{"item_id": "s1/c1", "model_id": "m", "seed": 1, "label": "spurious"}]
+            with self.assertRaisesRegex(H.HeldOutError, "real record s1/c1 label differs"):
+                H.guard_real_predictions(path, relabelled, True, candidates)
+            # mixed with a marked prediction, an unmarked frozen-id one is verified too
+            mixed = [{"item_id": "s1/c2", "model_id": "m", "seed": 1, "source": "real"},
+                     {"item_id": "s1/c1", "model_id": "m", "seed": 1}]
+            H.guard_real_predictions(path, mixed, True, candidates)
+            self.assertTrue(all(p.get("_frozen_verified") is H._VERIFIED for p in mixed))
+
+    def test_real_session_ids_beyond_99(self):
+        for rid in ("s100-rpi4/c1", "r123-nuc/c2/review", "s01-rpi4/c1"):
+            self.assertTrue(H.is_real_record({"id": rid}), rid)
+        for rid in ("s1-rpi4/c1", "s1/c1", "sx01-a/c1", "S01-rpi4/c1"):
+            self.assertFalse(H.is_real_record({"id": rid}), rid)
 
     def test_guard_real_predictions_membership_and_labels(self):
         _, candidates, lock = self.frozen_real()
