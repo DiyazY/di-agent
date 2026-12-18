@@ -20,7 +20,7 @@ ladder-study/.venv/bin/python ladder-study/eval/harness.py \
   [--no-require-transcript] [--no-redact]
 ```
 
-Metrics are reported per `(model_id, technique, seed)`, overall, per structural `h1_stratum` and per descriptive `stratum`. `--items-out` writes one scored row per item. Those rows are the input to the bootstraps in `stats.py`. The summary and items-out fields are in `SCHEMA.md`.
+Metrics are reported per `(model_id, technique, seed)`, overall, per structural `h1_stratum` and per descriptive `stratum`. `--items-out` writes one scored row per prediction. Those rows are the input to the bootstraps in `stats.py`. The summary and items-out fields are in `SCHEMA.md`.
 
 ## Harness CLI (`harness.py`)
 
@@ -43,7 +43,7 @@ Metrics are reported per `(model_id, technique, seed)`, overall, per structural 
 
 The harness hashes every `--dataset` and the `--predictions` file before reading them and again after scoring; a file that changed in between is refused. The summary records the hashes (`dataset_sha256`, `predictions_sha256`), which `track/track.py` binds to the run manifest. A `HeldOutError`, `DataError` or `GateUnavailable` prints `harness: <reason>` and exits 2 before any output is written.
 
-Library entry points: `load_dataset(paths, allow_heldout=False, real_candidates=None)`, `read_jsonl(path)`, `guard_real_predictions(path, predictions, allow_heldout, real_candidates=None)`, `evaluate(dataset, predictions, gate=None, snapshots=None, level="full", allow_heldout=False, reweight=None, require_transcript=True, redact=True, reweight_by="h1_stratum", name_cells=None)` → `(summary, items)`, `score_item(pred, rec, gate, snapshots, level, require_transcript=True, redact=True, name_cells=None)` → one items-out row, `grounded_reward(pred, rec, gate, snapshots=None, require_transcript=True)` → 1.0 or 0.0, `load_reweight(arg)`, `parse_answer(answer)`, `is_real_file(path)`. `evaluate` and `score_item` refuse a real record that was not loaded through `load_dataset`, and a real prediction that was not passed through `guard_real_predictions`.
+Library entry points: `load_dataset(paths, allow_heldout=False, real_candidates=None)`, `read_jsonl(path)`, `guard_real_predictions(path, predictions, allow_heldout, real_candidates=None)`, `evaluate(dataset, predictions, gate=None, snapshots=None, level="full", allow_heldout=False, reweight=None, require_transcript=True, redact=True, reweight_by="h1_stratum", name_cells=None)` → `(summary, items)`, `score_item(pred, rec, gate, snapshots, level, require_transcript=True, redact=True, name_cells=None)` → one items-out row, `grounded_reward(pred, rec, gate, snapshots=None, require_transcript=True)` → 1.0 or 0.0, `load_reweight(arg)`, `parse_answer(answer)`, `is_real_file(path)`. `evaluate` and `score_item` refuse a real record that was not loaded through `load_dataset`; `evaluate` also refuses a real prediction that was not passed through `guard_real_predictions` (`score_item` and `grounded_reward` do not check the prediction -- a library caller must guard it).
 
 ## Held-out and real-set rule
 
