@@ -367,7 +367,7 @@ Standard library only.
 
 ```bash
 python3 ladder-study/gen/tier2_tasks.py --in <labelgen out> --out ladder-study/data [--seed 0] [--val-fraction 0.05] \
-    [--cap 5000,250,500] [--ratio 1:1]
+    [--cap 5000,250,750] [--ratio 1:1]
 #   <out>/tier2/{train,val,test}.jsonl   <out>/tier2/tier2.json (counts, also on stdout)
 ```
 
@@ -393,7 +393,7 @@ python3 ladder-study/gen/tier2_tasks.py --in <labelgen out> --out ladder-study/d
 - **Split**: `split.py`'s assignment, recomputed from the same input, seed and
   validation fraction, so each scenario's tier-2 tasks land in the set its tier-1
   records do; the held-out families go to test only.
-- **Mix**: `--cap TRAIN,VAL,TEST` (the plan's 5 000 / 250 / 500) caps each split at
+- **Mix**: `--cap TRAIN,VAL,TEST` (the plan's 5 000 / 250 / 750) caps each split at
   review : Explain = `--ratio` (default 1:1). The ratio may instead be three
   comma-separated values, `R:E,R:E,R:E`, applied to TRAIN,VAL,TEST in that order.
   The builder cuts the other kind when one is short so the ratio holds; `tier2.json`
