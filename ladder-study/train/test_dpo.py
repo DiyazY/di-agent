@@ -475,6 +475,34 @@ class TestLoss(unittest.TestCase):
 
 
 @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestTier2LogProbs(unittest.TestCase):  # final review of #115: one example per assistant turn
+    def setUp(self):
+        task = t2_review(R[0])
+        self.pair = D.PreferencePair(task["id"], D.conversation(s2(task, 0, True, "correct", OTHER), task, None),
+                                     D.conversation(s2(task, 1, True, "wrong", OTHER, "reject"), task, None))
+        self.model, self.tok = tiny(corpus([self.pair.chosen, self.pair.rejected]))
+        self.pad = self.tok.pad_token_id
+
+    def test_a_completions_logprob_is_the_sum_over_its_turns(self):
+        import torch
+        exs = L.encode_turns(self.tok, self.pair.chosen)
+        self.assertEqual(len(exs), 2)  # the tool call and the answer, each in its inference context
+        self.model.eval()
+        with torch.no_grad():
+            alone = sum(float(D.sequence_logprobs(self.model, L.collate([e], self.pad))[0]) for e in exs)
+            both = D.side_logprobs(self.model, [exs, L.encode_turns(self.tok, self.pair.rejected)], self.pad,
+                                   lambda b: b)
+        self.assertAlmostEqual(float(both[0]), alone, places=4)
+
+    def test_tier2_pairs_train_and_step1_is_log2(self):
+        import types
+        step = D.dpo_step(L.add_lora(self.model, types.SimpleNamespace(lora_r=4, lora_alpha=8)), self.tok, [self.pair],
+                          types.SimpleNamespace(batch=1, seed=1, lr=1e-2, dpo_beta=0.1))
+        self.assertAlmostEqual(step(1), math.log(2), places=4)
+        self.assertTrue(math.isfinite(step(2)))
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
 class TestRun(DpoFixture):
     EXTRA = ["A", "B", "C", "A."]
 
