@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from fractions import Fraction
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -1078,6 +1079,43 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         r3 = next(r for r in rows if r["item_id"] == "s2/c3")
         self.assertEqual((r3["scenario"], r3["scenario_seed"], r3["seed"]), ("s2", 1001, 1))
+
+    def test_cli_records_input_identity(self):
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        pr = self.write("p.jsonl", self.preds())
+        out = os.path.join(self.root, "out.json")
+        self.assertEqual(H.main(["--dataset", ds, "--predictions", pr, "--out", out]), 0)
+        with open(out) as f:
+            s = json.load(f)
+        sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()  # noqa: E731
+        ds_abs, pr_abs = str(Path(ds).resolve()), str(Path(pr).resolve())
+        self.assertEqual(s["dataset"], [ds])
+        self.assertEqual(s["dataset_resolved"], [ds_abs])
+        self.assertEqual(s["dataset_sha256"], {ds_abs: sha(ds)})
+        self.assertEqual((s["predictions_resolved"], s["predictions_sha256"]), (pr_abs, sha(pr)))
+        self.assertIs(s["allow_heldout"], False)
+
+    def test_cli_refuses_input_changed_between_hash_and_read(self):
+        # The file changes after the harness hashed it but before it is parsed: the summary would carry the
+        # first hash with metrics from the new bytes. The post-scoring re-check must refuse it.
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        pr = self.write("p.jsonl", self.preds())
+        out = os.path.join(self.root, "changed.json")
+        real_load = H.load_dataset
+
+        def load_after_edit(paths, *args, **kwargs):
+            with open(ds, "a") as f:
+                f.write("\n")  # same records, different bytes
+            return real_load(paths, *args, **kwargs)
+
+        with mock.patch.object(H, "load_dataset", side_effect=load_after_edit):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(H.main(["--dataset", ds, "--predictions", pr, "--out", out]), 2)
+        self.assertIn("changed while being scored", err.getvalue())
+        self.assertFalse(os.path.exists(out))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(H.main(["--dataset", os.path.join(self.root, "missing.jsonl"),
+                                     "--predictions", pr, "--out", out]), 2)  # unreadable input: refused, no traceback
 
     def test_join_on_id_not_candidate_id(self):
         # the same candidate in two scenarios with different labels

@@ -818,6 +818,17 @@ def load_reweight(arg: str) -> dict:
     return {str(k): float(v) for k, v in w.items()}
 
 
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as e:
+        raise DataError(f"cannot read {path}: {e}") from e
+    return digest.hexdigest()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", action="append", required=True, help="labelgen JSONL (repeatable)")
@@ -851,6 +862,9 @@ def main(argv=None) -> int:
                 cells = NC.load(a.name_cells)
             except (OSError, ValueError) as e:
                 raise DataError(f"--name-cells: {e}") from e
+        # Content identity for the tracker: hash the inputs before they are read and again after scoring;
+        # any change in between (before, during or after parsing) shows up as a mismatch and is refused.
+        digests = {str(Path(p).resolve()): _file_sha256(p) for p in [*a.dataset, a.predictions]}
         ds = load_dataset(a.dataset, a.allow_heldout, a.real_candidates)
         if is_real_file(a.predictions):
             guard_real_predictions(a.predictions, [], a.allow_heldout, a.real_candidates)
@@ -859,10 +873,19 @@ def main(argv=None) -> int:
         summary, items = evaluate(ds, predictions, LabelgenGate(a.gate_bin), a.snapshots,
                                   a.level, a.allow_heldout, reweight, a.require_transcript, a.redact,
                                   a.reweight_by, cells)
+        changed = sorted(p for p, h in digests.items() if _file_sha256(p) != h)
+        if changed:
+            raise DataError(f"input file(s) changed while being scored: {changed}")
     except (HeldOutError, DataError, GateUnavailable) as e:
         print(f"harness: {e}", file=sys.stderr)
         return 2
-    summary.update(dataset=a.dataset, predictions=a.predictions)
+    dataset_resolved = [str(Path(p).resolve()) for p in a.dataset]
+    predictions_resolved = str(Path(a.predictions).resolve())
+    summary.update(dataset=a.dataset, predictions=a.predictions,
+                   dataset_resolved=dataset_resolved,
+                   dataset_sha256={p: digests[p] for p in dataset_resolved},
+                   predictions_resolved=predictions_resolved,
+                   predictions_sha256=digests[predictions_resolved])
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, sort_keys=True)

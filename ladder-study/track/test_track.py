@@ -6,7 +6,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -151,41 +154,187 @@ class TestTracking(unittest.TestCase):
         self.assertTrue(path.is_file())
         self.assertEqual(json.loads(path.read_text())["status"], "failed")
 
+    FIXTURE = LADDER_STUDY / "eval" / "testdata" / "labelgen" / "tier1" / "churn.jsonl"
+
+    def fixture_predictions(self, records):
+        return [{"item_id": r["id"], "model_id": "tracking-test", "technique": "fixture", "seed": 0,
+                 "p_causal": 0.8} for r in records]
+
+    def run_harness(self, dataset_args, cwd, *extra, predictions=None):
+        """Run the real harness CLI from `cwd`; return the summary path it wrote."""
+        summary = self.predictions_dir / "summary.json"
+        result = subprocess.run(
+            [sys.executable, str(LADDER_STUDY / "eval" / "harness.py"),
+             *[a for d in dataset_args for a in ("--dataset", str(d))],
+             "--predictions", str(predictions or self.predictions), "--out", str(summary), *extra],
+            cwd=cwd, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return summary
+
+    def prepare_run(self, dataset):
+        """Copy the fixture to `dataset` and write matching predictions into the run directory."""
+        dataset.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.FIXTURE, dataset)
+        lines = self.FIXTURE.read_text(encoding="utf-8").splitlines()
+        records = [json.loads(line) for line in lines if line.strip()]
+        self.predictions.write_text(
+            "".join(json.dumps(r) + "\n" for r in self.fixture_predictions(records)), encoding="utf-8")
+        return records
+
+    def log(self, manifest, summary_path):
+        store = self.root / "mlruns"
+        return T.log_run(manifest, self.predictions_dir, self.predictions, summary_path, store.as_uri())
+
+    def assert_binding_refused(self, manifest, summary_path, pattern, manifest_written=True):
+        store = self.root / "mlruns"
+        with self.assertRaisesRegex(T.TrackingError, pattern):
+            self.log(manifest, summary_path)
+        self.assertEqual((self.predictions_dir / "manifest.json").is_file(), manifest_written)
+        self.assertFalse(store.exists(), "nothing may reach MLflow when binding fails")
+
+    def edit_summary(self, summary_path, **changes):
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+        for key, value in changes.items():
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = value
+        summary_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def heldout_dataset(self):
+        return self.root / "test_split" / "test.jsonl"
+
+    def test_same_named_file_in_another_cwd_is_refused(self):
+        cwd_a, cwd_b = self.root / "a", self.root / "b"
+        self.prepare_run(cwd_a / "data.jsonl")
+        summary = self.run_harness(["data.jsonl"], cwd_a)
+        # cwd B holds a different file under the same relative name.
+        self.prepare_run(cwd_b / "data.jsonl")
+        with (cwd_b / "data.jsonl").open("a", encoding="utf-8") as f:
+            f.write("\n")
+        manifest = self.make_manifest(dataset_paths=[cwd_b / "data.jsonl"])
+        previous = os.getcwd()
+        os.chdir(cwd_b)
+        try:
+            self.assert_binding_refused(manifest, summary, "harness summary datasets do not match the manifest")
+        finally:
+            os.chdir(previous)
+
+    def test_dataset_changed_after_harness_is_refused(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root)
+        with dataset.open("a", encoding="utf-8") as f:
+            f.write("\n")
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "harness summary datasets do not match the manifest")
+
+    def test_summary_without_hashes_refused(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root)
+        self.edit_summary(summary, dataset_sha256=None)
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "summary has no dataset hashes; rerun the harness")
+
+    def test_summary_without_allow_heldout_refused(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root)
+        self.edit_summary(summary, allow_heldout=None)
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "allow_heldout")
+
+    def test_predictions_mismatch_refused(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root)
+        with self.predictions.open("a", encoding="utf-8") as f:
+            f.write("\n")
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "predictions do not match")
+
+    def test_predictions_bound_by_path_not_only_content(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        elsewhere = self.root / "elsewhere" / "predictions.jsonl"
+        elsewhere.parent.mkdir()
+        shutil.copyfile(self.predictions, elsewhere)  # byte-identical, another path
+        summary = self.run_harness([dataset], self.root, predictions=elsewhere)
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "predictions do not match")
+
+    def test_summary_scoring_a_subset_of_the_manifest_datasets_refused(self):
+        val = self.root / "val_data" / "val.jsonl"
+        train = self.root / "train_data" / "train.jsonl"
+        self.prepare_run(val)
+        self.prepare_run(train)
+        with train.open("a", encoding="utf-8") as f:
+            f.write("\n")  # same records, another digest
+        summary = self.run_harness([val], self.root)  # the harness scored val only
+        manifest = self.make_manifest(dataset_paths=[train, val])
+        self.assert_binding_refused(manifest, summary, "harness summary datasets do not match the manifest")
+
+    def test_dataset_resolved_must_match_hash_keys(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root)
+        self.edit_summary(summary, dataset_resolved=[str(self.root / "other_data" / "other.jsonl")])
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary,
+                                    "dataset_resolved does not match its dataset_sha256 keys")
+
+    def test_summary_without_predictions_hash_refused(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root)
+        self.edit_summary(summary, predictions_sha256=None)
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "summary has no predictions hash; rerun the harness")
+
+    def test_allow_heldout_summary_refused_outside_analysis_run(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root, "--allow-heldout")
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "allow_heldout: true")
+
+    def test_heldout_summary_refused_outside_analysis_run(self):
+        heldout = self.heldout_dataset()
+        self.prepare_run(heldout)
+        summary = self.run_harness([heldout], self.root)
+        manifest = self.make_manifest(dataset_paths=[heldout])
+        # Through log_run the manifest's own guard refuses first; the binding refuses on its own too.
+        self.assert_binding_refused(manifest, summary, "held-out", manifest_written=False)
+        data = json.loads(summary.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(T.TrackingError, "held-out dataset paths .* refused"):
+            T.bind_summary(manifest, data)
+
+    def test_heldout_summary_allowed_in_analysis_run(self):
+        heldout = self.heldout_dataset()
+        self.prepare_run(heldout)
+        summary = self.run_harness([heldout], self.root, "--allow-heldout")
+        selected_path = self.root / "selected.json"
+        selected_path.write_text(json.dumps({"run-1": {"config": "best-on-validation"}}), encoding="utf-8")
+        manifest = self.make_manifest(dataset_paths=[heldout], analysis_run=True,
+                                      selected_configs_path=selected_path)
+        data = json.loads(summary.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(T.TrackingError, "selected configs"):
+            T.bind_summary(dict(manifest, selected_configs={}), data)
+        T.bind_summary(manifest, data, self.predictions)
+        if HAS_MLFLOW:
+            self.log(manifest, summary)
+            self.assertTrue((self.root / "mlruns").exists())
+
     @unittest.skipUnless(HAS_MLFLOW, "mlflow-skinny is not installed")
     def test_logs_real_harness_summary_to_local_mlflow(self):
-        eval_dir = LADDER_STUDY / "eval"
-        if str(eval_dir) not in sys.path:
-            sys.path.insert(0, str(eval_dir))
-        import harness
-
-        fixture = eval_dir / "testdata" / "labelgen" / "tier1" / "churn.jsonl"
-        records = harness.read_jsonl(str(fixture))
-        predictions = []
-        for record in records:
-            predictions.append({
-                "item_id": record["id"],
-                "model_id": "tracking-test",
-                "technique": "fixture",
-                "seed": 0,
-                "p_causal": 0.8,
-            })
-        dataset = harness.load_dataset([str(fixture)])
-        summary, _ = harness.evaluate(dataset, predictions)
-        summary["dataset"] = [str(fixture)]
-        summary["predictions"] = str(self.predictions)
-        summary_path = self.root / "harness-summary.json"
-        summary_path.write_text(json.dumps(summary, allow_nan=False), encoding="utf-8")
-        self.predictions.write_text(
-            "".join(json.dumps(row) + "\n" for row in predictions), encoding="utf-8")
-        manifest = self.make_manifest(dataset_paths=[fixture])
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary_path = self.run_harness([dataset], self.root)
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        manifest = self.make_manifest(dataset_paths=[dataset])
         tracking_path = self.root / "mlruns"
-        manifest_path = T.log_run(
-            manifest,
-            self.predictions_dir,
-            self.predictions,
-            summary_path,
-            tracking_path.as_uri(),
-        )
+        manifest_path = self.log(manifest, summary_path)
         self.assertTrue(manifest_path.is_file())
 
         from mlflow import MlflowClient
