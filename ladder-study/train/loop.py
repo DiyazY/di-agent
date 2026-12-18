@@ -29,16 +29,23 @@ under ``warm_start``. Every run records its own adapter's hash under
 ``training.adapter_sha256`` (``adapter_sha256``: sha256 over each adapter file's
 relative path and sha256, in path order).
 
-Encoding (``encode``). A ``Conversation`` is a chat (system, user, assistant, tool …
-messages, optionally the tool schemas offered) rendered with the tokenizer's own chat
-template, as the served model renders it. Every assistant message is a target: its
-tokens get their ids as labels, every other token (system, user, tool results, and the
-assistant header the generation prompt supplies at inference) gets ``-100``. Spans are
-found by rendering growing prefixes, and the encoding is refused (``ChatTemplateError``)
-when a prefix does not render as a prefix of the longer chat, or when tokenizing the
-spans one by one does not give the tokens of the whole text -- so a template that
-rewrites earlier turns, or a span boundary inside a token, fails loudly instead of
-training on mislabelled tokens. No truncation: a sequence is trained whole.
+Encoding (``encode_turns``). A ``Conversation`` is a chat (system, user, assistant, tool
+… messages, optionally the tool schemas offered) rendered with the tokenizer's own chat
+template, as the served model renders it. Each assistant message ``k`` is one training
+example, built as inference sees it: the context is the template's rendering of
+``messages[:k]`` with the generation prompt (thinking on or off per ``template_kwargs``),
+all ``-100``; the target is what rendering ``messages[:k+1]`` -- turn ``k`` as the final
+message -- adds after that context (the turn's tokens and its end of turn). Qwen3's
+template renders the final assistant turn with a ``<think>…</think>`` block (empty
+without reasoning) but an earlier turn without reasoning bare, so one sequence for the
+whole chat cannot match what inference renders for every turn; one example per turn
+does. The encoding is refused (``ChatTemplateError``) when a turn's rendering does not
+extend its context, or when tokenizing context and target apart does not give the
+tokens of the whole text -- so a span boundary inside a token fails loudly instead of
+training on mislabelled tokens. ``encode`` is the one example of a single-turn (tier-1)
+conversation. ``run`` encodes the data once (``preflight_encode``) before the out dir is
+claimed and before any model is loaded, so a template refusal costs no model work. No
+truncation: a sequence is trained whole.
 
 Fixed here because the plan does not fix them (each recorded in the manifest's
 config or noted in the README): LoRA on every linear layer (``all-linear``), dropout 0;
@@ -136,44 +143,69 @@ def _ids(tokenizer, text: str) -> list:
     return list(tokenizer(text, add_special_tokens=False)["input_ids"]) if text else []
 
 
-def encode(tokenizer, conv: Conversation) -> Example:
-    """Token ids and labels of one conversation; see the module docstring."""
+def encode_turns(tokenizer, conv: Conversation) -> tuple:
+    """One ``Example`` per assistant message, in order; see the module docstring.
+
+    For assistant message ``k`` the context is the chat template's rendering of
+    ``messages[:k]`` with the generation prompt -- exactly what the served model is given
+    when it generates that turn (thinking on or off as ``conv.template_kwargs`` say) -- and
+    the target is what the rendering of ``messages[:k+1]``, turn ``k`` as the final message,
+    adds after that context. Refused (``ChatTemplateError``) when that rendering does not
+    extend the context, when tokenizing context and target apart differs from tokenizing
+    them whole, or when a turn has no target tokens."""
     msgs = list(conv.messages)
-    spans: list[tuple[str, bool]] = []
-    done = ""
-    for i, m in enumerate(msgs):
+    out = []
+    for k, m in enumerate(msgs):
         if m.get("role") != "assistant":
             continue
-        before = _render(tokenizer, msgs[:i], conv, gen=False)
-        prompt = _render(tokenizer, msgs[:i], conv, gen=True)
-        after = _render(tokenizer, msgs[:i + 1], conv, gen=False)
-        for short, long_ in ((done, before), (before, prompt), (before, after)):
-            if not long_.startswith(short):
-                raise ChatTemplateError(f"{conv.item_id}: message {i}: the chat template does not render a prefix "
-                                        "of the conversation as a prefix of the longer one")
-        spans.append((before[len(done):], False))
-        header, turn = prompt[len(before):], after[len(before):]
-        k = 0
-        while k < min(len(header), len(turn)) and header[k] == turn[k]:
-            k += 1
-        spans += [(turn[:k], False), (turn[k:], True)]
-        done = after
-    full = _render(tokenizer, msgs, conv, gen=False)
-    if not full.startswith(done):
-        raise ChatTemplateError(f"{conv.item_id}: the full chat does not extend its last assistant turn")
-    spans.append((full[len(done):], False))
-    ids: list[int] = []
-    labels: list[int] = []
-    for text, train in spans:
-        t = _ids(tokenizer, text)
-        ids += t
-        labels += t if train else [IGNORE_INDEX] * len(t)
-    if ids != _ids(tokenizer, full):
-        raise ChatTemplateError(f"{conv.item_id}: tokenizing the spans apart differs from tokenizing the chat whole "
-                                "(a span boundary falls inside a token)")
-    if not any(x != IGNORE_INDEX for x in labels):
+        context = _render(tokenizer, msgs[:k], conv, gen=True)
+        whole = _render(tokenizer, msgs[:k + 1], conv, gen=False)
+        if not whole.startswith(context):
+            raise ChatTemplateError(f"{conv.item_id}: message {k}: the chat template does not render the turn as an "
+                                    "extension of its generation prompt (the context the model sees at inference)")
+        c_ids, t_ids = _ids(tokenizer, context), _ids(tokenizer, whole[len(context):])
+        if c_ids + t_ids != _ids(tokenizer, whole):
+            raise ChatTemplateError(f"{conv.item_id}: message {k}: tokenizing the context and the turn apart differs "
+                                    "from tokenizing them whole (a span boundary falls inside a token)")
+        if not t_ids:
+            raise ChatTemplateError(f"{conv.item_id}: message {k}: no target tokens")
+        out.append(Example(conv.item_id, tuple(c_ids + t_ids), tuple([IGNORE_INDEX] * len(c_ids) + t_ids)))
+    if not out:
         raise ChatTemplateError(f"{conv.item_id}: no target tokens")
-    return Example(conv.item_id, tuple(ids), tuple(labels))
+    return tuple(out)
+
+
+def encode(tokenizer, conv: Conversation) -> Example:
+    """The one ``Example`` of a conversation with a single assistant turn (tier 1); a
+    multi-turn conversation is refused here -- use ``encode_turns``."""
+    exs = encode_turns(tokenizer, conv)
+    if len(exs) != 1:
+        raise ChatTemplateError(f"{conv.item_id}: {len(exs)} assistant turns encode to {len(exs)} examples; "
+                                "use encode_turns")
+    return exs[0]
+
+
+def encode_all(tokenizer, data: Sequence[Conversation]) -> list:
+    """Every conversation's examples (``encode_turns``), flattened in order."""
+    return [ex for c in data for ex in encode_turns(tokenizer, c)]
+
+
+def preflight_encode(tokenizer, data: Sequence) -> None:
+    """Encode every ``Conversation`` in ``data`` -- directly, or as a preference pair's
+    ``chosen`` / ``rejected`` -- so a chat-template refusal happens before the out dir is
+    claimed and before any model is loaded. Items of other kinds are left to ``make_step``."""
+    for x in data:
+        for c in (x,) if isinstance(x, Conversation) else (getattr(x, "chosen", None), getattr(x, "rejected", None)):
+            if isinstance(c, Conversation):
+                encode_turns(tokenizer, c)
+
+
+def load_tokenizer(cfg: TrainConfig):
+    """The pinned student's tokenizer alone (``repo@revision`` from STUDY.lock)."""
+    require_torch()
+    from transformers import AutoTokenizer
+    pin = cfg.student_pin
+    return AutoTokenizer.from_pretrained(pin.repo, revision=pin.revision)
 
 
 def hash_read(path: str | os.PathLike) -> tuple[bytes, str]:
@@ -216,10 +248,10 @@ def collate(examples: Sequence[Example], pad_id: int) -> dict:
 
 
 def supervised_step(model, tokenizer, data: Sequence[Conversation], cfg: TrainConfig) -> Callable[[int], float]:
-    """SFT / distillation: one AdamW step per batch of encoded conversations, loss on
-    target tokens only (the model's mean over labels != -100)."""
+    """SFT / distillation: one AdamW step per batch of examples (one per assistant turn,
+    ``encode_all``), loss on target tokens only (the model's mean over labels != -100)."""
     require_torch()
-    examples = [encode(tokenizer, c) for c in data]
+    examples = encode_all(tokenizer, data)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     if pad_id is None:
         raise ValueError("tokenizer has neither a pad nor an eos token")
@@ -414,6 +446,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
         raise ValueError("no training data")
     MF.check_read_hashes(cfg, read_hashes)  # before the out dir, the clock and any model work
     warm = check_warm_start(cfg, read_hashes) if cfg.technique in WARM_STARTED else None
+    preflight_encode(tokenizer if tokenizer is not None else load_tokenizer(cfg), data)  # a template refusal: no model
     out = Path(out_dir)
     if (out / MF.MANIFEST_NAME).exists() or (out / ADAPTER_DIR).exists():
         raise FileExistsError(f"{out} holds a run already; a run is never overwritten")

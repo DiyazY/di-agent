@@ -76,6 +76,148 @@ class TestEncode(unittest.TestCase):
             L.encode(self.tok, conv())
 
 
+TOOLS = ({"type": "function", "function": {"name": "get_property", "parameters": {"type": "object"}}},)
+
+
+def tier2(variant, reasoning_on_call=False):
+    """A tier-2 episode: tool call -> tool result -> answer. The reasoning variant has
+    reasoning on the answer and, unless ``reasoning_on_call``, none on the call."""
+    call = {"role": "assistant", "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_property",
+                                                                         "arguments": '{"id":"m1"}'}}]}
+    answer = {"role": "assistant", "content": '{"suggested_action":"confirm"}'}
+    if variant == "reasoning":
+        answer["reasoning_content"] = "it drives it"
+        if reasoning_on_call:
+            call["reasoning_content"] = "look up both ends"
+    msgs = ({"role": "system", "content": SYSTEM}, {"role": "user", "content": USER}, call,
+            {"role": "tool", "content": '{"value":0.5}', "tool_call_id": "c1"}, answer)
+    return L.Conversation("t2", msgs, tools=TOOLS, template_kwargs={"enable_thinking": variant == "reasoning"})
+
+
+def targets(tok, exs):
+    return [tok.decode([t for t, lab in zip(ex.input_ids, ex.labels) if lab != L.IGNORE_INDEX]) for ex in exs]
+
+
+def check_turns_as_inference(case, tok, conv, exs):
+    """Each example is (generation-prompt context, masked) + (the turn as the final message)."""
+    turns = [k for k, m in enumerate(conv.messages) if m["role"] == "assistant"]
+    case.assertEqual(len(exs), len(turns))
+    for k, ex in zip(turns, exs):
+        kw = dict(tools=list(conv.tools) if conv.tools else None, tokenize=False, **conv.template_kwargs)
+        context = tok.apply_chat_template(list(conv.messages[:k]), add_generation_prompt=True, **kw)
+        whole = tok.apply_chat_template(list(conv.messages[:k + 1]), add_generation_prompt=False, **kw)
+        n = len(tok(context, add_special_tokens=False)["input_ids"])
+        case.assertEqual(list(ex.input_ids), tok(whole, add_special_tokens=False)["input_ids"])
+        case.assertEqual(list(ex.input_ids[:n]), tok(context, add_special_tokens=False)["input_ids"])
+        case.assertTrue(all(lab == L.IGNORE_INDEX for lab in ex.labels[:n]))
+        case.assertEqual(list(ex.labels[n:]), list(ex.input_ids[n:]))
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestEncodeTurns(unittest.TestCase):  # final review of #115: train exactly what inference renders
+    def setUp(self):
+        self.model, self.tok = tiny([SYSTEM, USER, "A B C", "get_property", '{"id":"m1"}', '{"value":0.5}',
+                                     '{"suggested_action":"confirm"}', "it drives it", "look up both ends"])
+
+    def test_the_test_template_renders_the_final_turn_like_qwen3(self):
+        conv_ = tier2("answer")
+        full = self.tok.apply_chat_template(list(conv_.messages), tools=list(TOOLS), tokenize=False,
+                                            enable_thinking=False)
+        upto_call = self.tok.apply_chat_template(list(conv_.messages[:3]), tools=list(TOOLS), tokenize=False,
+                                                 enable_thinking=False)
+        self.assertIn("assistant <think> </think> ", upto_call)  # final: an empty think block
+        self.assertNotIn("<think>", full.split("<|im_start|> tool")[0])  # earlier, no reasoning: bare
+        self.assertFalse(full.startswith(upto_call))  # so one sequence for the whole chat cannot be prefix-built
+
+    def test_tier2_answer_variant_one_example_per_turn(self):
+        conv_ = tier2("answer")
+        exs = L.encode_turns(self.tok, conv_)
+        check_turns_as_inference(self, self.tok, conv_, exs)
+        self.assertEqual(targets(self.tok, exs), ['<tool_call> get_property {"id":"m1"} </tool_call> <|im_end|>',
+                                                  '{"suggested_action":"confirm"} <|im_end|>'])
+        self.assertIn('{"value":0.5}', self.tok.decode(exs[1].input_ids))  # the tool result is context
+
+    def test_tier2_reasoning_variant_with_reasoning_missing_on_an_earlier_turn(self):
+        for on_call in (False, True):
+            conv_ = tier2("reasoning", reasoning_on_call=on_call)
+            exs = L.encode_turns(self.tok, conv_)
+            check_turns_as_inference(self, self.tok, conv_, exs)
+            first = "<think> look up both ends </think>" if on_call else "<think> </think>"
+            self.assertEqual(targets(self.tok, exs),
+                             [first + ' <tool_call> get_property {"id":"m1"} </tool_call> <|im_end|>',
+                              '<think> it drives it </think> {"suggested_action":"confirm"} <|im_end|>'])
+
+    def test_tier1_is_one_example_the_whole_chat(self):
+        ex = L.encode(self.tok, conv())
+        self.assertEqual(L.encode_turns(self.tok, conv()), (ex,))
+        whole = self.tok.apply_chat_template(list(conv().messages), tokenize=False, enable_thinking=False)
+        self.assertEqual(list(ex.input_ids), self.tok(whole, add_special_tokens=False)["input_ids"])
+
+    def test_encode_refuses_a_multi_turn_chat(self):
+        with self.assertRaises(L.ChatTemplateError):
+            L.encode(self.tok, tier2("answer"))
+
+    def test_a_turn_that_does_not_extend_its_generation_prompt_is_refused(self):
+        # a generation prompt with an empty think block the final turn is not rendered with
+        self.tok.chat_template = self.tok.chat_template.replace(
+            "(loop.last or m.reasoning_content)", "m.reasoning_content")
+        with self.assertRaises(L.ChatTemplateError):
+            L.encode_turns(self.tok, tier2("answer"))
+
+
+QWEN3 = ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca")  # STUDY.lock's student_0_6b
+
+
+def real_qwen3_tokenizer():
+    if not TRAIN_STACK:
+        return None
+    from transformers import AutoTokenizer
+    try:
+        return AutoTokenizer.from_pretrained(QWEN3[0], revision=QWEN3[1], local_files_only=True)
+    except (OSError, ValueError):
+        return None
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestRealQwen3Tokenizer(unittest.TestCase):
+    """The pinned student's own tokenizer and chat template, from the local HF cache only."""
+
+    def setUp(self):
+        self.tok = real_qwen3_tokenizer()
+        if self.tok is None:
+            self.skipTest(f"{QWEN3[0]}@{QWEN3[1][:8]} is not in the local Hugging Face cache")
+
+    def test_the_pin_is_study_locks(self):
+        self.assertEqual(C.read_lock()["student_0_6b"], "@".join(QWEN3))
+
+    def test_tier2_answer_variant(self):
+        conv_ = tier2("answer")
+        exs = L.encode_turns(self.tok, conv_)
+        check_turns_as_inference(self, self.tok, conv_, exs)
+        self.assertEqual(targets(self.tok, exs),
+                         ['<tool_call>\n{"name": "get_property", "arguments": {"id":"m1"}}\n</tool_call><|im_end|>\n',
+                          '{"suggested_action":"confirm"}<|im_end|>\n'])
+        ctx = self.tok.decode(exs[1].input_ids[:exs[1].labels.index(next(x for x in exs[1].labels if x != -100))])
+        self.assertTrue(ctx.endswith("<tool_response>\n{\"value\":0.5}\n</tool_response><|im_end|>\n"
+                                     "<|im_start|>assistant\n<think>\n\n</think>\n\n"), ctx[-200:])
+
+    def test_tier2_reasoning_variant_with_reasoning_missing_on_an_earlier_turn(self):
+        conv_ = tier2("reasoning")
+        exs = L.encode_turns(self.tok, conv_)
+        check_turns_as_inference(self, self.tok, conv_, exs)
+        self.assertEqual(targets(self.tok, exs),
+                         ['<think>\n\n</think>\n\n<tool_call>\n{"name": "get_property", "arguments": {"id":"m1"}}\n'
+                          '</tool_call><|im_end|>\n',
+                          '<think>\nit drives it\n</think>\n\n{"suggested_action":"confirm"}<|im_end|>\n'])
+
+    def test_tier1_target_is_the_letter_and_the_sequence_the_whole_chat(self):
+        ex = L.encode(self.tok, conv(answer="A"))
+        self.assertEqual(targets(self.tok, [ex]), ["A<|im_end|>\n"])
+        whole = self.tok.apply_chat_template(list(conv(answer="A").messages), tokenize=False, enable_thinking=False)
+        self.assertEqual(list(ex.input_ids), self.tok(whole, add_special_tokens=False)["input_ids"])
+
+
 @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
 class TestRun(unittest.TestCase):
     def setUp(self):
@@ -168,6 +310,18 @@ class TestRun(unittest.TestCase):
         for d in ("a", "b", "c"):
             self.assertFalse((self.root / d / "manifest.json").exists())
 
+
+    def test_a_template_refusal_comes_before_any_model_work(self):  # final review of #115
+        m, t = self.model()
+        t.chat_template = ("{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
+                           "{% if add_generation_prompt %}assistant:{% endif %}")
+        clock = [0.0]
+
+        def make_step(*a):
+            raise AssertionError("make_step reached: the model was set up before the encoding was checked")
+        with self.assertRaises(L.ChatTemplateError):
+            self.run_(self.cfg(), "run", model=m, tokenizer=t, make_step=make_step, clock=lambda: clock[0])
+        self.assertFalse((self.root / "run").exists())  # no out dir, no manifest, no clock
 
     # --- review round 1 -----------------------------------------------------------
 

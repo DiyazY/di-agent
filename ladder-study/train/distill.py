@@ -26,7 +26,9 @@ Teacher-traces JSONL, one trace per line, exactly these keys:
                      turns ``{"role": "assistant", "content", "tool_calls"?, "reasoning"?}``
                      and tool results ``{"role": "tool", "content", "tool_call_id"}``, ending
                      in an assistant answer without tool calls
-``tools``            tier 2: the tool schemas the episode offered (``labelgen tools -schemas``)
+``tools``            tier 2: the tool schemas the episode offered (``labelgen tools -schemas``):
+                     their names must be the item's registry's as STUDY.lock pins them, and
+                     every trace of one item must offer identical schemas
 ``gate_passed``      tier 2: the gate's verdict on the answer (bool); tier 1: null -- tier 1
                      has no gate, so its rejection rests on ``decision_correct`` alone
 ``decision_correct`` bool, scored by the harness against the record
@@ -83,10 +85,46 @@ TRACE_KEYS_1 = {"item_id", "tier", "variant", "question", "completion", "reasoni
 TRACE_KEYS_2 = {"item_id", "tier", "variant", "messages", "tools", "gate_passed", "decision_correct",
                 "teacher_version_id"}
 THINK_TAG = "<think>"
+# The tools a tier-2 episode is offered are its record's toolserver registry's, pinned in
+# STUDY.lock by name (``pilot/tier2_llm.schemas`` asks ``labelgen tools -schemas`` for them).
+REGISTRY_TOOLS = {"review": "tier2_tools", "explain": "explain_served_from_snapshots"}
 
 
 class TraceError(ValueError):
     """A teacher-traces file distillation must not train on."""
+
+
+def registry_tool_names(registry, lock_path=None, err: type = TraceError) -> list[str]:
+    """The tool names STUDY.lock pins for a toolserver registry."""
+    key = REGISTRY_TOOLS.get(registry)
+    if key is None:
+        raise err(f"registry {registry!r} has no tools pinned in STUDY.lock ({sorted(REGISTRY_TOOLS)})")
+    lock = read_lock(lock_path) if lock_path else read_lock()
+    raw = lock.get(key, "")
+    if not (raw.startswith("[") and raw.endswith("]")):
+        raise err(f"STUDY.lock {key} is not a [name, ...] list: {raw!r}")
+    return [n.strip() for n in raw[1:-1].split(",") if n.strip()]
+
+
+def check_offered_tools(tools, rec: dict, where: str, err: type = TraceError) -> None:
+    """A tier-2 episode's offered ``tools``: a non-empty list of schema objects (each with a
+    ``function`` object) whose names are exactly the record's registry's (STUDY.lock;
+    ``registry`` defaults to ``review`` as ``pilot/tier2_llm.py`` defaults it). A trace
+    offering other tools would train the student on a prompt evaluation never shows."""
+    if not isinstance(tools, list) or not tools:
+        raise err(f"{where}: tools must be the non-empty list of tool schemas offered")
+    if not all(isinstance(t, dict) and isinstance(t.get("function"), dict) for t in tools):
+        raise err(f"{where}: every offered tool must be a schema object with a 'function' object")
+    names = [t["function"].get("name") for t in tools]
+    want = registry_tool_names(rec.get("registry") or "review", err=err)
+    if sorted(map(str, names)) != sorted(want):
+        raise err(f"{where}: offered tools {names}, the record's registry {rec.get('registry')!r} offers "
+                  f"{want} (STUDY.lock)")
+
+
+def tools_key(tools) -> str:
+    """The offered tools' identity: every episode of one item shares one prompt."""
+    return json.dumps(tools, sort_keys=True)
 
 
 def _bool(v, name: str, where: str) -> bool:
@@ -231,11 +269,17 @@ def select(traces: list[dict], records: dict[str, dict], cfg: TrainConfig, lock_
     """Validate the whole file (refusing it on any bad trace), then keep the traces of
     the config's variant that pass the rejection rule. Returns (kept, report)."""
     seen = set()
+    item_tools: dict[str, str] = {}
     for n, t in enumerate(traces, 1):
         where = f"trace {n}"
         check_trace(t, cfg.tier, where)
         if t["item_id"] not in records:
             raise TraceError(f"{where}: item {t['item_id']!r} is not a trainable item of the config's training files")
+        if cfg.tier == 2:
+            check_offered_tools(t["tools"], records[t["item_id"]], where)
+            if item_tools.setdefault(t["item_id"], tools_key(t["tools"])) != tools_key(t["tools"]):
+                raise TraceError(f"{where}: {t['item_id']} offered other tools than its earlier traces; all traces "
+                                 "of one item share one prompt")
         if t["teacher_version_id"] != lock_teacher:
             raise TraceError(f"{where}: teacher_version_id {t['teacher_version_id']!r} is not STUDY.lock's "
                              f"{lock_teacher!r}")
