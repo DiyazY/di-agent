@@ -160,13 +160,13 @@ class TestTracking(unittest.TestCase):
         return [{"item_id": r["id"], "model_id": "tracking-test", "technique": "fixture", "seed": 0,
                  "p_causal": 0.8} for r in records]
 
-    def run_harness(self, dataset_args, cwd, *extra):
+    def run_harness(self, dataset_args, cwd, *extra, predictions=None):
         """Run the real harness CLI from `cwd`; return the summary path it wrote."""
         summary = self.predictions_dir / "summary.json"
         result = subprocess.run(
             [sys.executable, str(LADDER_STUDY / "eval" / "harness.py"),
              *[a for d in dataset_args for a in ("--dataset", str(d))],
-             "--predictions", str(self.predictions), "--out", str(summary), *extra],
+             "--predictions", str(predictions or self.predictions), "--out", str(summary), *extra],
             cwd=cwd, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         return summary
@@ -253,6 +253,44 @@ class TestTracking(unittest.TestCase):
             f.write("\n")
         manifest = self.make_manifest(dataset_paths=[dataset])
         self.assert_binding_refused(manifest, summary, "predictions do not match")
+
+    def test_predictions_bound_by_path_not_only_content(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        elsewhere = self.root / "elsewhere" / "predictions.jsonl"
+        elsewhere.parent.mkdir()
+        shutil.copyfile(self.predictions, elsewhere)  # byte-identical, another path
+        summary = self.run_harness([dataset], self.root, predictions=elsewhere)
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "predictions do not match")
+
+    def test_summary_scoring_a_subset_of_the_manifest_datasets_refused(self):
+        val = self.root / "val_data" / "val.jsonl"
+        train = self.root / "train_data" / "train.jsonl"
+        self.prepare_run(val)
+        self.prepare_run(train)
+        with train.open("a", encoding="utf-8") as f:
+            f.write("\n")  # same records, another digest
+        summary = self.run_harness([val], self.root)  # the harness scored val only
+        manifest = self.make_manifest(dataset_paths=[train, val])
+        self.assert_binding_refused(manifest, summary, "harness summary datasets do not match the manifest")
+
+    def test_dataset_resolved_must_match_hash_keys(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root)
+        self.edit_summary(summary, dataset_resolved=[str(self.root / "other_data" / "other.jsonl")])
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary,
+                                    "dataset_resolved does not match its dataset_sha256 keys")
+
+    def test_summary_without_predictions_hash_refused(self):
+        dataset = self.root / "val_data" / "val.jsonl"
+        self.prepare_run(dataset)
+        summary = self.run_harness([dataset], self.root)
+        self.edit_summary(summary, predictions_sha256=None)
+        manifest = self.make_manifest(dataset_paths=[dataset])
+        self.assert_binding_refused(manifest, summary, "summary has no predictions hash; rerun the harness")
 
     def test_allow_heldout_summary_refused_outside_analysis_run(self):
         dataset = self.root / "val_data" / "val.jsonl"
