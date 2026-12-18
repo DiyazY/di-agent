@@ -110,6 +110,7 @@ preflight_refuse() {
         fi
     fi
     printf 'preflight: %s\n' "${fails[@]}" >&2
+    echo "preflight refused; keep the evidence in $out and retry with a new directory" >&2
     return 1
 }
 
@@ -522,9 +523,10 @@ run() {
     plan=$(jq -c --arg s "$SESSION" '(.sessions + (.rehearsal // []))[] | select(.session == $s)' "$plans")
     [ -n "$plan" ] || die "no session $SESSION in $plans"
     [ -n "$CAPTURE_DIR" ] || die "$CONFIG names no loops.review.decision.capture_dir (backend capture)"
-    if ! preflight "$OUT"; then
-        die "preflight refused; keep the evidence in $OUT and retry with a new directory"
-    fi
+    # A plain call, never `if ! preflight` or `preflight || ...`: either form turns errexit off for
+    # preflight's whole body, so a failing step would carry on and record wrong facts. A refusal
+    # exits here with preflight_refuse's message and hint.
+    preflight "$OUT"
     jq . <<<"$plan" >"$OUT/plan.json"
     check_binary
     local base hold tail waves gap

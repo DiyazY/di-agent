@@ -820,6 +820,37 @@ class TestCollectScript(unittest.TestCase):
             self.assertIn("agent missing", result.stderr)
             self.assertIn("jq failed to serialize preflight refusal details", result.stderr)
 
+    def test_run_calls_preflight_with_errexit_in_force(self):
+        """Final review of #103: `if ! preflight` (or `preflight || ...`) turns errexit off inside
+        preflight, so a failing step carries on and preflight still says ok. run() must call it
+        plainly under the script's `set -euo pipefail`, and a mid-body failure must stop run."""
+        with open(COLLECT) as fh:
+            text = fh.read()
+        self.assertIn("set -euo pipefail", text[:4000])
+        body = subprocess.check_output(["sed", "-n", "/^run()/,/^}/p", COLLECT], text=True)
+        calls = [ln.strip() for ln in body.splitlines() if re.match(r"\s*(if\s+!\s*)?preflight\b", ln) or re.search(r"\bpreflight\s+\"\$OUT\"\s*\|\|", ln)]
+        self.assertEqual(calls, ['preflight "$OUT"'])
+        # The behaviour the plain call relies on: a failing step inside the function stops the script.
+        demo = ('set -euo pipefail\n'
+                'preflight() { local x; x=$(false); echo "preflight ok"; }\n'
+                'run() { preflight "$OUT"; echo "session started"; }\n'
+                'OUT=/nonexistent; run\n')
+        result = subprocess.run(["bash", "-c", demo], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("session started", result.stdout)
+        self.assertNotIn("preflight ok", result.stdout)
+
+    def test_preflight_refusal_prints_the_retry_hint(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "session")
+            os.makedirs(out)
+            function = subprocess.check_output(
+                ["sed", "-n", "/^preflight_refuse()/,/^}/p", COLLECT], text=True)
+            script = f'OUT="{out}"\n{function}\npreflight_refuse "$OUT" \'[]\' "agent missing"\n'
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("keep the evidence in " + out + " and retry with a new directory", result.stderr)
+
     def test_stage_list_prints_hashes_for_node_files(self):
         with tempfile.TemporaryDirectory() as root:
             here = os.path.join(root, "ladder-study", "realset")
