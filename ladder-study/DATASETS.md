@@ -25,7 +25,7 @@ and `gen/tier2_tasks.py` builds the tier-2 tasks from it. `gen/README.md` descri
 | Item | Value | Source |
 |---|---|---|
 | Study pin | tag `ladder-study-v1`, commit `34027faaf7778205779d8dc819f4661140346ae2` | `STUDY.lock` (`di_agent_commit`) |
-| Checkout used for the build | `c854214174c32142503835286f9aad10a989400c` (a descendant of the pin; `ladder-study/gen/` and `semantic-map/domain_spec.json` are identical to the pin's) | build log `BUILD.txt` |
+| Checkout used for the build | `c854214174c32142503835286f9aad10a989400c` (a descendant of the pin; `ladder-study/gen/` and `semantic-map/domain_spec.json` are identical to the pin's) | the build's `BUILD.txt`, published with the data |
 | `labelgen` binary | built from `34027fa`, SHA-256 `6549cc1a6c7f4ac0581e71bf94a2bf754d06082d01b49241e00e4b11d2838455` | `BUILD.txt` |
 | Domain spec | `semantic-map/domain_spec.json`, SHA-256 `0e2030e88b111a481198f8ba8c57331069451a39f04791902de89b2e45b8c6f3` | `labelgen/summary.json` (`domain.sha256`) |
 | Tier-0 rules, renderer | `composition`, `persistent-correlation`; renderer `text` (`text-v2`) | `STUDY.lock` |
@@ -33,11 +33,13 @@ and `gen/tier2_tasks.py` builds the tier-2 tasks from it. `gen/README.md` descri
 **Rebuilding.** The build recipe, with its commands, is in `ladder-study/README.md` (*Building the simulated datasets*).
 It uses the generator defaults with no generation flags, seed 0, 360 scenarios per family, and `labelgen` built from
 `di_agent_commit`. The build is deterministic. An independent rebuild gave byte-identical tier-0, tier-1 and tier-2
-files and an identical snapshot set. The two JSON reports record the absolute input path, so they match only when the
-data directory is the same or once `source` is removed (`ladder-study/README.md`). `sens-v1` uses the same recipe with
+files and an identical snapshot set. The JSON reports record absolute paths (`source` in `split.json` and `tier2.json`, `domain.path` in
+`labelgen/summary.json`), so they match only for the same directories or once those fields are removed
+(`ladder-study/README.md`). `sens-v1` uses the same recipe with
 `families.py --family saturation` and `--family twin`, `--count 360 --seed 0 --hidden-exact-p 0`. It therefore has the
 same scenario seeds as `sim-v1`'s held-out scenarios. The datasets are generated and are not committed:
-`ladder-study/.gitignore` ignores `data/`, and this card is force-added.
+`ladder-study/.gitignore` ignores `data/`, the generated-output directory, so this card lives beside it as
+`ladder-study/DATASETS.md`.
 
 ## 2. Families, splits and records
 
@@ -58,7 +60,9 @@ The held-out families are structurally new. No training family has steep couplin
 - test holds the held-out families only.
 - train and val hold the other five families. The split is **by scenario**: all of one scenario's tier-0, tier-1 and
   tier-2 records go to the same set.
-- val is about 5% of each training family's scenarios, chosen as those with the smallest `sha256("<seed>:<scenario>")`.
+- val is about 5% of each training family's scenarios before the cap, chosen as those with the smallest
+  `sha256("<seed>:<scenario>")`. The cap then trims whole scenarios, so after it `churn` has 11 val scenarios and
+  the other training families 18 each.
 - `tier2_tasks.py` recomputes the same assignment, so each tier-2 task lands in the set that holds its scenario.
 - `split.py` refuses real records (`source: "real"`, or a path component that starts with `real`).
 
@@ -99,7 +103,7 @@ split reaches its target before the cap trims it.
 | val | 83 | 128 | 988 | 12 | 311 / 524 / 153 | 125 : 125 |
 | test | 134 | 283 | 1 989 | 11 | 649 / 996 / 344 | 500 : 250 |
 
-Tier-1 records dropped by the cap: train 187, val 7, test 585. The tier-2 sets are exactly at their caps
+The cap dropped whole scenarios: train 187, val 7, test 585. The tier-2 sets are exactly at their caps
 (`mix.*.short` is false). Tier-1 per split and family:
 
 | Split | family | scenarios | tier 1 | causal / confounded / spurious |
@@ -130,7 +134,7 @@ spurious).
 | — `saturation` | 60 | | 594 | | 213 / 261 / 120 | 164 : 92 |
 | — `twin` | 85 | | 1 392 | | 550 / 604 / 238 | 336 : 158 |
 
-The cap dropped 573 tier-1 records. The tier-2 review labels are 230 / 161 / 109. As the recipe requires, the train and
+The cap dropped 573 scenarios. The tier-2 review labels are 230 / 161 / 109. As the recipe requires, the train and
 val splits are empty.
 
 ## 4. Labels
@@ -173,7 +177,9 @@ The full definitions are in `eval/SCHEMA.md`. In summary:
 
 **Answer balance.** `relationship_sign` and `property_status` are balanced 50/50 by answer class. Items of the common
 class are dropped until no class holds more than half, and a template left with a single class is dropped whole. The
-build fails if any template with at least 10 items has a majority answer above 60%. For `sim-v1` (`tier2.json`,
+build fails if any template with at least 10 items has a majority answer above 60%. Balancing runs on the whole
+batch before the mix; the table below is over the items taken, so a template can end above one half
+(`property_status` 0.557) while staying under the 60% check. For `sim-v1` (`tier2.json`,
 `answer_balance`, over all 1 625 Explain items):
 
 | Template | n | distinct answers | majority share |
@@ -205,9 +211,9 @@ Explain items per split by template (`property_value`, `property_status`, `relat
 
 - **Hard-case enrichment is a researcher degree of freedom.** How often a derived property is driven by hidden load
   on a pod's exact period and phase (`--hidden-exact-p`: 0.4 per draw, two draws per scenario, and 0.3 in
-  `confounded` and `lagged`; `FAMILY_PARAMS` in `gen/families.py`) was tuned while watching names-only F1. This is
-  stated, not hidden. `sens-v1` exists for this reason: it is the same held-out families with the enrichment off.
-  Without enrichment the `hidden_exact` stratum does not occur in `sens-v1`, and its label mix shifts toward causal.
+  `confounded` and `lagged`; `FAMILY_PARAMS` in `gen/families.py`) was tuned while watching names-only F1. `sens-v1` exists for this reason: it is the same held-out families with the enrichment off.
+  Without enrichment the `hidden_exact` stratum does not occur in `sens-v1` (by construction). `sens-v1` differs from
+  `sim-v1`'s test set in label mix as well as in enrichment; both mixes are in §3.
 - **Simulated, not real telemetry.** The scenarios are parameterised templates with sine or burst patterns, values on
   [0, 1], a single node, and a fixed catalogue of metric names and couplings. How common each hard case is on real
   machines is unknown (`hidden_exact` is a stress stratum).
@@ -233,5 +239,3 @@ Explain items per split by template (`property_value`, `property_status`, `relat
 - **Some scenarios yield no candidates.** `split.json` counts the scenarios that appear in labelgen's tier-0 or tier-1 records (for
   example, 359 of the 360 generated in `confounded`, `lagged`, `linear` and `saturation`, and 358 of 360 for
   `saturation` in `sens-v1`). A scenario with no proposed candidate contributes nothing.
-- **Mismatches with the gen/ docs.** `gen/README.md` and `eval/SCHEMA.md` still give the tier-2 test cap as 500. The
-  study builds test with 750 (500 review : 250 Explain), as the recipe in `ladder-study/README.md` does.
