@@ -100,13 +100,21 @@ def targets(tok, exs):
 
 
 def check_turns_as_inference(case, tok, conv, exs):
-    """Each example is (generation-prompt context, masked) + (the turn as the final message)."""
+    """Each example is (generation-prompt context, masked) + (the turn as the final message);
+    the context's earlier assistant turns carry no reasoning, as pilot/tier2_llm.py sends them back."""
     turns = [k for k, m in enumerate(conv.messages) if m["role"] == "assistant"]
     case.assertEqual(len(exs), len(turns))
     for k, ex in zip(turns, exs):
+        n_ctx = ex.labels.index(next(x for x in ex.labels if x != L.IGNORE_INDEX))
+        for j in turns[:turns.index(k)]:  # no earlier turn's reasoning in this turn's context
+            r = conv.messages[j].get("reasoning_content")
+            if r:
+                case.assertNotIn(r, tok.decode(ex.input_ids[:n_ctx]))
         kw = dict(tools=list(conv.tools) if conv.tools else None, tokenize=False, **conv.template_kwargs)
-        context = tok.apply_chat_template(list(conv.messages[:k]), add_generation_prompt=True, **kw)
-        whole = tok.apply_chat_template(list(conv.messages[:k + 1]), add_generation_prompt=False, **kw)
+        before = [{a: b for a, b in m.items() if a != "reasoning_content"} if m["role"] == "assistant" else m
+                  for m in conv.messages[:k]]
+        context = tok.apply_chat_template(before, add_generation_prompt=True, **kw)
+        whole = tok.apply_chat_template(before + [conv.messages[k]], add_generation_prompt=False, **kw)
         n = len(tok(context, add_special_tokens=False)["input_ids"])
         case.assertEqual(list(ex.input_ids), tok(whole, add_special_tokens=False)["input_ids"])
         case.assertEqual(list(ex.input_ids[:n]), tok(context, add_special_tokens=False)["input_ids"])
@@ -147,6 +155,16 @@ class TestEncodeTurns(unittest.TestCase):  # final review of #115: train exactly
             self.assertEqual(targets(self.tok, exs),
                              [first + ' <tool_call> get_property {"id":"m1"} </tool_call> <|im_end|>',
                               '<think> it drives it </think> {"suggested_action":"confirm"} <|im_end|>'])
+
+    def test_earlier_reasoning_is_never_in_a_later_context(self):  # re-review of #115
+        conv_ = tier2("reasoning", reasoning_on_call=True)
+        call, answer = L.encode_turns(self.tok, conv_)
+        self.assertIn("look up both ends", targets(self.tok, [call])[0])  # the call's own reasoning: its target
+        n = answer.labels.index(next(x for x in answer.labels if x != L.IGNORE_INDEX))
+        ctx = self.tok.decode(answer.input_ids[:n])
+        self.assertNotIn("look up both ends", ctx)
+        self.assertNotIn("<think> look", ctx)
+        self.assertIn("<tool_call> get_property", ctx)  # the call itself is context
 
     def test_tier1_is_one_example_the_whole_chat(self):
         ex = L.encode(self.tok, conv())
@@ -211,6 +229,17 @@ class TestRealQwen3Tokenizer(unittest.TestCase):
                           '</tool_call><|im_end|>\n',
                           '<think>\nit drives it\n</think>\n\n{"suggested_action":"confirm"}<|im_end|>\n'])
 
+    def test_tier2_reasoning_of_an_earlier_turn_is_not_in_the_answers_context(self):  # re-review of #115
+        conv_ = tier2("reasoning", reasoning_on_call=True)
+        call, answer = L.encode_turns(self.tok, conv_)
+        check_turns_as_inference(self, self.tok, conv_, (call, answer))
+        self.assertTrue(targets(self.tok, [call])[0].startswith("<think>\nlook up both ends\n</think>\n\n<tool_call>"))
+        n = answer.labels.index(next(x for x in answer.labels if x != L.IGNORE_INDEX))
+        ctx = self.tok.decode(answer.input_ids[:n])
+        self.assertNotIn("look up both ends", ctx)
+        self.assertEqual(ctx.count("<think>"), 0)  # the earlier turn bare, as tier2_llm.py sends it back
+        self.assertIn("<|im_start|>assistant\n<tool_call>", ctx)
+
     def test_tier1_target_is_the_letter_and_the_sequence_the_whole_chat(self):
         ex = L.encode(self.tok, conv(answer="A"))
         self.assertEqual(targets(self.tok, [ex]), ["A<|im_end|>\n"])
@@ -260,6 +289,8 @@ class TestRun(unittest.TestCase):
         self.assertEqual(man["budget"]["cap_gpu_hours"], 1.0)
         self.assertFalse(man["budget"]["overran"])
         self.assertEqual(man["training"]["steps"], 5)
+        self.assertEqual((man["training"]["n_data_items"], man["training"]["n_turn_examples"],
+                          man["training"]["n_examples"]), (3, 3, 3))
         self.assertEqual(man["student_checkpoint_revision"], "c1899de289a04d12100db370d81485cdf75e47ca")
         log = [json.loads(x) for x in (self.root / "run" / L.TRAIN_LOG).read_text().splitlines()]
         self.assertEqual([r["step"] for r in log], [1, 2, 3, 4, 5])
