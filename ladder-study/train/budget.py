@@ -39,6 +39,7 @@ class GpuBudget:
     _started: Optional[float] = field(default=None, init=False, repr=False)
     _last: Optional[float] = field(default=None, init=False, repr=False)
     _wall_s: float = field(default=0.0, init=False, repr=False)
+    pre_charged_hours: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
         self.cap_gpu_hours = _positive_finite(self.cap_gpu_hours, "cap_gpu_hours")
@@ -90,10 +91,23 @@ class GpuBudget:
         """Wall time charged so far."""
         return self._wall_s
 
+    def pre_charge(self, gpu_hours: float) -> None:
+        """Charge GPU-hours this run's arm spent before the run's own clock: a DPO arm's
+        preference sampling (``train/sample.py``), charged to the DPO arm's budget. Counted
+        in ``elapsed_gpu_hours`` (so in the cap and the manifest's ``gpu_hours``), not in
+        ``wall_seconds``. Only before the run's first step."""
+        if isinstance(gpu_hours, bool) or not isinstance(gpu_hours, (int, float)) or not math.isfinite(gpu_hours) \
+                or gpu_hours < 0:
+            raise ValueError(f"pre-charged GPU-hours must be a finite number >= 0, got {gpu_hours!r}")
+        if self._wall_s or self.pre_charged_hours:
+            raise ValueError("pre_charge once, before the run's clock has charged anything")
+        self.pre_charged_hours = float(gpu_hours)
+
     @property
     def elapsed_gpu_hours(self) -> float:
-        """GPU-hours charged so far (wall time × n_gpus), excluding the warm start."""
-        return self._wall_s * self.n_gpus / SECONDS_PER_HOUR
+        """GPU-hours charged so far (wall time × n_gpus, plus anything pre-charged), excluding
+        the warm start."""
+        return self._wall_s * self.n_gpus / SECONDS_PER_HOUR + self.pre_charged_hours
 
     @property
     def overran(self) -> bool:

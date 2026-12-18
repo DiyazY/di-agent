@@ -385,10 +385,12 @@ class TestRun(unittest.TestCase):
         m, t = self.model()
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            res = self.run_(self.cfg(max_steps=50), "run", model=m, tokenizer=t,
-                            make_step=self.clocked(1.1, 0.3, clock), clock=lambda: clock[0])
-        man = json.loads(res.manifest_path.read_text())
-        self.assertEqual((res.steps, res.stopped_by, man["training"]["steps"]), (0, "cap", 0))
+            with self.assertRaises(L.NoStepsError):  # a run without a step is failed, never finished
+                self.run_(self.cfg(max_steps=50), "run", model=m, tokenizer=t,
+                          make_step=self.clocked(1.1, 0.3, clock), clock=lambda: clock[0])
+        man = json.loads((self.root / "run" / "manifest.json").read_text())
+        self.assertEqual((man["status"], man["training"]["stopped_by"], man["training"]["steps"]), ("failed", "cap", 0))
+        self.assertIsNone(man["training"]["adapter_sha256"])
         self.assertAlmostEqual(man["gpu_hours"], 1.1)
         self.assertTrue(man["budget"]["overran"])
 

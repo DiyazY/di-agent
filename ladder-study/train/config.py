@@ -17,7 +17,13 @@ must name neither. A distillation config also names its variant (``answer`` |
 directory; other techniques may not name them. A DPO config names its preference
 samples file (``preference_samples``, schema in ``train/dpo.py``; the same path rules as
 the teacher traces) and may set ``dpo_beta`` (default ``DPO_BETA_DEFAULT``, a choice the
-plan does not fix); other techniques may not name either.
+plan does not fix); other techniques may not name either. A GRPO config may set
+``grpo_group_size`` (G completions per prompt), ``grpo_temperature`` (sampling
+temperature), ``grpo_kl_coef`` (the KL coefficient to the frozen SFT reference) and
+``max_new_tokens`` (per generated turn); their defaults (``GRPO_DEFAULTS``) are choices the
+plan does not fix, and other techniques may not name them. ``sample.py`` reads a DPO
+config whose ``preference_samples`` names the file it is about to write
+(``load_config(..., sampling=True)``: same path rules, but the file must not exist yet).
 
 A config is a JSON object with exactly the keys of ``TrainConfig``; unknown and
 duplicate keys are errors, so a typo cannot silently fall back to a default.
@@ -48,6 +54,10 @@ TECHNIQUES = ("sft", "distill", "dpo", "grpo")
 WARM_STARTED = ("dpo", "grpo")  # plan line 81: DPO and RL start from the SFT checkpoint
 DISTILL_VARIANTS = ("answer", "reasoning")  # plan Task 1.6: answer-only and with reasoning
 DPO_BETA_DEFAULT = 0.1  # not fixed by the plan: the common default of the DPO paper's experiments
+# GRPO hyperparameters, none fixed by the plan (unregistered; recorded in every manifest's config):
+# G = 8 completions per prompt (a common GRPO group size), temperature 1.0 (the policy's own
+# distribution), KL coefficient 0.04 (DeepSeekMath's GRPO), at most 1024 new tokens per turn.
+GRPO_DEFAULTS = {"grpo_group_size": 8, "grpo_temperature": 1.0, "grpo_kl_coef": 0.04, "max_new_tokens": 1024}
 TIERS = (1, 2)
 STUDENT_KEYS = ("student_0_6b", "student_1_7b", "student_4b", "student_8b")
 TRAIN_FILE = "train.jsonl"
@@ -144,12 +154,13 @@ def check_train_path(path: str | os.PathLike, tier: int) -> str:
     return str(path)
 
 
-def check_traces_path(path: str | os.PathLike, what: str = "teacher traces") -> str:
+def check_traces_path(path: str | os.PathLike, what: str = "teacher traces", exists: bool = True) -> str:
     """Teacher traces (and DPO preference samples) are generated on the train split, so
     their file must not sit where
     evaluation data sits: no held-out path (track's guard), no ``HELDOUT_DIRS`` directory
     (case-insensitive) on the path as written or resolved, no file named after one
-    (``val.jsonl``, ``validation_traces.jsonl``, ``dev-1.jsonl`` …); it must be an existing file."""
+    (``val.jsonl``, ``validation_traces.jsonl``, ``dev-1.jsonl`` …); it must be an existing file
+    (``exists=False``, for the sampler that writes it: it must not exist yet)."""
     raw = Path(path)
     if T.is_heldout_path(raw):
         raise ConfigError(f"{path}: held-out path (real set or test split); training never reads it")
@@ -158,8 +169,31 @@ def check_traces_path(path: str | os.PathLike, what: str = "teacher traces") -> 
         if d or _HELDOUT_STEM.match(p.stem.lower()):
             raise ConfigError(f"{path}: under a held-out directory ({d!r}) or named like one ({p.name!r}); "
                               f"{what} are train-split data (refused: {', '.join(HELDOUT_DIRS)})")
+    if not exists:
+        if raw.exists() or raw.is_symlink():
+            raise ConfigError(f"{path}: exists already; {what} are never overwritten")
+        return str(path)
     if not raw.resolve().is_file():
         raise ConfigError(f"{path}: not an existing file")
+    return str(path)
+
+
+def check_input_path(path: str | os.PathLike, what: str, is_dir: bool = False) -> str:
+    """Another input a training run reads (the tier-2 snapshots directory, the filled
+    explain-v2 prompt): the same held-out refusal as the data paths -- track's held-out
+    guard, no ``HELDOUT_DIRS`` directory on the path as written or resolved (for a
+    directory, its own name included), no file named after one -- and it must exist."""
+    raw = Path(path)
+    if T.is_heldout_path(raw):
+        raise ConfigError(f"{path}: held-out path (real set or test split); training never reads it")
+    for p in (raw, raw.resolve()):
+        parts = p.parts if is_dir else p.parts[:-1]
+        d = next((part for part in parts if part.lower() in HELDOUT_DIRS), None)
+        if d or (not is_dir and _HELDOUT_STEM.match(p.stem.lower())):
+            raise ConfigError(f"{path}: {what} under a held-out directory ({d!r}) or named like one ({p.name!r}); "
+                              f"refused: {', '.join(HELDOUT_DIRS)}")
+    if not (raw.resolve().is_dir() if is_dir else raw.resolve().is_file()):
+        raise ConfigError(f"{path}: {what} is not an existing {'directory' if is_dir else 'file'}")
     return str(path)
 
 
@@ -205,6 +239,11 @@ class TrainConfig:
     # DPO only: the preference samples JSONL (schema: train/dpo.py) and the DPO beta.
     preference_samples: str | None = None
     dpo_beta: float | None = None
+    # GRPO only (defaults GRPO_DEFAULTS there, refused elsewhere).
+    grpo_group_size: int | None = None
+    grpo_temperature: float | None = None
+    grpo_kl_coef: float | None = None
+    max_new_tokens: int | None = None
     # Resolved from STUDY.lock, not read from the file.
     student_pin: Student = field(default=None, compare=False)  # type: ignore[assignment]
 
@@ -218,7 +257,9 @@ class TrainConfig:
 _FILE_KEYS = tuple(f for f in TrainConfig.__dataclass_fields__ if f != "student_pin")
 
 
-def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainConfig:
+def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK, *, sampling: bool = False) -> TrainConfig:
+    """``sampling``: the config is ``sample.py``'s, a DPO config whose ``preference_samples``
+    names the file the sampler writes (it must not exist yet)."""
     if not isinstance(raw, dict):
         raise ConfigError("a training config is a JSON object")
     unknown = sorted(set(raw) - set(_FILE_KEYS))
@@ -275,13 +316,25 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
     if raw["technique"] == "dpo":
         if not isinstance(samples, str) or not samples:
             raise ConfigError("a dpo config names its preference_samples file")
-        samples = check_traces_path(samples, "preference samples")
-        st = os.stat(samples)
-        if (st.st_dev, st.st_ino) in ids:
-            raise ConfigError("preference_samples names a train_data file; samples are their own file")
+        samples = check_traces_path(samples, "preference samples", exists=not sampling)
+        if not sampling:
+            st = os.stat(samples)
+            if (st.st_dev, st.st_ino) in ids:
+                raise ConfigError("preference_samples names a train_data file; samples are their own file")
         beta = _pos(DPO_BETA_DEFAULT if beta is None else beta, "dpo_beta")
     elif samples is not None or beta is not None:
         raise ConfigError(f"preference_samples and dpo_beta belong to dpo configs, not {raw['technique']}")
+    elif sampling:
+        raise ConfigError(f"the sampler draws a dpo config's preference samples, not a {raw['technique']} config's")
+    grpo = {k: raw.get(k) for k in GRPO_DEFAULTS}
+    if raw["technique"] == "grpo":
+        grpo = {k: GRPO_DEFAULTS[k] if v is None else v for k, v in grpo.items()}
+        grpo["grpo_group_size"] = _int(grpo["grpo_group_size"], "grpo_group_size", 2)
+        grpo["grpo_temperature"] = _pos(grpo["grpo_temperature"], "grpo_temperature")
+        grpo["grpo_kl_coef"] = _pos(grpo["grpo_kl_coef"], "grpo_kl_coef", allow_zero=True)
+        grpo["max_new_tokens"] = _int(grpo["max_new_tokens"], "max_new_tokens", 1)
+    elif any(v is not None for v in grpo.values()):
+        raise ConfigError(f"{sorted(GRPO_DEFAULTS)} belong to grpo configs, not {raw['technique']}")
     cap = _pos(raw["cap_gpu_hours"], "cap_gpu_hours")
     if warm >= cap:
         raise ConfigError(f"warm start ({warm} GPU-h) leaves nothing of the cap ({cap} GPU-h)")
@@ -295,7 +348,7 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainCo
         sample_dump_every=_int(raw.get("sample_dump_every", 50), "sample_dump_every", 1),
         sample_dump_n=_int(raw.get("sample_dump_n", 20), "sample_dump_n", 1),
         distill_variant=variant, teacher_traces=traces,
-        warm_start_adapter=adapter, preference_samples=samples, dpo_beta=beta,
+        warm_start_adapter=adapter, preference_samples=samples, dpo_beta=beta, **grpo,
         student_pin=resolve_student(raw["student"], lock_path),
     )
 
@@ -308,13 +361,14 @@ def _no_duplicate_keys(pairs: list) -> dict:
     return dict(pairs)
 
 
-def load_config(path: str | os.PathLike, lock_path: str | os.PathLike = STUDY_LOCK) -> TrainConfig:
+def load_config(path: str | os.PathLike, lock_path: str | os.PathLike = STUDY_LOCK, *,
+                sampling: bool = False) -> TrainConfig:
     try:
         with open(path, encoding="utf-8") as f:
             raw = json.load(f, object_pairs_hook=_no_duplicate_keys)
     except (OSError, json.JSONDecodeError) as e:
         raise ConfigError(f"{path}: not a readable JSON config: {e}") from e
-    return make_config(raw, lock_path)
+    return make_config(raw, lock_path, sampling=sampling)
 
 
 # --- seeds ---------------------------------------------------------------------------
