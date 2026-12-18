@@ -6,6 +6,7 @@
 #        ./collect.sh validate <session-dir>                      the session-validity gate
 #        ./collect.sh export <dataset-dir> <session-dir>...       anywhere: label and assemble
 #        ./collect.sh export-args <session-dir> <out-dir>         dry run: export-live's arguments
+#        ./collect.sh stage-list                                  anywhere: files to stage, with SHA-256
 #
 # `run` reuses poc/casestudy: capture.sh records the agent's API, the workloads are
 # poc/casestudy/workloads/*.yaml rendered with the session's parameters as container
@@ -66,12 +67,93 @@ netdata_ram() { # one row of system.ram (MiB) as a JSON object {dim: value}
         jq -c '. as $d | [range(1; $d.labels | length)] | map({key: $d.labels[.], value: $d.data[0][.]}) | from_entries'
 }
 
+netdata_sample_wait() {
+    local update_every
+    update_every=$(curl -sf "$NETDATA/api/v1/chart?chart=system.ram" | jq -r '.update_every // 1')
+    awk -v u="$update_every" 'BEGIN {
+        if (u !~ /^[0-9]+([.][0-9]+)?$/ || u <= 0) exit 1
+        wait = 2 * u
+        if (wait < 4) wait = 4
+        printf "%g\n", wait
+    }'
+}
+
+meminfo_cached_mib() {
+    awk '/^Cached:/ { printf "%.3f", $2 / 1024; found=1; exit }
+         END { if (!found) exit 1 }' "${1:-/proc/meminfo}"
+}
+
 ram_dims_rising() { # ram_dims_rising <before-json> <after-json>: dims (not free) that rose > 150 MiB
     jq -cn --argjson a "$1" --argjson b "$2" \
         '[$b | to_entries[] | select(.key != "free" and (.value - ($a[.key] // 0)) > 150) | .key]'
 }
 
+ram_dims_delta_mib() {
+    jq -cn --argjson before "$1" --argjson after "$2" \
+        'reduce ($after | to_entries[] | select(.key != "free")) as $d
+         ({}; .[$d.key] = ($d.value - ($before[$d.key] // 0)))'
+}
+
+ram_shmem_after_write() {
+    local wait="$1" file="${2:-/dev/shm/realset-probe}" after
+    dd if=/dev/zero of="$file" bs=1M count=256 status=none
+    sleep "$wait"
+    after=$(netdata_ram)
+    rm -f "$file"
+    printf '%s\n' "$after"
+}
+
 psi_some_total() { awk '/^some/ { for (i = 1; i <= NF; i++) if ($i ~ /^total=/) { sub("total=", "", $i); print $i } }' /proc/pressure/cpu; }
+
+system_pods_preflight() {
+    local pod_json report status
+    pod_json=$("${KUBECTL[@]}" --request-timeout=30s get pods -n kube-system -o json 2>/dev/null) ||
+        return 20
+    if report=$(printf '%s\n' "$pod_json" | "$PY" "$HERE/validate.py" --check-system-pods); then
+        printf '%s\n' "$report"
+        return 0
+    else
+        status=$?
+    fi
+    if [ "$status" = 1 ] && [ -n "$report" ]; then
+        printf '%s\n' "$report"
+        return 1
+    fi
+    if [ "$status" = 2 ] && [ -n "$report" ]; then
+        printf '%s\n' "$report"
+        return 2
+    fi
+    return 21
+}
+
+preflight_refuse() {
+    local out="$1" system_pods="$2" pagecache_check="$3" fails_json
+    shift 3
+    local fails=("$@")
+    if command -v jq >/dev/null 2>&1; then
+        if fails_json=$(printf '%s\n' "${fails[@]}" | jq -R . | jq -s .); then
+            if ! jq -n --argjson pods "$system_pods" --argjson errors "$fails_json" \
+                --argjson pagecache_check "$pagecache_check" \
+                '{system_pods: $pods, preflight_errors: $errors,
+                  ram_pagecache_check: $pagecache_check}' >"$out/preflight.json"; then
+                fails+=("jq failed to write preflight evidence")
+            fi
+        else
+            fails+=("jq failed to serialize preflight refusal details")
+        fi
+    fi
+    printf 'preflight: %s\n' "${fails[@]}" >&2
+    echo "preflight refused; keep the evidence in $out and retry with a new directory" >&2
+    return 1
+}
+
+pagecache_refuse_if_needed() {
+    local out="$1" system_pods="$2" report="$3" error check
+    error=$(jq -r '.error // empty' <<<"$report")
+    [ -n "$error" ] || return 0
+    check=$(jq -c '.check // null' <<<"$report")
+    preflight_refuse "$out" "$system_pods" "$check" "$error" || return 1
+}
 
 # Whether throttled time is root CPU stall on this kernel: a 2-thread busy loop held at
 # 20% by CPUQuota on an idle node, root "some" stall share over 8 s, against 8 s without.
@@ -88,30 +170,104 @@ psi_probe() {
         '{baseline_some: $base, throttled_some: $load, psi_throttle_at_root: (($load - $base) >= 0.3)}'
 }
 
-# Which system.ram dimension carries page cache: drop the k0s binary's cache (GNU dd
-# nocache, no writes), read it, compare. Empty when GNU dd is missing.
+# Which system.ram dimension carries page cache: write and reread a fresh file on the
+# kubelet filesystem, dropping its cache with GNU dd (an NVMe node without it is an error).
+# Returns dimensions, checks and status.
 pagecache_probe() {
-    local bin before after
-    bin=$(command -v k0s)
-    if ! dd --version >/dev/null 2>&1; then echo '[]'; return; fi
-    dd if="$bin" iflag=nocache count=0 status=none 2>/dev/null || true
-    before=$(netdata_ram); cat "$bin" >/dev/null; sleep 4; after=$(netdata_ram)
-    ram_dims_rising "$before" "$after"
+    local kind="$1" dir="$2" wait="$3" meminfo_path="${4:-/proc/meminfo}" dd_version
+    if [ "$kind" != nvme ]; then
+        printf '{"dims":[],"probe":"skipped (%s)"}\n' "$kind"
+        return
+    fi
+    if ! dd_version=$(dd --version 2>/dev/null) || [[ "$dd_version" != *"GNU coreutils"* ]]; then
+        printf '%s\n' '{"dims":[],"probe":"not run (no GNU dd)","check":null,"error":"page-cache probe needs GNU dd on an NVMe node"}'
+        return
+    fi
+    (
+        set -e
+        tmp=$(mktemp "$dir/.realset-pagecache.XXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+        dd if=/dev/zero of="$tmp" bs=1M count=256 conv=fsync status=none
+        dd if="$tmp" iflag=nocache count=0 status=none
+        dd of="$tmp" oflag=nocache conv=notrunc,fdatasync count=0 status=none
+        sleep "$wait"
+        before=$(netdata_ram)
+        mem_before=$(meminfo_cached_mib "$meminfo_path")
+        cat "$tmp" >/dev/null
+        sleep "$wait"
+        after=$(netdata_ram)
+        mem_after=$(meminfo_cached_mib "$meminfo_path")
+        mem_rise=$(awk -v before="$mem_before" -v after="$mem_after" \
+            'BEGIN { printf "%.3f", after - before }')
+        dims=$(ram_dims_rising "$before" "$after")
+        netdata_rises=$(ram_dims_delta_mib "$before" "$after")
+        mem_rise_ok=$(awk -v r="$mem_rise" 'BEGIN { print (r >= 150) ? 1 : 0 }')
+        error=""
+        if [ "$mem_rise_ok" = 1 ]; then
+            [ "$dims" != '[]' ] || error="Netdata did not see the page cache"
+        elif [ "$dims" = '[]' ]; then
+            error="cache drop failed"
+        else
+            error="/proc/meminfo Cached did not rise by 150 MiB"
+        fi
+        check=$(jq -cn --argjson meminfo "$mem_rise" --argjson netdata "$netdata_rises" \
+            '{meminfo_cached_rise_mib: $meminfo, netdata_rises_mib: $netdata}')
+        jq -cn --argjson dims "$dims" --argjson check "$check" --arg error "$error" \
+            '{dims: $dims, probe: "file", check: $check,
+              error: (if $error == "" then null else $error end)}'
+    )
+}
+
+pagecache_storage_snapshot() {
+    local kind="$1" dir="$2" wait="$3" probe storage
+    probe=$(pagecache_probe "$kind" "$dir" "$wait") || return
+    storage=$(storage_facts)
+    jq -cn --argjson pagecache "$probe" --argjson storage "$storage" \
+        '{pagecache: $pagecache, storage: $storage}'
+}
+
+remove_stale_pagecache_files() {
+    local dir="$1" stale
+    for stale in "$dir"/.realset-pagecache.*; do
+        [ -f "$stale" ] || continue
+        printf 'preflight: removing stale page-cache probe file %s\n' "$stale" >&2
+        rm -f -- "$stale"
+    done
+}
+
+device_kind() {
+    case "$1" in
+        mmcblk*) echo sd ;;
+        nvme*) echo nvme ;;
+        *) echo other ;;
+    esac
+}
+
+k0s_storage_kind() {
+    local src disk
+    src=$(findmnt -no SOURCE -T /var/lib/k0s 2>/dev/null | head -1) || src=""
+    disk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1) || disk=""
+    [ -n "$disk" ] || disk=$(basename "${src:-unknown}")
+    device_kind "$disk"
 }
 
 storage_facts() { # the devices under the kubelet's emptyDirs and the agent's state, and their writes
-    local p src disk out='{}'
+    local p src disk kind out='{}'
     for p in /var/lib/k0s /var/lib/di-agent /; do
         mkdir -p "$p" 2>/dev/null || true
         src=$(findmnt -no SOURCE -T "$p" 2>/dev/null | head -1)
         disk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1); [ -n "$disk" ] || disk=$(basename "$src")
+        kind=$(device_kind "$disk")
         out=$(jq -c --arg p "$p" --arg src "$src" --arg disk "$disk" \
+            --arg kind "$kind" \
             --arg model "$(lsblk -dno MODEL "/dev/$disk" 2>/dev/null | xargs)" \
             --arg tran "$(lsblk -dno TRAN "/dev/$disk" 2>/dev/null | xargs)" \
             --arg size "$(lsblk -dno SIZE "/dev/$disk" 2>/dev/null | xargs)" \
             --argjson sw "$(awk -v d="$disk" '$3 == d { print $10 }' /proc/diskstats | head -1 | grep . || echo null)" \
-            '. + {($p): {source: $src, disk: $disk, kind: (if ($disk | startswith("mmcblk")) then "sd"
-                  elif ($disk | startswith("nvme")) then "nvme" else "other" end),
+            '. + {($p): {source: $src, disk: $disk, kind: $kind,
                   model: $model, transport: $tran, size: $size, sectors_written: $sw}}' <<<"$out")
     done
     echo "$out"
@@ -128,8 +284,11 @@ jetson_facts() { # nvpmodel mode and jetson_clocks state, pinned by REALSET_NVPM
 }
 
 preflight() {
-    local out="$1" fails=() before after dims model jet psi pc storage
+    local out="$1" fails=() before after dims model jet psi pc pc_report pc_probe pc_check \
+        pagecache_storage sample_wait k0s_kind storage system_report \
+        system_pods='[]' system_rc
     mkdir -p "$out"
+    remove_stale_pagecache_files /var/lib/k0s
     [ "$(id -u)" -eq 0 ] || fails+=("not root")
     for c in k0s jq curl systemd-run findmnt lsblk; do command -v "$c" >/dev/null || fails+=("missing $c"); done
     [ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ] || fails+=("cgroup v2 not mounted at /sys/fs/cgroup")
@@ -138,6 +297,35 @@ preflight() {
         cat "/proc/pressure/$r" >/dev/null 2>&1 || fails+=("/proc/pressure/$r unreadable (PSI off? boot with psi=1)")
     done
     "${KUBECTL[@]}" get nodes 2>/dev/null | grep -qw Ready || fails+=("k0s node not Ready")
+    if system_report=$(system_pods_preflight); then system_rc=0; else system_rc=$?; fi
+    case "$system_rc" in
+        0|1)
+            if system_pods=$(jq -ce '.pods | select(type == "array")' <<<"$system_report"); then
+                if [ "$system_rc" = 1 ]; then
+                    local system_error
+                    if system_error=$(jq -er 'if (.reasons // []) | length > 0 then (.reasons | join("; ")) else empty end' \
+                        <<<"$system_report"); then
+                        fails+=("$system_error")
+                    else
+                        fails+=("jq failed to parse kube-system pod refusal reasons")
+                    fi
+                fi
+            else
+                system_pods='[]'
+                fails+=("jq failed to parse kube-system pod check output")
+            fi
+            ;;
+        2)
+            local parse_error
+            if parse_error=$(jq -r '.error // "invalid kube-system pod JSON"' <<<"$system_report"); then
+                fails+=("kube-system pod JSON parse failed: $parse_error")
+            else
+                fails+=("kube-system pod JSON parse failed; jq could not read the error details")
+            fi
+            ;;
+        20) fails+=("k0s kubectl failed to list kube-system pods") ;;
+        *) fails+=("kube-system pod validator failed unexpectedly") ;;
+    esac
     curl -sf "$NETDATA/api/v1/info" >/dev/null || fails+=("Netdata not answering at $NETDATA")
     [ -x "$AGENT" ] || fails+=("no agent binary at $AGENT")
     pgrep -x agent >/dev/null && fails+=("an agent is already running (stop di-agent.service first)")
@@ -146,7 +334,10 @@ preflight() {
         fails+=("planted pods from an earlier session still exist (label check=realset)")
     systemctl list-units --no-legend 'realset-host-*' 2>/dev/null | grep -q . &&
         fails+=("host-level units from an earlier session still exist (realset-host-*)")
-    jet=$(jetson_facts)
+    if jet=$(jetson_facts); then :; else
+        jet=null
+        fails+=("jq failed to collect Jetson preflight facts")
+    fi
     if [ "$jet" != null ]; then
         [ -n "${REALSET_NVPMODEL:-}" ] || fails+=("Jetson: set REALSET_NVPMODEL to the pinned nvpmodel mode")
         [ -z "${REALSET_NVPMODEL:-}" ] || [ "$(jq -r .nvpmodel <<<"$jet")" = "$REALSET_NVPMODEL" ] ||
@@ -156,28 +347,53 @@ preflight() {
             *) fails+=("Jetson: set REALSET_JETSON_CLOCKS=on|off (pinned; run jetson_clocks / jetson_clocks --restore first)") ;;
         esac
     fi
-    if [ "${#fails[@]}" -gt 0 ]; then printf 'preflight: %s\n' "${fails[@]}" >&2; return 1; fi
+    if [ "${#fails[@]}" -gt 0 ]; then
+        preflight_refuse "$out" "$system_pods" null "${fails[@]}" || return 1
+    fi
 
+    if ! sample_wait=$(netdata_sample_wait); then
+        preflight_refuse "$out" "$system_pods" null \
+            "could not read a valid system.ram update interval from Netdata" || return 1
+    fi
     # Which system.ram dimension carries tmpfs (mem-wave's memory-backed volume).
-    before=$(netdata_ram); dd if=/dev/zero of=/dev/shm/realset-probe bs=1M count=256 status=none
-    sleep 4; after=$(netdata_ram); rm -f /dev/shm/realset-probe
+    before=$(netdata_ram)
+    after=$(ram_shmem_after_write "$sample_wait")
     dims=$(ram_dims_rising "$before" "$after")
-    pc=$(pagecache_probe)
+    k0s_kind=$(k0s_storage_kind)
+    if ! pagecache_storage=$(pagecache_storage_snapshot "$k0s_kind" /var/lib/k0s "$sample_wait") ||
+        ! jq -e '(.pagecache.dims | type == "array") and
+                 (.pagecache.probe | type == "string") and
+                 (.pagecache.check == null or (.pagecache.check | type == "object")) and
+                 (.pagecache.error == null or (.pagecache.error | type == "string"))' \
+            <<<"$pagecache_storage" >/dev/null 2>&1; then
+        preflight_refuse "$out" "$system_pods" null \
+            "page-cache probe failed (writing, dropping or rereading a 256 MiB file under /var/lib/k0s, or reading system.ram from Netdata)" || return 1
+    fi
+    pc_report=$(jq -c '.pagecache' <<<"$pagecache_storage")
+    storage=$(jq -c '.storage' <<<"$pagecache_storage")
+    pc=$(jq -c '.dims' <<<"$pc_report")
+    pc_probe=$(jq -r '.probe' <<<"$pc_report")
+    pc_check=$(jq -c '.check // null' <<<"$pc_report")
+    pagecache_refuse_if_needed "$out" "$system_pods" "$pc_report" || return 1
     psi=$(psi_probe)
-    storage=$(storage_facts)
     model=$(tr -d '\0' </proc/device-tree/model 2>/dev/null || cat /sys/class/dmi/id/product_name 2>/dev/null || echo unknown)
     jq -n --arg host "$(hostname)" --arg model "$model" --arg kernel "$(uname -r)" \
         --arg cmdline "$(cat /proc/cmdline)" \
         --argjson nproc "$(nproc)" --arg mem "$(awk '/MemTotal/ {print $2*1024}' /proc/meminfo)" \
         --arg k0s "$(k0s version 2>/dev/null)" --arg netdata "$(curl -sf "$NETDATA/api/v1/info" | jq -r .version)" \
         --arg gov "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" \
-        --argjson dims "$dims" --argjson pc "$pc" --argjson psi "$psi" --argjson storage "$storage" \
+        --argjson dims "$dims" --argjson pc "$pc" --arg pc_probe "$pc_probe" \
+        --argjson pc_check "$pc_check" \
+        --argjson psi "$psi" --argjson storage "$storage" \
         --argjson jetson "$jet" --argjson before "$before" --argjson after "$after" \
+        --argjson system_pods "$system_pods" \
         '{host: $host, model: $model, kernel: $kernel, cmdline: $cmdline, nproc: $nproc,
           memory_bytes: ($mem | tonumber), k0s: $k0s, netdata: $netdata, cpufreq_governor: $gov,
-          ram_shmem_dims: $dims, ram_pagecache_dims: $pc, ram_probe: {before: $before, after: $after},
+          ram_shmem_dims: $dims, ram_pagecache_dims: $pc, ram_pagecache_probe: $pc_probe,
+          ram_pagecache_check: $pc_check,
+          ram_probe: {before: $before, after: $after},
           psi_probe: $psi, psi_throttle_at_root: $psi.psi_throttle_at_root,
-          storage: $storage, jetson: $jetson}' >"$out/preflight.json"
+          storage: $storage, jetson: $jetson, system_pods: $system_pods}' >"$out/preflight.json"
     echo "preflight ok: $(jq -c '{model, nproc, ram_shmem_dims, ram_pagecache_dims, psi_throttle_at_root, disk: .storage["/var/lib/k0s"].kind}' "$out/preflight.json")"
 }
 
@@ -288,7 +504,13 @@ binary_commit() { grep -aoE 'agentmain\.BuildCommit=[0-9A-Za-z._-]*' "$AGENT" | 
 
 check_binary() {
     local want have dirty=0
-    want=$(sed -n 's/^di_agent_commit[:=] *//p' "$LOCK" 2>/dev/null | head -1 | tr -d '" ')
+    [ -f "$LOCK" ] && [ -r "$LOCK" ] || die "study lock is missing or unreadable: $LOCK"
+    want=$(awk '/^di_agent_commit[:=]/ {
+        sub(/^di_agent_commit[:=][[:space:]]*/, "")
+        gsub(/[" ]/, "")
+        print
+        exit
+    }' "$LOCK") || die "could not read study lock: $LOCK"
     have=$(binary_commit || true)
     grep -aq 'vcs.modified=true' "$AGENT" && dirty=1
     jq -cn --arg want "$want" --arg have "$have" --argjson dirty "$dirty" \
@@ -357,6 +579,18 @@ journal_loop() { # copy each rotated generation (journal.ndjson.1) as it appears
     done
 }
 
+record_system_pods_end() {
+    local pod_json
+    if pod_json=$("${KUBECTL[@]}" --request-timeout=30s get pods -n kube-system -o json 2>/dev/null); then
+        if ! printf '%s\n' "$pod_json" | "$PY" "$HERE/validate.py" --system-pods-snapshot >"$OUT/system_pods_end.json"; then
+            echo "collect: could not parse kube-system teardown pod snapshot" >&2
+        fi
+    else
+        jq -cn '{error: "could not query kube-system pods at teardown", pods: []}' >"$OUT/system_pods_end.json"
+        echo "collect: could not query kube-system pods at teardown" >&2
+    fi
+}
+
 teardown() {
     set +e
     mark teardown start
@@ -367,6 +601,7 @@ teardown() {
     "${KUBECTL[@]}" delete pod -l "realset/session=$SESSION" --wait=false >/dev/null 2>&1
     host_stop_all
     agent_stop
+    record_system_pods_end
     local f; for f in capture.pid liveness.pid journal.pid; do [ -f "$OUT/$f" ] && kill "$(cat "$OUT/$f")" 2>/dev/null; done
     local dir ino; dir=$(dirname "$STATE"); mkdir -p "$OUT/journal"
     ino=$(stat -c %i "$dir/journal.ndjson.1" 2>/dev/null)
@@ -428,6 +663,9 @@ run() {
     plan=$(jq -c --arg s "$SESSION" '(.sessions + (.rehearsal // []))[] | select(.session == $s)' "$plans")
     [ -n "$plan" ] || die "no session $SESSION in $plans"
     [ -n "$CAPTURE_DIR" ] || die "$CONFIG names no loops.review.decision.capture_dir (backend capture)"
+    # A plain call, never `if ! preflight` or `preflight || ...`: either form turns errexit off for
+    # preflight's whole body, so a failing step would carry on and record wrong facts. A refusal
+    # exits here with preflight_refuse's message and hint.
     preflight "$OUT"
     jq . <<<"$plan" >"$OUT/plan.json"
     check_binary
@@ -534,6 +772,39 @@ export_sessions() {
     "$PY" "$HERE/labels.py" summary --dataset "$ds"
 }
 
+stage_list() (
+    local root path
+    root=$(cd "$HERE/../.." && pwd)
+    cd "$root" || exit 1
+    local files=(
+        ladder-study/STUDY.lock
+        ladder-study/realset/agent-realset.yaml
+        ladder-study/realset/collect.sh
+        ladder-study/realset/sessions.json
+        ladder-study/realset/validate.py
+        poc/casestudy/agent
+        poc/casestudy/capture.sh
+    )
+    shopt -s nullglob
+    local workloads=(poc/casestudy/workloads/*.yaml)
+    [ "${#workloads[@]}" -gt 0 ] || die "stage-list: no casestudy workload YAML files"
+    files+=("${workloads[@]}")
+    for path in "${files[@]}"; do
+        [ -f "$path" ] || die "stage-list: required file is missing: $path"
+    done
+    if command -v sha256sum >/dev/null 2>&1; then
+        for path in "${files[@]}"; do
+            sha256sum -- "$path"
+        done
+    elif command -v shasum >/dev/null 2>&1; then
+        for path in "${files[@]}"; do
+            shasum -a 256 "$path"
+        done
+    else
+        die "stage-list: sha256sum or shasum is required"
+    fi
+)
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
     preflight) OUT="$(realpath -m "${1:?out-dir}")"; preflight "$OUT" ;;
@@ -541,5 +812,6 @@ case "$cmd" in
     validate) "$PY" "$HERE/validate.py" "${1:?session-dir}" ;;
     export) export_sessions "${1:?dataset-dir}" "${@:2}" ;;
     export-args) export_live_args "${1:?session-dir}" "${2:?out-dir}" ;;   # dry run: what export passes
+    stage-list) stage_list ;;
     *) sed -n '2,9p' "$0"; exit 2 ;;
 esac
