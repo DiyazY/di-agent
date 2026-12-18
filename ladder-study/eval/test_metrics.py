@@ -542,6 +542,158 @@ class TestKendallHolm(unittest.TestCase):
         np.testing.assert_allclose(S.holm([0.5, 0.9]), [1.0, 1.0])
 
 
+def _lin(lo, hi):
+    """1001 evenly spaced resamples: numpy's linear quantile q is lo + q (hi - lo)."""
+    obs = (lo + hi) / 2
+    return obs, np.linspace(lo, hi, 1001)
+
+
+GOOD_ARM = {"delta_f1": _lin(-0.05, 0.02), "delta_brier": _lin(-0.02, 0.01)}
+FAST = {"rpi4": 250.0, "jetson_8gb": 120.0}
+
+
+class TestH1Verdict(unittest.TestCase):
+    def test_k1_holds(self):
+        v = S.h1_verdict({"qwen": GOOD_ARM}, FAST)
+        self.assertEqual(v["verdict"], S.HOLDS)
+        self.assertEqual((v["k"], v["failed"], v["refuted_by"]), (1, [], []))
+        self.assertAlmostEqual(v["alpha_refute"], 0.05 / 3)
+        f1 = v["per_arm"]["qwen"]["delta_f1"]
+        # holds: two-sided, the 0.975 quantile = -0.05 + 0.975 * 0.07 = 0.01825 < 0.03
+        self.assertAlmostEqual(f1["upper_bound_holds"], 0.01825)
+        self.assertAlmostEqual(f1["holds_level"], 0.975)
+        self.assertAlmostEqual(v["holds_level"], 0.975)
+        # refute: two-sided at 0.05/3, the 0.05/6 quantile = -0.05 + 0.07 / 120
+        self.assertAlmostEqual(f1["lower_bound_refute"], -0.05 + 0.07 / 120)
+        self.assertAlmostEqual(f1["refute_level"], 1 - 0.05 / 6)
+        self.assertAlmostEqual(v["refute_level"], 1 - 0.05 / 6)
+        self.assertAlmostEqual(f1["observed"], -0.015)
+        br = v["per_arm"]["qwen"]["delta_brier"]
+        self.assertAlmostEqual(br["upper_bound_holds"], -0.02 + 0.975 * 0.03)  # 0.00925 < 0.015
+        self.assertLess(br["p_holds"], 0.025)
+        self.assertTrue(v["latency"]["holds"])
+        self.assertIsNone(v["latency"]["interval"])
+
+    def test_k3_one_arm_breaks_conjunction(self):
+        # arm c: ΔF1 0.975 quantile = 0.029 + 0.975 * 0.04 = 0.068 >= 0.03 -> holds fails.
+        # At one-sided alpha = 0.05 its lower bound would refute (0.05 quantile 0.031 > 0.03), but
+        # the refutation bound is two-sided at 0.05/7: the 0.05/14 quantile is 0.029 + 0.002/14.
+        arms = {"a": GOOD_ARM, "b": GOOD_ARM,
+                "c": {"delta_f1": _lin(0.029, 0.069), "delta_brier": _lin(-0.02, 0.01)}}
+        v = S.h1_verdict(arms, FAST)
+        self.assertAlmostEqual(v["alpha_refute"], 0.05 / 7)
+        self.assertEqual(v["k"], 3)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["failed"], ["c.delta_f1"])
+        self.assertEqual(v["refuted_by"], [])
+        c = v["per_arm"]["c"]["delta_f1"]
+        self.assertAlmostEqual(c["upper_bound_holds"], 0.068)
+        self.assertAlmostEqual(c["lower_bound_refute"], 0.029 + 0.002 / 14)
+        self.assertAlmostEqual(c["refute_level"], 1 - 0.05 / 14)
+        self.assertFalse(c["refuted"])
+        self.assertTrue(v["per_arm"]["a"]["holds"])
+        self.assertFalse(v["per_arm"]["c"]["holds"])
+        # shift arm c up: 0.05/14 quantile = 0.035 + 0.045 * 0.05/14 > 0.03 -> refuted
+        arms["c"] = {"delta_f1": _lin(0.035, 0.08), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict(arms, FAST)
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["c.delta_f1"])
+        self.assertAlmostEqual(v["per_arm"]["c"]["delta_f1"]["lower_bound_refute"], 0.035 + 0.045 * 0.05 / 14)
+
+    def test_refuted_by_brier_lower_bound_only(self):
+        # arm b: ΔF1 fine; ΔBrier (0.01/2) quantile = 0.02 + 0.02 * 0.005 = 0.0201 > 0.015
+        arms = {"a": GOOD_ARM, "b": {"delta_f1": _lin(-0.05, 0.02), "delta_brier": _lin(0.02, 0.04)}}
+        v = S.h1_verdict(arms, FAST)
+        self.assertAlmostEqual(v["alpha_refute"], 0.01)
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["b.delta_brier"])
+        b = v["per_arm"]["b"]
+        self.assertAlmostEqual(b["delta_brier"]["lower_bound_refute"], 0.0201)
+        self.assertFalse(b["delta_f1"]["refuted"])
+        self.assertTrue(b["delta_f1"]["holds_ok"])
+        self.assertLess(b["delta_brier"]["p_refute"], 0.005)
+        self.assertFalse(v["latency"]["refuted"])
+
+    def test_refuted_by_latency_on_one_machine(self):
+        v = S.h1_verdict({"qwen": GOOD_ARM}, {"rpi4": 150.0, "jetson_8gb": 99.9})
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["latency.jetson_8gb"])
+        self.assertEqual(v["latency"]["failed"], ["jetson_8gb"])
+        self.assertFalse(v["per_arm"]["qwen"]["refuted"])
+        # exactly 100 is enough
+        self.assertEqual(S.h1_verdict({"qwen": GOOD_ARM}, {"rpi4": 100.0, "jetson_8gb": 100.0})["verdict"],
+                         S.HOLDS)
+
+    def test_two_sided_levels_pinned(self):
+        """Samples where the one-sided reading would give a different verdict."""
+        # holds side: 0.95 quantile = -0.07 + 0.95 * 0.103 = 0.02785 < 0.03, but the
+        # 0.975 quantile = -0.07 + 0.975 * 0.103 = 0.030425 >= 0.03 -> not holds
+        arm = {"delta_f1": _lin(-0.07, 0.033), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict({"a": arm}, FAST)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["failed"], ["a.delta_f1"])
+        self.assertAlmostEqual(v["per_arm"]["a"]["delta_f1"]["upper_bound_holds"], 0.030425)
+        self.assertLess(np.quantile(arm["delta_f1"][1], 0.95), 0.03)
+        # refutation side, K = 1, alpha_refute = 0.05/3: the one-sided 0.05/3 quantile
+        # 0.0293 + 0.06/60 = 0.0303 > 0.03 would refute; the two-sided 0.05/6 quantile
+        # 0.0293 + 0.06/120 = 0.0298 does not
+        arm = {"delta_f1": _lin(0.0293, 0.0893), "delta_brier": _lin(-0.02, 0.01)}
+        v = S.h1_verdict({"a": arm}, FAST)
+        self.assertEqual(v["verdict"], S.INCONCLUSIVE)
+        self.assertEqual(v["refuted_by"], [])
+        self.assertAlmostEqual(v["per_arm"]["a"]["delta_f1"]["lower_bound_refute"], 0.0298)
+        self.assertGreater(np.quantile(arm["delta_f1"][1], 0.05 / 3), 0.03)
+
+    def test_latency_per_arm_mapping_uses_minimum(self):
+        arms = {"a": GOOD_ARM, "b": GOOD_ARM}
+        v = S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 99.0}, "jetson_8gb": 150.0})
+        self.assertEqual(v["verdict"], S.REFUTED)
+        self.assertEqual(v["refuted_by"], ["latency.rpi4"])
+        self.assertEqual(v["latency"]["ratios"], {"rpi4": 99.0, "jetson_8gb": 150.0})
+        self.assertEqual(v["latency"]["given"]["rpi4"], {"a": 300.0, "b": 99.0})
+        v = S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 101.0}, "jetson_8gb": {"a": 120.0, "b": 500.0}})
+        self.assertEqual(v["verdict"], S.HOLDS)
+        self.assertEqual(v["latency"]["ratios"], {"rpi4": 101.0, "jetson_8gb": 120.0})
+        with self.assertRaises(ValueError):  # keys must equal the arms
+            S.h1_verdict(arms, {"rpi4": {"a": 300.0}, "jetson_8gb": 150.0})
+        with self.assertRaises(ValueError):
+            S.h1_verdict(arms, {"rpi4": {"a": 300.0, "b": 200.0, "c": 200.0}, "jetson_8gb": 150.0})
+
+    def test_alpha_refute_k3(self):
+        v = S.h1_verdict({"a": GOOD_ARM, "b": GOOD_ARM, "c": GOOD_ARM}, FAST)
+        self.assertEqual(v["alpha_refute"], 0.05 / 7)
+        self.assertEqual(v["verdict"], S.HOLDS)
+
+    def test_bootstrap_results_and_basic_bounds(self):
+        rng = np.random.default_rng(11)
+        sessions = np.repeat(np.arange(6), 10)
+        configs = np.tile(np.repeat([0, 1], 5), 6)
+        d = S.ClusteredDesign(sessions, configs)
+        x, g = rng.normal(0.0, 0.05, 60), rng.normal(0.0, 0.05, 60)
+        r = S.paired_bootstrap(np.mean, x, g, n_resamples=500, design=d)
+        v = S.h1_verdict({"x": {"delta_f1": r, "delta_brier": r}}, FAST)
+        self.assertAlmostEqual(v["per_arm"]["x"]["delta_f1"]["upper_bound_holds"], r.upper_bound(0.975))
+        self.assertAlmostEqual(v["per_arm"]["x"]["delta_f1"]["lower_bound_refute"], r.lower_bound(1 - 0.05 / 6))
+        self.assertEqual(v["per_arm"]["x"]["delta_f1"]["p_holds"], r.p_less(0.03))
+        vb = S.h1_verdict({"x": {"delta_f1": r, "delta_brier": r}}, FAST, bounds="basic")
+        self.assertAlmostEqual(vb["per_arm"]["x"]["delta_f1"]["upper_bound_holds"], r.basic_upper_bound(0.975))
+        self.assertEqual(vb["per_arm"]["x"]["delta_f1"]["p_holds"], r.p_less(0.03, "recentred"))
+
+    def test_rejects_bad_input(self):
+        with self.assertRaises(ValueError):
+            S.h1_verdict({}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, {"rpi4": 200.0})
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, {"rpi4": 200.0, "jetson_8gb": float("nan")})
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": {"delta_f1": GOOD_ARM["delta_f1"]}}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": {"delta_f1": [0.1, 0.2, 0.3], "delta_brier": GOOD_ARM["delta_brier"]}}, FAST)
+        with self.assertRaises(ValueError):
+            S.h1_verdict({"a": GOOD_ARM}, FAST, bounds="bogus")
+
+
 class TestGate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

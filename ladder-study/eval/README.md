@@ -175,6 +175,24 @@ ladder-study/.venv/bin/python ladder-study/eval/audit.py rubric      # criteria 
   - The test suite checks that its coverage stays within [0.90, 0.99] at 3 and 5 seeds in a seed-dominated simulation.
 - **NaN resamples.** `macro_f1` is NaN when `y_true` holds a single class. `bootstrap` drops NaN resamples and reports `n_nan_dropped`. It raises if more than `max_nan_fraction` (default 1%) are NaN.
 
+## H1 verdict (intersection-union)
+
+`h1_verdict(arms, latency_ratios, alpha=0.05, bounds="percentile")` applies the frozen H1 rule to every tier-1 LLM arm, with no selection step.
+
+- `arms` maps each arm to `{"delta_f1": r, "delta_brier": r}`. Each `r` is a paired `BootstrapResult` against GBT, or an `(observed, samples)` pair. For the real set, build `r` with `paired_bootstrap` and the `ClusteredDesign` (sessions → configurations). Signs follow the rule: ΔF1 = F1(X) − F1(GBT) and ΔBrier = Brier(GBT) − Brier(X).
+- `latency_ratios` is `{"rpi4": …, "jetson_8gb": …}`. Each value is LLM latency / GBT latency on that machine.
+  - Pass either one float or a mapping `{arm: ratio}` whose keys equal the arms'. With a mapping, the condition uses the minimum over arms: GBT must be at least 100× faster than every arm.
+  - Each ratio is a measured number with no interval, compared with 100 as it stands. It still counts as one of the 2K+1 Bonferroni tests.
+- **Bound convention.** A "95% CI bound" means a bound of the two-sided interval. This follows `../realset/power.py`, where the plan's lower 95% CI bound is the 2.5% quantile (`lower_bound(0.975)`) and the Holm step at 0.01 is the 0.5% quantile. The real set's session count was sized on that reading.
+- **Holds** needs all of these, as intersection-union tests at α with no correction:
+  - for every arm, `upper_bound(1 − α/2)` (the 0.975 quantile at α = 0.05) of ΔF1 below 0.03 and of ΔBrier below 0.015;
+  - both latency ratios at least 100.
+- **Refuted** needs any one of these:
+  - an arm's `lower_bound(1 − alpha_refute/2)` of ΔF1 above 0.03 or of ΔBrier above 0.015, where alpha_refute = α/(2K+1) (two-sided Bonferroni). With K = 3, alpha_refute = 0.05/7 and the bound is the 0.05/14 quantile;
+  - a latency ratio below 100 on either machine.
+- Otherwise the verdict is **inconclusive**.
+- The result gives the bounds used, their levels (`holds_level`, `refute_level`), the matching one-sided p-values and which conditions failed or refuted, per arm and for latency. `bounds="basic"` switches to the pivotal bounds and re-centred p-values.
+
 ## Best-model selection (H1, H3)
 
 "Best LLM vs reference" contrasts must not pick the winner on the same data they then test it on.
