@@ -57,7 +57,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import metrics as M  # noqa: E402
 import name_cells as NC  # noqa: E402
-from gate import GateResult, GateUnavailable, LabelgenGate  # noqa: E402
+from gate import GateError, GateResult, GateUnavailable, LabelgenGate  # noqa: E402
 
 HELDOUT_FAMILIES = frozenset({"saturation", "twin"})
 
@@ -912,7 +912,10 @@ def main(argv=None) -> int:
         changed = sorted(p for p, h in digests.items() if _file_sha256(p) != h)
         if changed:
             raise DataError(f"input file(s) changed while being scored: {changed}")
-    except (HeldOutError, DataError, GateUnavailable) as e:
+    except (HeldOutError, DataError, GateUnavailable, GateError, FileNotFoundError) as e:
+        # GateError: the gate failed or answered outside its protocol (or a record asked it for an
+        # unknown requirement); FileNotFoundError: a snapshot the
+        # gate needs is missing. Both are input/setup faults: a message and exit 2, no summary written.
         print(f"harness: {e}", file=sys.stderr)
         return 2
     dataset_resolved = [str(Path(p).resolve()) for p in a.dataset]

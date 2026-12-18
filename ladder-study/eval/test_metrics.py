@@ -1117,6 +1117,19 @@ class TestHarness(unittest.TestCase):
             self.assertEqual(H.main(["--dataset", os.path.join(self.root, "missing.jsonl"),
                                      "--predictions", pr, "--out", out]), 2)  # unreadable input: refused, no traceback
 
+    def test_cli_gate_faults_exit_2_without_traceback(self):
+        """C-10: a gate that breaks its protocol (GateError) or a missing snapshot (FileNotFoundError)
+        ends with a message and exit 2, and no summary is written."""
+        ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())
+        pr = self.write("p.jsonl", self.preds())
+        for exc in (G.GateError("labelgen gate: not JSON"), FileNotFoundError("snapshot /x/s.json does not exist")):
+            out = os.path.join(self.root, f"gate-fault-{type(exc).__name__}.json")
+            with self.subTest(exc=type(exc).__name__), mock.patch.object(H, "evaluate", side_effect=exc), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(H.main(["--dataset", ds, "--predictions", pr, "--out", out]), 2)
+            self.assertIn(str(exc), err.getvalue())
+            self.assertFalse(os.path.exists(out))
+
     def test_join_on_id_not_candidate_id(self):
         # the same candidate in two scenarios with different labels
         ds = H.load_dataset([self.write("data/tier1/val.jsonl", [
