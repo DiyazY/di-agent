@@ -15,9 +15,11 @@ defaults: betas 0.9/0.999, eps 1e-8, weight decay 0.01, bias correction on), con
 mean next-token cross-entropy over the target tokens of the batch.
 
 The student is ``STUDY.lock``'s pin, downloaded at exactly that revision
-(``huggingface_hub.snapshot_download(repo, revision=<40-hex>)``) and loaded from the
-local snapshot; the manifest records repo, revision and the sha256 of every snapshot
-file under ``student_snapshot``. The manifest also records ``backend: "mlx"``, the
+(``huggingface_hub.snapshot_download(repo, revision=<40-hex>)``), checked by
+``verify_snapshot`` (every file a hub-cache blob whose bytes hash to its blob name; see
+there for what that does and does not prove) and loaded from the local snapshot; the
+manifest records repo, revision and the sha256 of every snapshot file under
+``student_snapshot`` (kept in a failed manifest when loading fails after the check). The manifest also records ``backend: "mlx"``, the
 hardware (chip, memory) and the library versions.
 
 **Not a Stage-1 arm.** Mac wall hours are charged as "GPU-hours" with ``n_gpus`` = 1 so
@@ -35,6 +37,7 @@ import json
 import math
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -75,43 +78,114 @@ def require_mlx() -> None:
 
 # --- the student -----------------------------------------------------------------------
 
-def snapshot_files_sha256(root: str | os.PathLike) -> dict:
-    """sha256 of every file of a model snapshot, by relative posix path."""
-    root = Path(root)
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_SHA1_HEX = re.compile(r"[0-9a-f]{40}")
+
+
+class SnapshotError(ValueError):
+    """A local model snapshot whose files are not the blobs the hub cache names."""
+
+
+def _file_digest(path: Path, h, prefix: bytes = b"") -> str:
+    h.update(prefix)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_snapshot(snapshot: str | os.PathLike) -> dict:
+    """Check a Hugging Face hub-cache snapshot and return the sha256 of every file, by
+    relative posix path.
+
+    Every file under ``<repo cache>/snapshots/<commit>/`` must be a symlink into the
+    repo cache's ``blobs/`` directory (that blob may itself link on into the hub's shared
+    store; its content is read through), and its bytes must hash to the blob's name: a
+    64-hex name (an LFS file; the Hub names it by its sha256) must equal the file's
+    sha256, a 40-hex name (a regular git file; named by its git blob id) must equal
+    ``sha1(b"blob <size>\0" + bytes)``. Anything else -- a regular file, a link
+    outside ``blobs/``, another name, a mismatch -- raises ``SnapshotError``. What this
+    proves: every file is intact and is the blob the cache recorded for it. What it does
+    not prove: that the commit's tree maps these file names to these blobs (that needs the
+    Hub's tree listing, or hashes pinned beside the revision, which STUDY.lock does not
+    hold); a cache assembled by hand with correctly named blobs passes."""
+    root = Path(snapshot)
+    blobs = (root.parent.parent / "blobs").resolve()
     out = {}
-    for p in sorted(q for q in root.rglob("*") if q.is_file()):
-        h = hashlib.sha256()
-        with open(p, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 24), b""):
-                h.update(chunk)
-        out[p.relative_to(root).as_posix()] = h.hexdigest()
+    entries = sorted(q for q in root.rglob("*") if not q.is_dir())
+    for p in entries:
+        rel = p.relative_to(root).as_posix()
+        if not p.is_symlink():
+            raise SnapshotError(f"{root}: {rel} is not a link into the hub cache's blobs/ (a copied or hand-placed "
+                                "file); the snapshot cannot be verified")
+        # one hop: the snapshot entry names a blob of this repo's cache; the blob itself may be a
+        # further link (huggingface_hub's shared xet store, hub/blobs/<xx>/<hash>), read through
+        target = Path(os.path.normpath(os.path.join(p.parent, os.readlink(p))))
+        if target.parent.resolve() != blobs or not target.is_file():
+            raise SnapshotError(f"{root}: {rel} links to {target}, not to a blob in {blobs}")
+        name = target.name
+        sha256 = _file_digest(target, hashlib.sha256())
+        if _SHA256_HEX.fullmatch(name):
+            ok = sha256 == name
+        elif _SHA1_HEX.fullmatch(name):
+            ok = _file_digest(target, hashlib.sha1(), b"blob %d\0" % target.stat().st_size) == name
+        else:
+            raise SnapshotError(f"{root}: {rel} links to blob {name!r}, neither a sha256 (LFS) nor a git blob id")
+        if not ok:
+            raise SnapshotError(f"{root}: {rel}: its bytes do not hash to its blob name {name} (corrupt, truncated "
+                                "or replaced)")
+        out[rel] = sha256
     if not out:
-        raise ValueError(f"{root}: an empty snapshot")
+        raise SnapshotError(f"{root}: an empty snapshot")
     return out
 
 
-def download_student(cfg: TrainConfig) -> Path:
-    """The pinned student's snapshot, downloaded at exactly ``revision`` (never a branch)."""
+def download_student(cfg: TrainConfig, cache_dir: Optional[str | os.PathLike] = None,
+                     local_files_only: bool = False) -> Path:
+    """The pinned student's snapshot, downloaded at exactly ``revision`` (never a branch).
+    ``cache_dir`` / ``local_files_only`` go to ``snapshot_download`` (tests use an offline cache)."""
     from huggingface_hub import snapshot_download
     pin = cfg.student_pin
-    path = Path(snapshot_download(pin.repo, revision=pin.revision))
-    if path.name != pin.revision:  # the hub cache keeps a snapshot under its commit
-        raise ValueError(f"{pin.repo}@{pin.revision}: the snapshot resolved to {path}, not that commit")
+    path = Path(snapshot_download(pin.repo, revision=pin.revision, cache_dir=cache_dir,
+                                  local_files_only=local_files_only))
+    if path.name != pin.revision or path.parent.name != "snapshots":  # the hub cache keeps a snapshot under its commit
+        raise SnapshotError(f"{pin.repo}@{pin.revision}: the snapshot resolved to {path}, not that commit")
     return path
 
 
-def load_student(cfg: TrainConfig):
-    """``(model, tokenizer, snapshot record)``: the MLX model from the pinned snapshot and
-    the same Hugging Face tokenizer the torch path loads (its chat template)."""
+def fetch_student(cfg: TrainConfig, **download) -> tuple[Path, dict]:
+    """The pinned snapshot's path and its record (repo, revision, local path, sha256 of every
+    file), after ``verify_snapshot``; no model is loaded yet."""
+    path = download_student(cfg, **download)
+    pin = cfg.student_pin
+    return path, {"repo": pin.repo, "revision": pin.revision, "snapshot_path": str(path),
+                  "verified": "every file is a hub-cache blob whose bytes hash to its blob name",
+                  "files_sha256": verify_snapshot(path)}
+
+
+def load_snapshot(path: str | os.PathLike):
+    """``(model, tokenizer)``: the MLX model from a local snapshot and the same Hugging Face
+    tokenizer the torch path loads (its chat template)."""
     require_mlx()
     from mlx_lm.utils import load_model
     from transformers import AutoTokenizer
-    path = download_student(cfg)
-    files = snapshot_files_sha256(path)
-    model, _ = load_model(path)
-    tok = AutoTokenizer.from_pretrained(str(path))
-    pin = cfg.student_pin
-    return model, tok, {"repo": pin.repo, "revision": pin.revision, "files_sha256": files}
+    model, _ = load_model(Path(path))
+    return model, AutoTokenizer.from_pretrained(str(path))
+
+
+def load_student(cfg: TrainConfig, **download):
+    """``(model, tokenizer, snapshot record)`` of the pinned student."""
+    path, record = fetch_student(cfg, **download)
+    model, tok = load_snapshot(path)
+    return model, tok, record
+
+
+def init_lora(model, cfg: TrainConfig):
+    """``add_lora`` with the MLX generator seeded immediately before, so the LoRA A init
+    depends on the seed alone, not on what loading or building the model drew."""
+    require_mlx()
+    mx.random.seed(cfg.seed)
+    return add_lora(model, cfg)
 
 
 def add_lora(model, cfg: TrainConfig):
@@ -151,12 +225,19 @@ def save_adapter(model, cfg: TrainConfig, out: Path) -> None:
 
 # --- the step ---------------------------------------------------------------------------
 
-def collate(examples: Sequence[L.Example], pad_id: int):
-    """Right-padded ids and labels (pads labelled -100), as ``loop.collate``; no
-    attention mask is needed for a causal model with right padding."""
+def pad_batch(examples: Sequence[L.Example], pad_id: int) -> tuple[list, list]:
+    """Right-padded ids and labels (pads labelled -100) as lists, as ``loop.collate`` pads
+    them (framework-free, so a torch-only test can compare the two)."""
     width = max(len(e.input_ids) for e in examples)
     ids = [list(e.input_ids) + [pad_id] * (width - len(e.input_ids)) for e in examples]
     labels = [list(e.labels) + [L.IGNORE_INDEX] * (width - len(e.labels)) for e in examples]
+    return ids, labels
+
+
+def collate(examples: Sequence[L.Example], pad_id: int):
+    """``pad_batch`` as MLX arrays; no attention mask is needed for a causal model with
+    right padding."""
+    ids, labels = pad_batch(examples, pad_id)
     return mx.array(ids, dtype=mx.int32), mx.array(labels, dtype=mx.int32)
 
 
@@ -198,35 +279,63 @@ def supervised_step(model, tokenizer, data: Sequence[L.Conversation], cfg: Train
 
 # --- provenance -------------------------------------------------------------------------
 
-def _sysctl(name: str) -> Optional[str]:
+def _sysctl(name: str) -> tuple[Optional[str], Optional[str]]:
+    """``(value, None)`` or ``(None, why it is missing)``."""
     try:
         r = subprocess.run(["sysctl", "-n", name], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return (r.stdout.strip() or None) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"sysctl -n {name}: {e!r}"
+    if r.returncode != 0:
+        return None, f"sysctl -n {name}: exit {r.returncode}: {r.stderr.strip()[:200]}"
+    return (r.stdout.strip(), None) if r.stdout.strip() else (None, f"sysctl -n {name}: empty output")
 
 
 def hardware() -> dict:
-    mem = _sysctl("hw.memsize")
-    info = {}
-    if mx is not None:
+    """Chip, memory, macOS, the Metal device. A field that cannot be read is null, and
+    ``unavailable`` says why (never silently empty)."""
+    why: dict = {}
+    chip, why["chip"] = _sysctl("machdep.cpu.brand_string")
+    mem, why["memory_bytes"] = _sysctl("hw.memsize")
+    if mem is not None and not mem.isdigit():
+        why["memory_bytes"], mem = f"hw.memsize: not an integer: {mem!r}", None
+    macos = platform.mac_ver()[0] or None
+    if macos is None:
+        why["macos"] = "platform.mac_ver() returned no version"
+    info = None
+    if mx is None:
+        why["mlx_device_info"] = "mlx is not installed"
+    else:
         try:
             info = {k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in mx.device_info().items()}
-        except Exception:  # device_info is informative only
-            info = {}
-    return {"chip": _sysctl("machdep.cpu.brand_string"), "memory_bytes": int(mem) if mem and mem.isdigit() else None,
-            "macos": platform.mac_ver()[0] or None, "mlx_device": str(mx.default_device()) if mx else None,
-            "mlx_device_info": info}
+        except (AttributeError, RuntimeError, ValueError) as e:
+            why["mlx_device_info"] = f"mx.device_info(): {e!r}"
+    out = {"chip": chip, "memory_bytes": int(mem) if mem else None, "macos": macos,
+           "mlx_device": str(mx.default_device()) if mx is not None else None, "mlx_device_info": info,
+           # track's field: the accelerator name (Metal reports the chip), so runs group by device
+           "gpu_name": (info or {}).get("device_name") or chip}
+    unavailable = {k: v for k, v in why.items() if v}
+    if unavailable:
+        out["unavailable"] = unavailable
+    return out
+
+
+VERSIONED = ("mlx", "mlx-metal", "mlx-lm", "transformers", "tokenizers", "huggingface_hub", "safetensors")
 
 
 def versions() -> dict:
+    """Python and the libraries the run used; a package not found is null and listed with
+    the reason under ``unavailable``."""
     from importlib.metadata import PackageNotFoundError, version
-    out = {"python": platform.python_version()}
-    for pkg in ("mlx", "mlx-metal", "mlx-lm", "transformers", "tokenizers", "huggingface_hub", "safetensors"):
+    out: dict = {"python": platform.python_version()}
+    unavailable = {}
+    for pkg in VERSIONED:
         try:
             out[pkg] = version(pkg)
-        except PackageNotFoundError:
+        except PackageNotFoundError as e:
             out[pkg] = None
+            unavailable[pkg] = f"PackageNotFoundError: {e}"
+    if unavailable:
+        out["unavailable"] = unavailable
     return out
 
 
@@ -240,15 +349,18 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversat
         make_step: Optional[Callable] = None, model=None, tokenizer=None,
         clock: Callable[[], float] = time.monotonic, run_id: Optional[str] = None,
         prompt_text: Optional[str] = None, repo_dir: Optional[str | os.PathLike] = None,
-        read_hashes: dict) -> L.RunResult:
+        student_download: Optional[dict] = None, read_hashes: dict) -> L.RunResult:
     """``loop.run`` for the MLX backend, SFT only (no warm start, no pre-charge): the same
     checks before the out dir, the same budget clock from the start, the same manifest
-    (plus ``backend``, ``hardware``, ``versions``, ``student_snapshot``, peak memory)."""
+    (plus ``backend``, ``hardware``, ``versions``, ``student_snapshot``, peak memory).
+    ``student_download`` (``cache_dir``, ``local_files_only``) goes to ``download_student``."""
     require_mlx()
     if (model is None) != (tokenizer is None):
         raise ValueError("inject model and tokenizer together, or neither")
     if cfg.technique != "sft":
         raise ValueError(f"the MLX path trains sft configs only, not {cfg.technique}")
+    if cfg.tier != 1:
+        raise sft.GoldTrajectoryUnavailable(sft.TIER2_REFUSAL)
     if cfg.n_gpus != 1:
         raise ValueError(f"n_gpus={cfg.n_gpus}: the MLX path trains on one device")
     if not data:
@@ -263,7 +375,6 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversat
     budget = GpuBudget.from_config(cfg, clock=clock)
     budget.start()
     seed_everything(cfg.seed)
-    mx.random.seed(cfg.seed)  # the LoRA A init
     mx.reset_peak_memory()
     losses: list[float] = []
     status, stopped_by = "failed", "error"
@@ -272,8 +383,9 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversat
     snapshot: Optional[dict] = None
     try:
         if model is None:
-            model, tokenizer, snapshot = load_student(cfg)
-        model = add_lora(model, cfg)
+            path, snapshot = fetch_student(cfg, **(student_download or {}))  # recorded even if loading fails
+            model, tokenizer = load_snapshot(path)
+        model = init_lora(model, cfg)
         step_fn = (make_step or supervised_step)(model, tokenizer, data, cfg)
         with open(out / L.TRAIN_LOG, "w", encoding="utf-8") as log:
             def logged(n: int) -> None:

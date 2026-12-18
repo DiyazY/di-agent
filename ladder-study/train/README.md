@@ -178,14 +178,26 @@ Shared with `sft.py`, unchanged: `config.load_config` (technique `sft`, tier 1; 
 another technique refused), the conversations (`sft.build`: same prompts, gold letters, skipped tier-0 records), the
 tokenizer (`AutoTokenizer` from the pinned snapshot, its own chat template, thinking off), `loop.encode` (labels on
 assistant tokens only, the prefix and tokenization checks), `loop.batch_order` (same seed, same batches),
-`seed_everything` (plus `mx.random.seed(seed)`), `GpuBudget.from_config` / `run_steps` (clock started before the
+`seed_everything` (plus `mx.random.seed(seed)` immediately before the LoRA wrap, so the A init depends on the seed
+alone, not on what building the model drew), `GpuBudget.from_config` / `run_steps` (clock started before the
 student is loaded; cap stop), `manifest.build_manifest` / `write_run_manifest` (a failed run writes a `failed`
 manifest; zero steps is `NoStepsError`), the adapter hash (`loop.adapter_sha256`, recorded as
 `training.adapter_sha256`). The student is STUDY.lock's pin, fetched with
-`huggingface_hub.snapshot_download(repo, revision=<40-hex>)` (the snapshot directory must be that commit) and loaded
-by `mlx_lm.utils.load_model` from the local path; the manifest records `student_snapshot` {repo, revision, sha256 of
-every snapshot file}, `backend: "mlx"`, `hardware` (chip, memory, macOS, Metal device info), `versions` (python, mlx,
-mlx-lm, transformers ...) and `training.peak_memory_bytes`.
+`huggingface_hub.snapshot_download(repo, revision=<40-hex>)` (the path must be the hub cache's
+`snapshots/<that commit>`), checked by `verify_snapshot`, and loaded by `mlx_lm.utils.load_model` from the local path.
+**What is verified**: every file of the snapshot is a symlink into the repo cache's `blobs/` (a blob may link on into
+huggingface_hub's shared xet store, read through) and its bytes hash to the blob's name -- sha256 for a 64-hex (LFS)
+name, the git blob id `sha1("blob <size>\0" + bytes)` for a 40-hex name; a copied or hand-placed file, a link outside
+`blobs/`, any other name or any mismatch refuses the run (`SnapshotError`, failed manifest). That catches a corrupt,
+truncated or edited file and files dropped into the revision's folder. **What is not verified**: that the commit's
+tree maps these file names to these blobs -- a cache assembled by hand with correctly named blobs of another model
+passes; that needs the Hub's tree listing or hashes pinned beside the revision (STUDY.lock is frozen and holds none).
+The torch path (`loop.load_student`, `from_pretrained(repo, revision=…)`) does no such check. The manifest records
+`student_snapshot` {repo, revision, snapshot path, sha256 of every file} (kept in a failed manifest when loading fails
+after the check), `backend: "mlx"`, `hardware` (chip, memory, macOS, Metal device info; `gpu_name` = the Metal device
+name; a field that cannot be read is null with its reason under `hardware.unavailable`), `versions` (python, mlx,
+mlx-lm, transformers ...; a missing package likewise under `versions.unavailable`) and `training.peak_memory_bytes`.
+`run` itself refuses a tier-2 config, as `main` does.
 
 Where MLX matches torch and where it cannot:
 - **LoRA scaling**: matched. peft scales the update by `lora_alpha / r`; mlx-lm's `LoRALinear` multiplies by its
@@ -195,7 +207,8 @@ Where MLX matches torch and where it cannot:
   are excluded in both. Parameter names differ (`model.layers.N.self_attn.q_proj.lora_a` vs peft's
   `...q_proj.lora_A.default.weight`) and MLX stores A as (in, r), peft as (r, in).
 - **LoRA init**: same distributions (A uniform in ±1/sqrt(in), B zero), different random generators, so the same seed
-  draws a different A on each backend: losses are not bitwise comparable across backends (they are across MLX runs:
+  draws a different A on each backend (MLX: seeded right before the wrap, so independent of the model build's draws,
+  but still dependent on mlx-lm's `LoRALinear` drawing order): losses are not bitwise comparable across backends (they are across MLX runs:
   the same config gave identical losses twice).
 - **Dropout**: 0 in both.
 - **AdamW**: matched by setting torch's defaults explicitly (betas 0.9/0.999, eps 1e-8, weight decay 0.01 decoupled,
