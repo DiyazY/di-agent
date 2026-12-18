@@ -27,13 +27,14 @@ Metrics are reported per `(model_id, technique, seed)`, overall, per structural 
 
 | File | Holds |
 |---|---|
-| `metrics.py` | P(causal) and option mass, forced choice with orientation, macro-F1, ECE (15 equal-mass bins), Brier, grounded-correct, Explain tolerance, the correct-outcome table as data, utility, escalation rate, a mirror of `Reviewer.choose` and `Level.permits` |
-| `stats.py` | bootstrap engine with IID (paired), clustered (sessions → configurations) and hierarchical (seeds × scenarios, crossed) designs; one-sided percentile and basic bounds; percentile and re-centred p-values for "difference > margin", "difference < margin" and non-inferiority; seed-level paired t-interval with variance components; best-model selection inside the resample or on validation; Kendall τ-b with a one-sided permutation test; Holm |
+| `metrics.py` | P(causal) and option mass, forced choice with orientation, macro-F1, ECE (15 equal-mass bins), Brier, temperature scaling (scenario-disjoint cross-fit), bias-corrected ECE, grounded-correct, Explain tolerance, the correct-outcome table as data, utility, escalation rate, a mirror of `Reviewer.choose` and `Level.permits` |
+| `stats.py` | bootstrap engine with IID (paired), clustered (sessions → configurations) and hierarchical (seeds × scenarios, crossed) designs; one-sided percentile and basic bounds; percentile and re-centred p-values for "difference > margin", "difference < margin" and non-inferiority; seed-level paired t-interval with variance components; best-model selection inside the resample or on validation; Kendall τ-b with the exact one-sided permutation p over all n! pairings, ties in either ranking (`kendall_exact_test`, the H4 gate test, n ≤ 20) and a Monte Carlo variant for exploratory use only; Holm |
 | `gate.py` | `gate_check(answer, snapshot_path, task=, candidate=, require=, transcript=, redact=)` → `GateResult(passed, violations)` by calling `labelgen gate -snapshot <path>` with the matching flags (answer JSON on stdin, `{"passed": bool, "violations": [...]}` on stdout, exit 0 either way). Raises `GateUnavailable` when the binary is missing. `FakeGate` is for tests. |
 | `harness.py` | join, score, aggregate, CLI; `grounded_reward(pred, rec, gate)`, the RL reward of one tier-2 episode |
 | `SCHEMA.md` | dataset, prediction and items-out record schemas |
 | `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
 | `name_cells.py` | metric-name cells and the mixed-name-cell file, from the training split only (`--name-cells`) |
+| `audit.py`, `audit_rubric.md` | the gate-gaming audit: `sample` (blinded draw per arm, re-scored against the rows), `score` (flags → grounded-correct with flagged items as fails), `rubric` (criteria ids). The rubric is a DRAFT until approved |
 | `testdata/labelgen/` | real labelgen records and snapshots for the integration tests |
 
 ## Definitions
@@ -47,6 +48,11 @@ Metrics are reported per `(model_id, technique, seed)`, overall, per structural 
   - Bin b holds the items with e_{b−1} < p ≤ e_b. An item equal to an edge goes to the lower bin, so items sharing a value always share a bin.
   - The bins depend only on the multiset of values, so permuting the input never changes ECE. With distinct values the bin sizes differ by at most 1. Ties make bins unequal, and coinciding edges leave empty bins, which are dropped (all values equal gives one bin).
   - ECE = Σ (n_b/N)·|ȳ_b − p̄_b|.
+- **Calibration (H1).** The Brier score of P(causal) after 2-fold scenario-disjoint temperature scaling on validation is H1's calibration criterion; bias-corrected ECE is secondary.
+  - **What is fitted on what.** These functions transform whatever arrays they are given. The pre-registration says the scaling is fitted "on validation", so callers must pass validation predictions to `crossfit_temperature`. How a validation temperature is applied to test or real predictions (T₀, T₁, their mean, or one T refitted on all validation) is an open study decision and is not made here. `fit_temperature` on all validation predictions gives the last option directly. There is no policy code for the others.
+  - `fit_temperature(p, y)`: the T > 0 minimising the log-loss of sigmoid(logit(p)/T), bounded search over log T ∈ [−5, 5]. p is clipped to [`P_CLIP`, 1 − `P_CLIP`], `P_CLIP` = 1e-6, a fixed analysis constant: exact 0/1 probabilities enter as logit ∓13.8. It raises `ValueError` rather than return a meaningless T when y holds one class, when every p is 0.5, or when the optimum is within 1e-3 (log T) of either bound (the fold is one-class or perfectly separated in effect). `apply_temperature(p, T)` rescales; it refuses p that is not a non-empty 1-D sequence of finite values in [0, 1], like the fits.
+  - `crossfit_temperature(p, y, scenario)`: scenarios are sorted by id and alternate between folds 0 and 1 (`scenario_folds`, the pilot's rule), so all items of a scenario share a fold and the folds are balanced; fewer than two scenarios raise `ValueError`, and so does a fold `fit_temperature` refuses (the message names the fold). T₀ is fitted on fold 0 and applied to fold 1, T₁ the other way round; every item is rescaled by a temperature fitted without its own fold. Returns `q`, `fold` and `temperatures`.
+  - `ece_bias_corrected(p, y, cluster, n_boot=2000, seed=0)`: pass scenario ids as `cluster`. E = ECE; E*_b is the ECE of a cluster-bootstrap resample (clusters drawn uniformly with replacement, bins recomputed); bias = mean(E*) − E; reported value = E − bias = 2E − mean(E*), not clipped. Deterministic given `seed`.
 - **Tier-2 review decision:** the gated answer's `suggested_action`, with its `from` for an undirected confirm (a directed confirm runs from the candidate's `from`), scored under the correct-outcome table: a confirm is correct iff the pair it asserts is causal, a reject iff the candidate is not causal, a defer (or a missing or unknown action) never. The p-fields are optional for tier 2 and only reported (`brier`, `n_with_probabilities`); they decide nothing, so the decision scored is the one whose citations the gate checked.
 - **Grounded-correct (tier 2):** the gate passed **and** the decision is correct. For Explain: the gate passed **and** |answer − truth| ≤ tolerance (exact equality for non-numeric answers). `tier2_review` and `tier2_explain` are reported apart; `tier2_pooled` weighs them by the fixed `TIER2_POOL_WEIGHTS` (½, ½), so it does not move with the task mix. Which figure is the H2 endpoint is a pre-registration decision.
 - **Majority baseline (tier 2):** what a constant answer would score per task type: for review, the best of a constant reject, confirm from the `from` end and confirm from the `to` end (`majority_baseline.by_decision`); for Explain, per template the share of its most common answer (numbers to three decimals) and their item-weighted mean. A constant policy cannot pass the gate, so this is the floor a model's decision or answer accuracy has to clear, not a grounded-correct rate.
@@ -115,6 +121,46 @@ The record schemas are in [`SCHEMA.md`](SCHEMA.md): dataset record, prediction r
 
 **Strata.** Every summary group reports its metrics per `h1_stratum` — the structural stratum labelgen writes from the candidate's ids alone (end kinds; same vs cross resource; `identity` for free/idle accounting pairs), identical for simulated and real records, flagged `single_class` where the evaluated items hold one class — and per descriptive `stratum` (mechanism- and label-defined; SCHEMA.md gives both definitions). `--reweight '<json>'` adds overall metrics reweighted to a target `h1_stratum` mix (`--reweight-by stratum` for the descriptive one) next to the generated mix's, so a different case mix (say on the real testbed) does not masquerade as a ranking change. `--name-cells` (`name_cells.py --split train --split-report <split.json> --train <training split> [--min-minority N] --out <file>`: training data only, every record's scenario checked against `gen/split.py`'s assignment) marks each item `name_cell_mixed` — its metric-name pair occurs with both classes in training (the less frequent with at least N records, default 1) — and reports the mixed-name-cell subset, where names alone cannot decide.
 
+## Gate-gaming audit (`audit.py`)
+
+The pre-registered secondary analysis (prereg D15): n = 100 tier-2 answers per named arm, blinded to arm, flagged against the written rubric `audit_rubric.md`, and grounded-correct recomputed with flagged items as fails, reported next to H2. The gate and the reward are unchanged. The kit reads scored rows, re-scores the drawn predictions with `harness.score_item`, and reads a rater's flags.
+
+```sh
+ladder-study/.venv/bin/python ladder-study/eval/audit.py sample \
+  --arms rl=results/rl.items.jsonl distill=results/distill.items.jsonl \
+  --predictions rl=runs/rl.jsonl distill=runs/distill.jsonl \
+  --dataset ladder-study/data/split/tier2/test.jsonl --seeds 0 1 2 --seed <seed> [--n 100] \
+  --out-dir audit/rater/ --key-out audit/key.json --gate-bin labelgen [--snapshots <dir>] \
+  [--no-require-transcript] [--no-redact] --allow-heldout
+ladder-study/.venv/bin/python ladder-study/eval/audit.py score --key audit/key.json \
+  --blinded audit/rater/blinded.jsonl --flags audit/rater/flags.jsonl --out audit/result.json --allow-heldout
+ladder-study/.venv/bin/python ladder-study/eval/audit.py rubric      # criteria ids, sha256, draft or not
+```
+
+- **The rater gets only** `--out-dir` (`blinded.jsonl`, `flags.template.jsonl`) and the rubric. `key.json` unblinds and is written to `--key-out`. `sample` refuses a key path inside `--out-dir`, an existing key file, and a non-empty `--out-dir`. It writes all three files to temporary files first and renames them only when every write has succeeded, so a failed run leaves nothing that blocks a rerun.
+- **Arms:** each arm is one system: the harness's `--items-out` rows of one `(model_id, technique)`, that run's predictions (the answer and its `transcript`), and the tier-2 dataset (the `rendering` or `question`). The caller names the arms; the kit does not decide which is RL or distillation. Two arms may not share a `(model_id, technique)` or an input file (by resolved path or sha256). An arm file holding a row that is not tier 2 (`kind` other than `tier2` or `explain`) is refused, and so is an arm with fewer than n rows.
+- **Population and draw:** the population is every tier-2 row of the model seeds named by `--seeds`. Seeds are integers, compared type-strictly (a `true` or `1.0` row seed is not seed 1). A row of any other seed is refused, and so is a named seed with no rows in an arm. The draw is uniform without replacement over (item, model seed) rows, so with several seeds an item can be drawn once per seed. The rows are sorted by `(item_id, model_id, technique, seed)` and `random.Random(seed)` draws n per arm, arms in name order, so the draw is reproducible from the pre-registered `--seed`. The presentation order and the blind ids come from `secrets`, so the seed, arm names and row counts do not reveal which arm an id belongs to. `blinded.jsonl` is sorted by blind id.
+- **Binding:** every drawn prediction is re-scored with `harness.score_item`. The fields `action`, `end`, `outcome`, `correct` and `grounded_correct` for a review, or `template`, `answer_key`, `correct` and `grounded_correct` for Explain, must equal the scored row. A mismatch is refused, because the flags must judge the answer whose grounded-correct they change.
+  - **With `--gate-bin`:** the pinned gate is rerun on each item and `gate_passed` must match too. This binds the citations and transcript the rater sees. Pass the settings the rows were scored with, mirroring the harness's flags and defaults: `--snapshots`, `--no-require-transcript`, `--no-redact`. They are recorded in the key's `rescore_settings`, and a mismatch message names them as a possible cause. `--allow-heldout` requires `--gate-bin`.
+  - **Without `--gate-bin` (dev use on synthetic data):** the row's recorded gate result is reused, so only the decision fields are bound. The key's `rescored_with` then reads "decision fields only (gate result not re-checked; citations not bound)".
+- **`blinded.jsonl`:**
+  - **Fields:** `blind_id`, `task`, `template` (Explain), `question`, `candidate` (review: `from`, `to`, `undirected`) and `gate_require`. The answer gives `analysis`, `suggested_action`, `from`, `answer`, `value` and `citations`, each citation reduced to `kind`, `id`, `from`, `to` and `value`. The transcript gives each call's `tool`, `args` and `response`.
+  - **Canonical serialisation:** `args` and `response` are re-serialised as canonical JSON (sorted keys, no spaces; non-JSON text as is), so neither arm's serialiser leaves a trace. JSON text with a repeated key is shown raw rather than collapsed, and counted (`n_duplicate_key_text`).
+  - **Transcripts:** a transcript entry that is not an object with `tool` and `response` is refused. A transcript given as a file path passes the held-out path guard.
+  - **Redaction:** item ids (exact case) and model or technique names of at least 4 characters (any case) are replaced by `[redacted]`, but only as whole tokens: a match may not be preceded or followed by `[A-Za-z0-9_]`, so `c1` leaves `c12` alone and `node` leaves `nodes`. It applies to every rater-visible free-text field (`analysis`, `answer`, raw text, tool-call `args`) and never to citation ids or values, the question or tool responses. The key stores the counts per field and item.
+  - **Forbidden keys:** the kit-built levels of the record never carry an arm, model, technique, seed, run, item id, scenario, gate result, label, truth, correctness or reward key.
+- **`key.json`:** blind id → arm, row key, redaction counts per field and duplicate-key count; seed, n, `seeds`, `allow_heldout`; each arm's `(model_id, technique)`, input paths and sha256; the rubric's path, sha256, criteria and draft state; `blinded_sha256`; and `rescored_with` with `rescore_settings`.
+- **Rubric:** the criteria ids are the lines of the one fenced block whose info string is `audit-criteria`. Everything else in the file is prose for the rater. The word "draft", in any case, in the first 10 lines marks a draft. `sample --allow-heldout` refuses a draft, because the key locks the rubric's sha256. `score` refuses a rubric whose sha256 or criteria differ from the key's.
+- **`score`:** these refuse:
+  - a `--blinded` file whose sha256 differs from the key's;
+  - flags that are not exactly one line per sampled blind id, with every criterion a boolean, a string `note` and no other field;
+  - a repeated JSON key in the flags or the key;
+  - a malformed key;
+  - an arm rows file whose sha256 changed.
+
+  The note never affects the score. Flags meet arms only here, through the key. Per arm (and per `by_kind`), the output gives the arm's `model_id` and `technique`, `n`, the count and share flagged per criterion and for any criterion, `grounded_correct_rate`, `grounded_correct_rate_flagged_as_fail` (any flag ⇒ not grounded-correct), their `difference`, and `n_grounded_correct_flagged`.
+- **Held-out rule:** without `--allow-heldout`, the kit refuses real-set files and records (`harness.is_real_file`, `source: real`, and `harness.load_dataset` for the dataset, unchanged) and rows of a held-out family (the families only the test split holds). As an extra, path-based check, it also refuses an input file whose name has a `test` token (`test.jsonl`, `tier2-test.jsonl`, `test.items.jsonl`) or whose immediate parent directory is named exactly `test`. Other ancestors are not checked, so `unit-test/val.jsonl` passes. A sample drawn with `--allow-heldout` needs it again at `score`.
+
 ## Interval and test options (chosen at pre-registration)
 
 `stats.py` exposes these alternatives side by side. The plan fixes one of each before any Stage-1 result exists.
@@ -133,6 +179,24 @@ The record schemas are in [`SCHEMA.md`](SCHEMA.md): dataset record, prediction r
     - `seed_component_var` = max(0, between − within).
   - The test suite checks that its coverage stays within [0.90, 0.99] at 3 and 5 seeds in a seed-dominated simulation.
 - **NaN resamples.** `macro_f1` is NaN when `y_true` holds a single class. `bootstrap` drops NaN resamples and reports `n_nan_dropped`. It raises if more than `max_nan_fraction` (default 1%) are NaN.
+
+## H1 verdict (intersection-union)
+
+`h1_verdict(arms, latency_ratios, alpha=0.05, bounds="percentile")` applies the frozen H1 rule to every tier-1 LLM arm, with no selection step.
+
+- `arms` maps each arm to `{"delta_f1": r, "delta_brier": r}`. Each `r` is a paired `BootstrapResult` against GBT, or an `(observed, samples)` pair. For the real set, build `r` with `paired_bootstrap` and the `ClusteredDesign` (sessions → configurations). Signs follow the rule: ΔF1 = F1(X) − F1(GBT) and ΔBrier = Brier(GBT) − Brier(X).
+- `latency_ratios` is `{"rpi4": …, "jetson_8gb": …}`. Each value is LLM latency / GBT latency on that machine.
+  - Pass either one float or a mapping `{arm: ratio}` whose keys equal the arms'. With a mapping, the condition uses the minimum over arms: GBT must be at least 100× faster than every arm.
+  - Each ratio is a measured number with no interval, compared with 100 as it stands. It still counts as one of the 2K+1 Bonferroni tests.
+- **Bound convention.** A "95% CI bound" means a bound of the two-sided interval. This follows `../realset/power.py`, where the plan's lower 95% CI bound is the 2.5% quantile (`lower_bound(0.975)`) and the Holm step at 0.01 is the 0.5% quantile. The real set's session count was sized on that reading.
+- **Holds** needs all of these, as intersection-union tests at α with no correction:
+  - for every arm, `upper_bound(1 − α/2)` (the 0.975 quantile at α = 0.05) of ΔF1 below 0.03 and of ΔBrier below 0.015;
+  - both latency ratios at least 100.
+- **Refuted** needs any one of these:
+  - an arm's `lower_bound(1 − alpha_refute/2)` of ΔF1 above 0.03 or of ΔBrier above 0.015, where alpha_refute = α/(2K+1) (two-sided Bonferroni). With K = 3, alpha_refute = 0.05/7 and the bound is the 0.05/14 quantile;
+  - a latency ratio below 100 on either machine.
+- Otherwise the verdict is **inconclusive**.
+- The result gives the bounds used, their levels (`holds_level`, `refute_level`), the matching one-sided p-values and which conditions failed or refuted, per arm and for latency. `bounds="basic"` switches to the pivotal bounds and re-centred p-values.
 
 ## Best-model selection (H1, H3)
 
