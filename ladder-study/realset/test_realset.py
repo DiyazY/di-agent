@@ -624,6 +624,29 @@ class TestValidate(unittest.TestCase):
                 result = V.validate(d)
                 self.assertFalse(result["valid"])
                 self.assertIn(expected, " ".join(result["reasons"]))
+    def test_kube_system_snapshot_invalidation_paths(self):
+        """Final review of #103: each fail-open path through validate()'s preflight /
+        teardown snapshot handling makes the session invalid, never a warning."""
+        start = [{"name": "coredns", "uid": "pod-1", "restart_count": 0, "ready": True, "containers": []}]
+        end = {"pods": start}
+        cases = (
+            ("{", end, "preflight.json is malformed"),                 # preflight.json unreadable
+            ({"system_pods": start}, None, "teardown restart count snapshot is missing"),
+            # not a list, though shaped like a teardown snapshot the restart check would unwrap
+            ({"system_pods": {"pods": start}}, end, "malformed system_pods snapshot"),
+        )
+        for pre, end_payload, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as d:
+                self._session(d)
+                with open(os.path.join(d, "preflight.json"), "w") as fh:
+                    fh.write(pre if isinstance(pre, str) else json.dumps(pre))
+                if end_payload is not None:
+                    with open(os.path.join(d, "system_pods_end.json"), "w") as fh:
+                        json.dump(end_payload, fh)
+                result = V.validate(d)
+                self.assertFalse(result["valid"], result)
+                self.assertTrue(any(expected in r for r in result["reasons"]), result["reasons"])
+
     def test_follower_throttle_and_contention_checks(self):
         plan = {"configs": [
             {"config": "h1", "host_unit": {"name": "realset-host-h1"},
@@ -839,6 +862,78 @@ class TestCollectScript(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("session started", result.stdout)
         self.assertNotIn("preflight ok", result.stdout)
+
+    # preflight() run whole, with every node dependency faked: the stubs come after the
+    # extracted functions, so they win; each check outside the one under test passes.
+    PREFLIGHT_STUBS = r'''
+id() { echo 0; }
+stat() { echo cgroup2fs; }
+cat() { case "$1" in /proc/pressure/*) return 0 ;; esac; command cat "$@"; }
+curl() { return 0; }
+pgrep() { return 1; }
+systemctl() { return 1; }
+jetson_facts() { echo null; }
+system_pods_preflight() {
+    printf '%s\n' "$SYSTEM_REPORT"
+    return "$SYSTEM_RC"
+}
+sleep() { :; }
+dd() { :; }
+netdata_ram() { echo "REACHED_PROBES" >&2; echo '{}'; }
+'''
+
+    def _preflight(self, d, functions, stubs, env_extra):
+        fakebin = os.path.join(d, "bin")
+        os.makedirs(fakebin, exist_ok=True)
+        for name, body in (("k0s", '#!/bin/sh\ncase "$*" in *"get nodes"*) echo "node1   Ready";; esac\n'),
+                           ("systemd-run", "#!/bin/sh\n"), ("findmnt", "#!/bin/sh\n"),
+                           ("lsblk", "#!/bin/sh\n"), ("agent", "#!/bin/sh\n")):
+            path = os.path.join(fakebin, name)
+            with open(path, "w") as fh:
+                fh.write(body)
+            os.chmod(path, 0o755)
+        out = os.path.join(d, "session")
+        extracted = "".join(subprocess.check_output(["sed", "-n", f"/^{f}()/,/^}}/p", COLLECT], text=True)
+                            for f in functions)
+        script = (f'KUBECTL=(k0s kubectl)\nAGENT="{fakebin}/agent"\nNETDATA=http://netdata.invalid\n'
+                  f'{extracted}\n{stubs}\npreflight "{out}"\n')
+        env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"], **env_extra)
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+        try:
+            with open(os.path.join(out, "preflight.json")) as fh:
+                pre = json.load(fh)
+        except (OSError, ValueError):
+            pre = None  # the success path's facts need a real node; only refusals are read
+        return result, pre
+
+    def test_preflight_refuses_unhealthy_kube_system(self):
+        """Final review of #103: system_pods_preflight's rc reaches preflight's refusal; an
+        unhealthy kube-system is the only failing check, so it alone must refuse."""
+        healthy = {"pods": [{"name": "coredns", "uid": "dns-1", "restart_count": 0, "ready": True}],
+                   "reasons": []}
+        unhealthy = dict(healthy, reasons=["kube-system pod coredns is not Ready"])
+        cases = (
+            (0, healthy, None),
+            (1, unhealthy, "kube-system pod coredns is not Ready"),
+            (2, {"error": "Expecting value"}, "kube-system pod JSON parse failed: Expecting value"),
+            (20, None, "k0s kubectl failed to list kube-system pods"),
+            (21, None, "kube-system pod validator failed unexpectedly"),
+        )
+        for rc, report, expected in cases:
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as d:
+                result, pre = self._preflight(
+                    d, ("preflight_refuse", "preflight"), self.PREFLIGHT_STUBS,
+                    {"SYSTEM_RC": str(rc), "SYSTEM_REPORT": json.dumps(report) if report else ""})
+                if expected is None:
+                    self.assertNotIn("preflight refused", result.stderr)
+                    self.assertIn("REACHED_PROBES", result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("REACHED_PROBES", result.stderr)
+                self.assertIn("preflight refused", result.stderr)
+                self.assertEqual(pre["preflight_errors"], [expected])
+                if rc == 1:
+                    self.assertEqual(pre["system_pods"], healthy["pods"])
 
     def test_preflight_refusal_prints_the_retry_hint(self):
         with tempfile.TemporaryDirectory() as d:
