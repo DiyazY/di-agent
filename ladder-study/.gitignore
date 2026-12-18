@@ -7,3 +7,5 @@ __pycache__/
 realset/sessions.json
 # Stage-1 training virtualenv (requirements-train.txt)
 .venv-train/
+# MLX virtualenv (requirements-mlx.txt)
+.venv-mlx/

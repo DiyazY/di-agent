@@ -1,0 +1,20 @@
+# ladder-study MLX path (train/mlx_sft.py, backlog T-03): LoRA SFT on Apple silicon, smoke runs and
+# local iteration only. Separate venv:
+#   /opt/homebrew/bin/python3.14 -m venv ladder-study/.venv-mlx
+#   ladder-study/.venv-mlx/bin/pip install -r ladder-study/requirements-mlx.txt
+# Installed and tested with Python 3.14.6 on macOS 26.7.2 arm64 (Apple M5 Pro, 24 GB) on 2026-12-18.
+# No torch: train/loop.py's torch-free parts (encode, batch_order, adapter hashing) are reused.
+-r requirements.txt
+mlx==0.32.5
+mlx-metal==0.32.5
+mlx-lm==0.32.2
+# the same tokenizer / chat-template stack as requirements-train.txt
+transformers==5.27.1
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface_hub==2.8.0
+Jinja2==3.1.6
+# mlx-lm's other dependencies
+sentencepiece==0.2.3
+protobuf==7.37.0
+PyYAML==6.0.5

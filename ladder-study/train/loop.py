@@ -18,7 +18,7 @@ Warm start (DPO, GRPO). Plan, Matched budget: "DPO and RL start from the Task 1.
 gold-label SFT checkpoint (never from the distilled model), and their cap = cap − the
 warm start's hours." The config's ``warm_start_adapter`` names that SFT run's output
 directory; ``check_warm_start`` reads its manifest before the out dir is claimed or a
-model is touched and refuses anything but a finished ``sft`` run of the same tier,
+model is touched and refuses anything but a finished torch ``sft`` run (an MLX run, ``train/mlx_sft.py``, is refused) of the same tier,
 student pin, seed, LoRA r/alpha and cap, read from the directory it was written to
 (its manifest's ``run_dir``: a copied or moved run is refused), trained on the same train-data bytes, whose
 ``gpu_hours`` equal the config's ``warm_start_gpu_hours`` exactly (copy the manifest's
@@ -311,6 +311,10 @@ def check_warm_start(cfg: TrainConfig, read_hashes: Optional[dict] = None) -> Wa
     except (OSError, ValueError) as e:
         raise WarmStartError(f"{mpath}: not a readable run manifest: {e}") from e
     where = f"warm start {run_dir}"
+    if m.get("backend", "torch") != "torch":
+        raise WarmStartError(f"{where}: a {m.get('backend')!r} run (train/mlx_sft.py); its adapter is in that "
+                             "backend's format, not peft's, and its hours are not CSC GPU-hours -- a DPO/GRPO "
+                             "warm start is a torch SFT run")
     if m["technique"] != WARM_START_TECHNIQUE:
         raise WarmStartError(f"{where}: a {m['technique']!r} run; {cfg.technique} starts from the Task 1.5 "
                              "gold-label SFT checkpoint, never from another technique's")

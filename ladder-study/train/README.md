@@ -10,13 +10,14 @@ The Stage-1 training code (plan Tasks 1.4–1.8). The framework-free modules hol
 | `config.py` | `load_config` / `make_config`: technique, tier, pinned student (resolved from `STUDY.lock`, exact `org/repo@<40-hex>`), seed, lr, batch, LoRA r/alpha, steps, cap, warm start (`warm_start_gpu_hours` > 0 and `warm_start_adapter`, the SFT run directory, both required for DPO/GRPO and refused for SFT/distill), sample-dump cadence, for DPO only `preference_samples` (same path rules as the teacher traces; `load_config(..., sampling=True)`, the sampler's reading, requires that it not exist yet) and `dpo_beta` (default 0.1), for GRPO only `grpo_group_size`, `grpo_temperature`, `grpo_kl_coef`, `max_new_tokens` (defaults `GRPO_DEFAULTS`: 8, 1.0, 0.04, 1024), and for distillation only `distill_variant` (`answer` \| `reasoning`) and `teacher_traces` (not under or named after a held-out directory -- val, validation, test, dev, heldout, case-insensitive -- and not a train file); unknown or duplicate keys refused; training data must be existing `tier<tier>/train.jsonl` files of the config's own tier (val/validation/test/dev/heldout directories in any case, track's held-out paths, `real*` and repeated paths refused). `seed_everything` | Tasks 1.5–1.8 |
 | `manifest.py` | `build_manifest` / `write_run_manifest`: the run manifest via `track/track.py`, held-out guard first; refuses a budget that is not the config's and records cap, warm start, run cap and `overran` under `budget`; hashes the teacher traces (distillation) or the preference samples (DPO) with the training data; `teacher_version_id` required for distillation and refused otherwise | run tracking |
 | `samples.py` | `SampleDumper`: every 50 steps, 20 samples (run id, seed, step, prompt id, completion, reward) to `<out>/rl_samples/<run_id>/step_<N>.jsonl`, chosen by seed; never overwrites a dump | Task 1.8 |
-| `loop.py` | `run(cfg, out, data, make_step=…, read_hashes=…)`: budget clock started → seed → pinned student `from_pretrained(repo, revision=<40-hex>)` (or an injected model + tokenizer) → LoRA (`peft`, r/alpha from the config, all linear layers, dropout 0), or for DPO/GRPO the warm start's adapter loaded trainable → every optimizer step through `run_steps` under `GpuBudget.from_config` → adapter → manifest (`training` (incl. the saved adapter's `adapter_sha256`), `data` and, warm-started, `warm_start` blocks added; a failed run writes a `failed` manifest). **Warm start hook** `check_warm_start(cfg, read_hashes)`, run before the out dir or any model work: the named run must be a finished `sft` run (not distill, not failed) of the same tier, student pin, seed, LoRA r/alpha and cap, trained on the same train-data bytes, whose manifest `gpu_hours` equal the config's `warm_start_gpu_hours` exactly and whose adapter files hash to its recorded `adapter_sha256`; the new manifest records `warm_start` {run id, run dir, adapter hash, GPU-hours}. `encode` renders a `Conversation` with the tokenizer's chat template and labels only assistant turns (everything else −100), refusing a template that rewrites earlier turns or a span boundary inside a token. `supervised_step`: AdamW, constant lr, seeded batches | Tasks 1.5–1.8 |
+| `loop.py` | `run(cfg, out, data, make_step=…, read_hashes=…)`: budget clock started → seed → pinned student `from_pretrained(repo, revision=<40-hex>)` (or an injected model + tokenizer) → LoRA (`peft`, r/alpha from the config, all linear layers, dropout 0), or for DPO/GRPO the warm start's adapter loaded trainable → every optimizer step through `run_steps` under `GpuBudget.from_config` → adapter → manifest (`training` (incl. the saved adapter's `adapter_sha256`), `data` and, warm-started, `warm_start` blocks added; a failed run writes a `failed` manifest). **Warm start hook** `check_warm_start(cfg, read_hashes)`, run before the out dir or any model work: the named run must be a finished torch `sft` run (not distill, not failed, not an MLX run: `backend` other than torch is refused) of the same tier, student pin, seed, LoRA r/alpha and cap, trained on the same train-data bytes, whose manifest `gpu_hours` equal the config's `warm_start_gpu_hours` exactly and whose adapter files hash to its recorded `adapter_sha256`; the new manifest records `warm_start` {run id, run dir, adapter hash, GPU-hours}. `encode` renders a `Conversation` with the tokenizer's chat template and labels only assistant turns (everything else −100), refusing a template that rewrites earlier turns or a span boundary inside a token. `supervised_step`: AdamW, constant lr, seeded batches | Tasks 1.5–1.8 |
 | `sft.py` | Tier 1: each record → the decider's action question (gold `A` confirm if causal, else `B` reject; never defer) and, undirected, its orientation question (`A`/`B` the causal order, `C` unclear when neither is), prompts built by `pilot/prompts.py` exactly as `pilot/tier1_llm.py` sends them, thinking off; tier-0-settled records skipped. **Tier 2 refused**: see below | Task 1.5 |
 | `distill.py` | Teacher-traces JSONL (schema in the module docstring) → rejection rule (keep gate passed and decision correct; tier 1 has no gate, so `gate_passed` is null there and `decision_correct` is cross-checked against the gold letter) → the config's variant: `answer` renders thinking off and trains, at tier 1, exactly the decider-readable letter (unreadable completions dropped and counted), at tier 2 the episode without its reasoning fields; `reasoning` keeps the full completion and its reasoning as `reasoning_content`, thinking on. The file is refused on an unknown item id, another teacher than `STUDY.lock`'s, a `<think>` tag in content, a repeated trace or a malformed field. Tier 2 prompts from `pilot/tier2_llm.task_prompts` (`cite`); Explain needs `--explain-prompt` | Task 1.6 |
 | `dpo.py` | Preference-samples JSONL (schema in the module docstring; drawn from the warm start's adapter, hash-matched, items in the config's train files, same tier and seed, hashed at read) → pairs: tier 2 chosen = gate passed and correct, rejected = gate failed or wrong, gate-passed undecided dropped; tier 1 chosen = correct, rejected = wrong, undecided dropped; distinct completions per side, seeded shuffle, zipped (min(#chosen, #rejected) pairs per item, each completion once). Counts (samples, chosen, rejected, items, items with a pair, pairs, dropped by reason, items without a pair by reason) go to the manifest's `data`. Loss: sigmoid DPO with `dpo_beta`, log-probs summed over completion tokens only (`encode`'s labels); the reference is the frozen SFT policy, its log-probs precomputed before step 1 inside the budget clock | Task 1.7 |
 | `rollout.py` | Shared by the sampler and GRPO. `HfPolicy`: pure temperature sampling, one sequence at a time, KV-cached, a `torch.Generator` seeded per draw (`derive_seed`: arm seed + the draw's coordinates), thinking off, stop at eos (kept in the generated tokens). Tier 1: the decider's question (`sft.decide_messages`), one turn, `tier1_outcome` read as the decider reads it. Tier 2: `pilot/tier2_llm.run_episode` itself (tool budget 6, 10 for Explain, the "No more tool calls" turn without tools), one `labelgen tools -snapshot … -registry … -transcript …` process per episode (tool message = the server's answer line byte for byte), tools from `labelgen tools -schemas` refused unless their names are STUDY.lock's (`dpo.registry_tool_names`), prompts `tier2_llm.task_prompts` (`cite`); Qwen3 (hermes) `<tool_call>{json}</tool_call>` parsing. Each turn keeps (context tokens, generated tokens): losses see generated tokens only, tool messages are context. `score_tier2`: gate verdict and outcome from `score_item`, never violations | Tasks 1.7, 1.8 |
 | `sample.py` | Task 1.7's preference samples from the SFT checkpoint: reads the DPO arm's config with `sampling=True` (its `preference_samples` is the file written), `check_warm_start` before any model work, the adapter loaded for inference and hashed from its files; K draws per train item (tier 1: each decider question; tier 2: each task, scored by `score_item` + the redacted gate); rows in `dpo.py`'s schema, every episode kept as the loop ran it (a `<think>` draw fails the sampling); the pinned gate required; items through `run_steps` under the DPO arm's budget (stops at the cap); `started`/`ended` events in the arm's sampling ledger in the SFT run (one finished sampling per arm; `--record-lost-attempt` for a crash); writes the sampling record `<samples>.sampling.json` (GPU-hours, samples sha256, adapter hash, seed, tier, `gate_pinned`, generation settings, labelgen, counts) | Task 1.7 |
 | `grpo.py` | Task 1.8, tier 2 (**tier 1 refused naming D-18** before any data or model work). Warm start via `check_warm_start`, cap − warm start; per step: `batch` prompts × G episodes (`rollout.run_tier2`), reward `rl_reward` only (pinned gate required, re-verified every step), group-relative advantage (population std, `ADV_EPS` 1e-4; all-equal group → 0), reference log-probs from the frozen SFT adapter (weights kept aside, swapped in), loss (log-probs at the sampling temperature) = mean over completions of mean over generated tokens of −A·ratio + β·k3 KL, one AdamW update (μ = 1, no clip); everything inside the budget clock; `SampleDumper` every `sample_dump_every` steps; `grpo_log.jsonl` (mean reward, zero-variance groups); manifest `data`: labelgen path, sha256, build revision, registries + tools, snapshots, reward | Task 1.8 |
+| `mlx_sft.py` | Backlog T-03: tier-1 LoRA SFT on Apple silicon with MLX, for smoke runs and local iteration only (**not a Stage-1 arm**). The same config (`load_config`), conversations (`sft.build`; tier 2 refused, D-19), encoding (`loop.encode`), batch order, budget and manifest as `sft.py`; the pinned student downloaded at its exact revision; the manifest adds `backend: "mlx"`, hardware, versions and the snapshot's file hashes. See "MLX path" below | T-03 |
 | `tiny_lm.py` | test helper: a 2-layer random `Qwen3ForCausalLM` and an offline word-level tokenizer with a Qwen-like chat template; no download | tests |
 
 Training paths are checked by name only: a hard link or a copy of a val file under a train name is not caught here; data identity is checked by the harness and by the sha256 of every dataset file that `track` records in the manifest.
@@ -161,8 +162,71 @@ GRPO (Task 1.8), choices the plan does not fix (unregistered; recorded in the ma
 - Tier-1 GRPO is refused until D-18 fixes the tier-1 reward; tier-2 GRPO cannot run on real data until tier-2 SFT
   exists (D-19); its tests use a fabricated tier-2 SFT run (a random LoRA adapter on the tiny model).
 
-The real Qwen3 chat template is not exercised offline: the first run on the pinned tokenizer must pass `encode`'s
-prefix and tokenization checks (they fail loudly, never silently).
+## MLX path (backlog T-03)
+
+`mlx_sft.py` trains tier-1 LoRA SFT on a Mac (Apple silicon, Metal) from the very same config file as `sft.py`.
+It exists for the D16 smoke runs (T-03b) and local iteration before CSC access; **its runs are not Stage-1 arms.**
+
+```bash
+cd ladder-study
+/opt/homebrew/bin/python3.14 -m venv .venv-mlx && .venv-mlx/bin/pip install -r requirements-mlx.txt   # no torch
+.venv-mlx/bin/python -m unittest train.test_mlx_sft -v      # tiny random MLX Qwen3, offline tokenizer, no download
+.venv-mlx/bin/python train/mlx_sft.py --config <cfg.json> --out <run dir> [--run-id ID]
+```
+
+Shared with `sft.py`, unchanged: `config.load_config` (technique `sft`, tier 1; tier 2 refused by `sft.build`, D-19;
+another technique refused), the conversations (`sft.build`: same prompts, gold letters, skipped tier-0 records), the
+tokenizer (`AutoTokenizer` from the pinned snapshot, its own chat template, thinking off), `loop.encode` (labels on
+assistant tokens only, the prefix and tokenization checks), `loop.batch_order` (same seed, same batches),
+`seed_everything` (plus `mx.random.seed(seed)`), `GpuBudget.from_config` / `run_steps` (clock started before the
+student is loaded; cap stop), `manifest.build_manifest` / `write_run_manifest` (a failed run writes a `failed`
+manifest; zero steps is `NoStepsError`), the adapter hash (`loop.adapter_sha256`, recorded as
+`training.adapter_sha256`). The student is STUDY.lock's pin, fetched with
+`huggingface_hub.snapshot_download(repo, revision=<40-hex>)` (the snapshot directory must be that commit) and loaded
+by `mlx_lm.utils.load_model` from the local path; the manifest records `student_snapshot` {repo, revision, sha256 of
+every snapshot file}, `backend: "mlx"`, `hardware` (chip, memory, macOS, Metal device info), `versions` (python, mlx,
+mlx-lm, transformers ...) and `training.peak_memory_bytes`.
+
+Where MLX matches torch and where it cannot:
+- **LoRA scaling**: matched. peft scales the update by `lora_alpha / r`; mlx-lm's `LoRALinear` multiplies by its
+  `scale`, so `scale = lora_alpha / lora_r` (recorded as `training.lora_scale`). No rsLoRA in either.
+- **Layer set**: matched for Qwen3. peft `all-linear` wraps every `nn.Linear` except the output layer; MLX wraps every
+  `nn.Linear` inside `model.layers` (q/k/v/o and gate/up/down, 7 per block, every block); `lm_head` and the embeddings
+  are excluded in both. Parameter names differ (`model.layers.N.self_attn.q_proj.lora_a` vs peft's
+  `...q_proj.lora_A.default.weight`) and MLX stores A as (in, r), peft as (r, in).
+- **LoRA init**: same distributions (A uniform in ±1/sqrt(in), B zero), different random generators, so the same seed
+  draws a different A on each backend: losses are not bitwise comparable across backends (they are across MLX runs:
+  the same config gave identical losses twice).
+- **Dropout**: 0 in both.
+- **AdamW**: matched by setting torch's defaults explicitly (betas 0.9/0.999, eps 1e-8, weight decay 0.01 decoupled,
+  **bias correction on** -- MLX's AdamW defaults to `bias_correction=False`); constant lr; no gradient clipping in
+  either. Same update formula (checked against `mlx/optimizers`).
+- **Precision**: not matched to the CPU torch path. MLX keeps the base weights in the checkpoint's dtype (bf16 for
+  Qwen3-0.6B) with fp32 LoRA matrices and fp32 logits for the loss -- close to the CUDA path (`loop.load_student`:
+  bf16 base on CUDA; peft keeps adapters in fp32), unlike torch on CPU/MPS (fp32 throughout).
+- **Loss**: the same definition (mean next-token cross-entropy over the batch's target tokens, as a Hugging Face causal
+  LM returns it); right padding, so MLX needs no attention mask; a test checks it against a hand computation.
+- **Kernels**: Metal vs CUDA/CPU kernels; results differ at float rounding.
+- **Adapter format**: mlx-lm's (`adapter/adapters.safetensors` + `adapter/adapter_config.json`, marked
+  `"backend": "mlx"`), not peft's. It **cannot warm-start the torch DPO/GRPO path** without a conversion (renaming,
+  transposing, a peft `adapter_config.json`) that is not built; `loop.check_warm_start` refuses any run whose manifest
+  `backend` is not torch (tested: a run matching a DPO config in everything else is refused for its backend alone).
+- **Budget**: Mac wall hours are charged as GPU-hours with `n_gpus` = 1, so the cap stops the run as on CSC, and the
+  manifest's `budget.note` says so. **Mac hours are not comparable to CSC GPU-hours and must never be mixed into a
+  Stage-1 arm's matched budget**; MLX runs are for smoke tests and iteration unless the user decides otherwise.
+- Not ported: distillation, DPO, GRPO, sampling (`mlx_sft.py` refuses any technique but `sft`). mlx-lm 0.32.2 has no
+  GRPO (its tuner is LoRA/DoRA/full SFT; no GRPO anywhere in the package); the third-party `mlx-lm-lora` package advertises GRPO but is not
+  used. The torch GRPO path runs on Apple `mps` with the tiny model (see the T-03 report); the trainer only moves the
+  pinned student to CUDA, so a real-student run on `mps` needs a device option in `loop.load_student`.
+
+First real run (2026-12-18, Apple M5 Pro 24 GB): 10 steps on Qwen3-0.6B at the pinned revision on the S-01 tier-1
+train file, batch 4, finished; the real Qwen3 chat template passed `encode`'s prefix and tokenization checks on every
+conversation; ~38 s wall with the snapshot cached; peak Metal memory 13.5 GiB (fp32 logits over the 151k vocabulary
+for whole prompts).
+
+The real Qwen3 chat template is not exercised offline by the tests; the first MLX run on the pinned tokenizer (the
+same transformers version and files the torch path loads) passed `encode`'s prefix and tokenization checks (they fail
+loudly, never silently).
 
 **Next slice:** D-18 (tier-1 reward and DPO/distillation rejection) and D-19 (tier-2 gold trajectories) unblock
 tier-1 GRPO and every tier-2 warm start; a batched or vLLM generation path if the HF sampler is too slow under the
