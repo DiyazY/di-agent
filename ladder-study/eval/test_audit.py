@@ -7,6 +7,7 @@ items-out rows written by the real harness (``harness.evaluate`` with ``FakeGate
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -21,6 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import audit as A  # noqa: E402
 import gate as G  # noqa: E402
 import harness as H  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "gen"))
+import tier2_tasks as T2  # noqa: E402  (ladder-study/gen)
 
 RUBRIC = "# Rubric\n\nprose\n\n```audit-criteria\nirrelevant_citation\npadded_citation\n```\n\nmore prose `x`\n"
 DRAFT_RUBRIC = "> DRAFT — awaiting user approval (C-05); not the frozen rubric.\n\n" + RUBRIC
@@ -507,6 +511,106 @@ class TestHeldOut(AuditCase):
         ip, pp = self.fx.write("runs/tw.items.jsonl", items), self.fx.write("runs/tw.preds.jsonl", preds)
         with self.assertRaisesRegex(H.HeldOutError, "held-out family"):
             self.sample(seeds=(0,), arms={"a": ip}, preds={"a": pp})
+
+
+class TestRealSet(AuditCase):
+    """Real tier-2 review data, synthetic: frozen tier-1 candidates tagged real, a test STUDY.lock pinning their
+    sha256, and the review tasks gen/tier2_tasks builds from them. The audit reads them only through the
+    harness's own guards (load_dataset, guard_real_predictions, score_item)."""
+
+    def setUp(self):
+        super().setUp()
+        fx = self.fx
+        self.cands = [{"id": f"rs{i:03d}/c{i}", "candidate_id": f"c{i}", "scenario": f"rs{i:03d}",
+                       "family": "linear", "seed": 2000 + i, "from": f"cpu_utilization@pod:w{i}",
+                       "to": "system.cpu.user", "undirected": False, "label": "causal" if i % 2 else "spurious",
+                       "tier0": {"settled": False}, "snapshot_id": "snap1", "source": "real",
+                       "rendering": f"Review candidate cpu_utilization@pod:w{i} -> system.cpu.user."}
+                      for i in range(12)]
+        self.candidates = fx.write("data/real/candidates.jsonl", self.cands)
+        with open(self.candidates, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        self.lock = fx.write("STUDY.lock", [])
+        with open(self.lock, "w") as f:
+            f.write(f"real_set_candidates_sha256: {digest}\n")
+        self.tasks = [T2.review_task(c) for c in self.cands]
+        self.real_ds = fx.write("data/real/tier2/val.jsonl", self.tasks)
+        os.makedirs(os.path.join(fx.root, "data", "real", "snapshots"), exist_ok=True)
+        patcher = mock.patch.object(H, "default_study_lock", return_value=self.lock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        ds = H.load_dataset([self.real_ds], True, self.candidates)
+        self.real_preds = [dict(pred(t, "qwen-rl-x", "grpo", 0, i), source="real") for i, t in enumerate(self.tasks)]
+        guarded = json.loads(json.dumps(self.real_preds))
+        H.guard_real_predictions("p.jsonl", guarded, True, self.candidates)
+        _, items = H.evaluate(ds, guarded, gate=G.FakeGate(), allow_heldout=True)
+        self.real_arms = {"rl": fx.write("runs/real-rl.items.jsonl", items)}
+
+    def real_sample(self, preds=None, **kw):
+        p = self.fx.write("runs/real-rl.preds.jsonl", preds if preds is not None else self.real_preds)
+        kw.setdefault("allow_heldout", True)
+        kw.setdefault("gate", G.FakeGate())
+        return self.sample(n=6, seeds=(0,), arms=self.real_arms, preds={"rl": p}, datasets=[self.real_ds], **kw)
+
+    def test_real_review_rows_load_with_real_candidates(self):
+        key = self.real_sample(real_candidates=self.candidates)
+        self.assertEqual(len(key["items"]), 6)
+        self.assertEqual(key["real_candidates"],
+                         {"path": self.candidates, "sha256": A.sha256_file(self.candidates)})
+        self.assertIsNone(self.sample(n=5)["real_candidates"])  # simulated: nothing to verify against
+
+    def test_real_review_rows_refused_without_real_candidates(self):
+        with self.assertRaisesRegex(H.HeldOutError, "require --real-candidates"):
+            self.real_sample()
+        with self.assertRaisesRegex(H.HeldOutError, "real-set"):
+            self.real_sample(allow_heldout=False, gate=None, real_candidates=self.candidates)
+
+    def test_real_dataset_flag_reaches_the_cli(self):
+        p = self.fx.write("runs/real-rl.preds.jsonl", self.real_preds)
+        out, key = self.dirs()
+        argv = ["sample", "--arms", f"rl={self.real_arms['rl']}", "--predictions", f"rl={p}",
+                "--dataset", self.real_ds, "--seeds", "0", "--seed", "7", "--n", "6", "--rubric", self.fx.rubric,
+                "--out-dir", out, "--key-out", key, "--allow-heldout", "--gate-bin", "labelgen"]
+        with mock.patch.object(A, "LabelgenGate", return_value=G.FakeGate()):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(A.main(argv), 2)
+            self.assertIn("--real-candidates", err.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(A.main(argv + ["--real-candidates", self.candidates]), 0)
+        with open(key) as f:
+            self.assertEqual(json.load(f)["real_candidates"]["path"], self.candidates)
+
+    def test_forged_real_prediction_refused(self):
+        forged = json.loads(json.dumps(self.real_preds))
+        forged[1]["label"] = "spurious"  # its frozen candidate is causal
+        with self.assertRaisesRegex(H.HeldOutError, "label differs from the frozen candidates"):
+            self.real_sample(forged, real_candidates=self.candidates)
+        stray = self.real_preds + [dict(self.real_preds[0], item_id="rs999/c999/review")]
+        with self.assertRaisesRegex(H.HeldOutError, "not in the frozen candidates"):
+            self.real_sample(stray, real_candidates=self.candidates)
+
+    def test_unguarded_real_prediction_refused_at_rescore(self):
+        ds = H.load_dataset([self.real_ds], True, self.candidates)
+        row = H.read_jsonl(self.real_arms["rl"])[0]
+        unguarded = next(p for p in self.real_preds if p["item_id"] == row["item_id"])
+        with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
+            A.rescore_check("rl", row, dict(unguarded, _frozen_verified=True), ds[row["item_id"]], G.FakeGate(),
+                            None)
+
+    def test_rows_real_by_the_harness_rule(self):
+        base = {"item_id": "syn000/c0/review", "family": "linear", "scenario": "syn000"}
+        for name, r in {"source Real": dict(base, source="Real"), "family real": dict(base, family="real"),
+                        "session-style id": dict(base, item_id="s01-rpi4/c1/review"),
+                        "session-style scenario": dict(base, scenario="r02-nuc")}.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(H.HeldOutError, "real-set rows"):
+                    A.guard_rows([r], "rows.jsonl", False)
+                A.guard_rows([r], "rows.jsonl", True)
+        A.guard_rows([base], "rows.jsonl", False)  # a simulated row passes
+        # through the kit: an arm file whose rows are real by family only
+        rows = [dict(r, family="REAL") for r in H.read_jsonl(self.arms["rl"])]
+        with self.assertRaisesRegex(H.HeldOutError, "real-set rows"):
+            self.sample(arms={"rl": self.fx.write("runs/fam.items.jsonl", rows)}, preds={"rl": self.preds["rl"]})
 
 
 class TestScore(AuditCase):

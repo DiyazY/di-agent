@@ -10,7 +10,8 @@ harness's own ``score_item``, and reads a rater's flags.
     python ladder-study/eval/audit.py sample --arms rl=rl.items.jsonl distill=d.items.jsonl \\
         --predictions rl=rl.preds.jsonl distill=d.preds.jsonl --dataset data/tier2/test.jsonl \\
         --seeds 0 1 2 --seed 7 [--n 100] [--rubric eval/audit_rubric.md] \\
-        --out-dir audit/rater/ --key-out audit/key.json [--gate-bin labelgen [--snapshots dir]] [--allow-heldout]
+        --out-dir audit/rater/ --key-out audit/key.json [--gate-bin labelgen [--snapshots dir]] \\
+        [--allow-heldout [--real-candidates data/real/candidates.jsonl]]
     python ladder-study/eval/audit.py score --key audit/key.json --blinded audit/rater/blinded.jsonl \\
         --flags audit/rater/flags.jsonl --out audit/result.json [--rubric ...] [--arms rl=... ] [--allow-heldout]
 
@@ -32,11 +33,14 @@ with flagged items as fails.
 
 Held-out rule: the audit reads test answers. Without ``--allow-heldout`` (the harness's
 acknowledgement, after the freeze) ``sample`` and ``score`` refuse real-set files and
-records (``harness.is_real_file``, ``source: real``, ``harness.load_dataset``), rows of a
-held-out family (the families only the test split holds), and -- as an extra, path-based
-check -- an input file whose name has a ``test`` token or whose parent directory is
-``test``. With ``--allow-heldout`` ``sample`` refuses a rubric with "draft" in its first
-lines and requires ``--gate-bin``.
+records (``harness.is_real_file``, the harness's real-record rule, ``harness.load_dataset``),
+rows of a held-out family (the families only the test split holds), and -- as an extra,
+path-based check -- an input file whose name has a ``test`` token or whose parent directory
+is ``test``. With ``--allow-heldout`` ``sample`` refuses a rubric with "draft" in its first
+lines and requires ``--gate-bin``. Real data goes through the harness's own guards, as in
+``harness.py``: the dataset through ``load_dataset`` and every predictions file through
+``guard_real_predictions``, both against the frozen ``--real-candidates`` (path and sha256
+recorded in the key); ``score_item`` refuses a real prediction that skipped the guard.
 
 Binding: every drawn prediction is re-scored with ``harness.score_item``. With
 ``--gate-bin`` (and the harness settings the rows were scored with: ``--snapshots``,
@@ -207,8 +211,9 @@ def guard_rows(rows: list[dict], path: str, allow_heldout: bool) -> None:
     if allow_heldout:
         return
     for r in rows:
-        if r.get("source") == "real":
-            raise H.HeldOutError(f"{path} holds real-set rows (source=real); refused before pre-registration")
+        if H._is_real_record(r):  # the harness's own rule: source/family "real" (any case), a session-style id
+            raise H.HeldOutError(f"{path} holds real-set rows ({r.get('item_id', r.get('id'))!r}); refused before "
+                                 "pre-registration")
         if r.get("family") in H.HELDOUT_FAMILIES:
             raise H.HeldOutError(f"{path} holds held-out family {r.get('family')!r} rows; refused before "
                                  "pre-registration. Pass --allow-heldout only after the freeze.")
@@ -461,7 +466,7 @@ def _inside(path: str, directory: str) -> bool:
 def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str], n: int, seed: int,
            out_dir: str, key_out: str, seeds: list, rubric: str = DEFAULT_RUBRIC, allow_heldout: bool = False,
            gate: Optional[Callable] = None, snapshots: Optional[str] = None, require_transcript: bool = True,
-           redact: bool = True) -> dict:
+           redact: bool = True, real_candidates: Optional[str] = None) -> dict:
     if set(arms) != set(predictions):
         raise AuditError(f"--arms {sorted(arms)} and --predictions {sorted(predictions)} name different arms")
     if not arms:
@@ -494,7 +499,8 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
                 if ident in seen:
                     raise AuditError(f"{what}: arms {seen[ident]} and {a} are given the same file ({p})")
                 seen[ident] = a
-    ds = H.load_dataset(datasets, allow_heldout)  # the harness's real-set guard, unchanged
+    # The harness's real-set guard: real records are verified against the frozen candidates (--real-candidates).
+    ds = H.load_dataset(datasets, allow_heldout, real_candidates)
     guard_rows(list(ds.values()), "dataset", allow_heldout)
 
     rows_by_arm = {a: load_arm_rows(a, arms[a], allow_heldout, seeds) for a in sorted(arms)}
@@ -524,8 +530,13 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
 
     preds_by_arm: dict[str, dict] = {}
     for arm in sorted(arms):
+        if H.is_real_file(predictions[arm]):  # as the harness CLI: refused before the file is read
+            H.guard_real_predictions(predictions[arm], [], allow_heldout, real_candidates)
         ps = H.read_jsonl(predictions[arm])
         guard_rows(ps, predictions[arm], allow_heldout)
+        # The harness's prediction guard: a real prediction must be a frozen candidate's, and is marked verified
+        # only here, so score_item (rescore_check) refuses one that skipped it.
+        H.guard_real_predictions(predictions[arm], ps, allow_heldout, real_candidates)
         idx = {}
         for p in ps:
             k = (p.get("item_id"), p.get("model_id"), p.get("technique"), p.get("seed"))
@@ -579,6 +590,8 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
            "rescore_settings": {"gate": gate is not None, "snapshots": snapshots,
                                 "require_transcript": require_transcript, "redact": redact},
            "datasets": [{"path": p, "sha256": sha256_file(p)} for p in datasets],
+           "real_candidates": ({"path": real_candidates, "sha256": sha256_file(real_candidates)}
+                               if real_candidates else None),
            "items": dict(sorted(key_items.items()))}
     _write_all([(os.path.join(out_dir, "blinded.jsonl"), blinded_text),
                 (os.path.join(out_dir, "flags.template.jsonl"), template_text),
@@ -784,6 +797,9 @@ def main(argv=None) -> int:
                    help="as the harness's flag the rows were scored with (default on)")
     s.add_argument("--allow-heldout", action="store_true",
                    help="permit test-split, real-set and held-out-family files (only after pre-registration)")
+    s.add_argument("--real-candidates",
+                   help="as the harness's flag: the frozen candidates.jsonl that real dataset records and real "
+                        "predictions are verified against (its path and sha256 go in the key)")
     c = sub.add_parser("score", help="join flags back through the key and recompute grounded-correct")
     c.add_argument("--key", required=True)
     c.add_argument("--blinded", required=True, help="the blinded.jsonl the rater rated")
@@ -801,7 +817,7 @@ def main(argv=None) -> int:
             key = sample(parse_arms(a.arms, "--arms"), parse_arms(a.predictions, "--predictions"), a.dataset,
                          a.n, a.seed, a.out_dir, a.key_out, a.seeds, a.rubric, a.allow_heldout,
                          LabelgenGate(a.gate_bin) if a.gate_bin else None, a.snapshots,
-                         a.require_transcript, a.redact)
+                         a.require_transcript, a.redact, a.real_candidates)
             print(f"audit: {len(key['items'])} blinded items from {len(key['arms'])} arm(s) in {a.out_dir}; "
                   f"key at {a.key_out}; {key['n_redacted']} redaction(s)")
         else:

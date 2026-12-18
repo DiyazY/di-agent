@@ -1457,6 +1457,39 @@ class TestHarness(unittest.TestCase):
         with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
             H.evaluate(ds, [s01], allow_heldout=True)
 
+    def test_score_item_refuses_unguarded_real_prediction(self):
+        # A verified real record does not make an unguarded real prediction scorable: score_item and
+        # grounded_reward (the library entry points, used by train/reward.py and audit.py) check the prediction.
+        cands, candidates, lock = self.frozen_real()
+        review = T2.review_task(cands[0])
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            ds = H.load_dataset([self.write("data/real/tier2/r.jsonl", [review])],
+                                allow_heldout=True, real_candidates=candidates)
+        rec_ = ds[review["id"]]
+        self.assertIs(rec_["_frozen_verified"], H._VERIFIED)
+        base = {"item_id": review["id"], "model_id": "m", "seed": 1, "transcript": [],
+                "answer": {"suggested_action": "confirm", "grounded": True}}
+        unguarded = {
+            "source real": dict(base, source="real"),
+            "session-style id only": dict(base, scenario="s01-rpi4"),
+            "forged marker": dict(base, source="real", _frozen_verified=True),
+        }
+        for name, pred in unguarded.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
+                    H.score_item(pred, rec_, G.FakeGate(), None, "full")
+                with self.assertRaisesRegex(H.HeldOutError, "has not been verified"):
+                    H.grounded_reward(pred, rec_, G.FakeGate())
+        guarded = [dict(base, source="real")]
+        with mock.patch.object(H, "default_study_lock", return_value=lock):
+            H.guard_real_predictions(os.path.join(self.root, "p.jsonl"), guarded, True, candidates)
+        row = H.score_item(guarded[0], rec_, G.FakeGate(), None, "full")
+        self.assertEqual((row["kind"], row["grounded_correct"]), ("tier2", True))
+        self.assertEqual(H.grounded_reward(guarded[0], rec_, G.FakeGate()), 1.0)
+        # a simulated prediction on a simulated record is unaffected
+        sim = H.load_dataset([self.write("data/tier2/val.jsonl", [rec("s/t2", "causal", tier=2)])])
+        self.assertEqual(H.grounded_reward(dict(base, item_id="s/t2"), sim["s/t2"], G.FakeGate()), 1.0)
+
     def test_guard_real_predictions_membership_and_labels(self):
         _, candidates, lock = self.frozen_real()
         path = os.path.join(self.root, "p.jsonl")
@@ -1764,6 +1797,22 @@ class TestH1Strata(unittest.TestCase):
             H.evaluate(bare, preds, reweight={"pod_node_same": 1})
         with self.assertRaises(H.DataError):
             H.evaluate(ds, preds, reweight={"pod_node_same": 1}, reweight_by="label")
+
+    def test_name_cells_refuse_real_records_by_the_harness_rule(self):
+        base = rec("t/a", "causal", frm="cpu_utilization@pod:q", to="cpu_pressure_ratio")
+        with tempfile.TemporaryDirectory() as d:
+            for name, r in {"source Real": dict(base, source="Real"), "family real": dict(base, family="real"),
+                            "session-style id": dict(base, id="s01-rpi4/c1"),
+                            "session-style scenario": dict(base, scenario="r02-nuc")}.items():
+                with self.subTest(name):
+                    p = os.path.join(d, "train.jsonl")
+                    with open(p, "w") as f:
+                        f.write(json.dumps(r) + "\n")
+                    with self.assertRaisesRegex(SystemExit, "not training data"):
+                        NC.build([p])
+            with open(p, "w") as f:
+                f.write(json.dumps(base) + "\n")
+            self.assertEqual(NC.build([p])["n_records"], 1)  # a simulated record is counted
 
     def test_name_cells_from_training_only(self):
         ds, preds = self._ds()

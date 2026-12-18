@@ -436,7 +436,11 @@ def _require_record_tier(pred: dict, rec: dict) -> None:
 
 def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str], level: str,
                require_transcript: bool = True, redact: bool = True, name_cells: Optional[dict] = None) -> dict:
+    # Both sides of a real item must have passed the frozen-candidates check: the record through load_dataset,
+    # the prediction through guard_real_predictions. Checked here, not only in evaluate, so a library caller
+    # (grounded_reward, train/reward.py::rl_reward, audit.py) cannot score an unguarded real prediction.
     _require_verified_real_record(rec)
+    _require_verified_real_record(pred)
     _require_record_tier(pred, rec)
     label, rev, undirected = _labels(rec)
     from_id, to_id = rec["from"], rec["to"]
