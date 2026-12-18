@@ -162,6 +162,33 @@ class TestRejection(DistillFixture):
                 "user turn inside": dict(tr2(task, True, True),
                                          messages=[{"role": "user", "content": "x"}] + tr2(task, True, True)["messages"]),
                 "gate null": tr2(task, None, True), "no tools": tr2(task, True, True, tools=[])}
+
+        def with_msgs(edit):
+            row = tr2(task, True, True)
+            msgs = json.loads(json.dumps(row["messages"]))
+            edit(msgs)
+            return dict(row, messages=msgs)
+
+        def setcall(key, value):
+            return lambda m: m[0]["tool_calls"][0].__setitem__(key, value)
+        protocol = {  # the tool-call protocol (review of #115): each row alone, refused for its tool calls
+            "tool_calls not a list": with_msgs(lambda m: m[0].__setitem__("tool_calls", "not-a-list")),
+            "tool_calls empty": with_msgs(lambda m: m[0].__setitem__("tool_calls", [])),
+            "call not an object": with_msgs(lambda m: m[0].__setitem__("tool_calls", ["get_property"])),
+            "numeric call id": with_msgs(setcall("id", 7)),
+            "type not function": with_msgs(setcall("type", "code")),
+            "no function name": with_msgs(setcall("function", {"arguments": "{}"})),
+            "arguments not text": with_msgs(setcall("function", {"name": "get_property", "arguments": {"id": "m1"}})),
+            "extra call field": with_msgs(setcall("extra", 1)),
+            "numeric tool_call_id": with_msgs(lambda m: m[1].__setitem__("tool_call_id", 1)),
+            "tool_call_id of another call": with_msgs(lambda m: m[1].__setitem__("tool_call_id", "c9")),
+            "call left unanswered": with_msgs(lambda m: m.pop(1)),
+            "orphan tool turn": with_msgs(lambda m: m.insert(2, {"role": "tool", "content": "{}", "tool_call_id": "c1"})),
+        }
+        D.build(self.dcfg([tr2(task, True, True)], tier=2))  # the well-formed row alone is kept
+        for name, row in protocol.items():
+            with self.subTest(name), self.assertRaisesRegex(D.TraceError, "tool|call"):
+                D.build(self.dcfg([row], tier=2))
         for name, row in bad2.items():
             with self.subTest(name), self.assertRaises(D.TraceError):
                 D.build(self.dcfg([tr2(task, True, True), row], tier=2))
