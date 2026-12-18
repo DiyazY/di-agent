@@ -1,6 +1,7 @@
 # eval — record schemas
 
-The harness reads two JSONL inputs and writes two outputs. labelgen's record
+The harness reads two JSONL inputs (and, for real data, the frozen `candidates.jsonl`)
+and writes two outputs. labelgen's record
 (`semantic-map/go/cmd/labelgen/export.go`, `Record`) is canonical: the harness reads it
 as written and adds nothing to it.
 
@@ -15,7 +16,7 @@ in the `train/val/test.jsonl` files `gen/split.py` writes from them.
 | `id` | string | **join key**, unique: `<scenario key>/<candidate_id>` |
 | `candidate_id` | string | copied to items-out; **not unique**: the same pair recurs across scenarios |
 | `scenario` | string | scenario key: the scenario unit of the hierarchical bootstrap, and of the split |
-| `family` | string | held-out rule (`saturation`, `twin`); per-family counts |
+| `family` | string | held-out rule (`saturation`, `twin`; `real` marks a real record); per-family counts |
 | `seed` | int | the **scenario** seed. Items-out calls it `scenario_seed`, to keep it apart from the prediction's model `seed` |
 | `review_at_seconds`, `cycle` | int | not used |
 | `from`, `to` | string | the two property ids. For an undirected candidate, these are the keys of the prediction's `orientation` |
@@ -28,7 +29,7 @@ in the `train/val/test.jsonl` files `gen/split.py` writes from them.
 | `snapshot_id` | string | tier-2 gate: `<snapshots>/<snapshot_id>.json`, default `<dataset dir>/../snapshots` |
 | `abs_r`, `n_observations`, `p_value`, `p_bar`, `kind`, `direction`, `caveats`, `persistent_windows`, `persistence_pairs`, `persistence_window_size`, `from_property`, `to_property`, `neighbours` | | evidence; model inputs, not used by the harness |
 | `renderer`, `rendering` | string | the `text-v2` prompt text; not used by the harness |
-| `source` | string, optional | `"real"` → refused before pre-registration (so is any path component starting with `real`); `"sim"` or absent → simulated |
+| `source` | string, optional | `"real"` (any case) marks a real record, refused unless verified against the frozen candidates (README, *Held-out and real-set rule*); `"sim"` or absent → simulated |
 | `domain_sha256`, other new fields | | tolerated, ignored |
 
 Required: `id candidate_id scenario family seed from to undirected label tier0`, and
@@ -101,7 +102,9 @@ A scenario without mechanism tags (hand-written) never yields `hidden_*` or
 - `explain_truth` and `explain_tolerance`, on `task: "explain"`;
 - `gate_require` (tier 2): the elements the answer must cite with a number, passed to the
   gate (below);
-- `session` and `config` (real set: the clustered-bootstrap keys; not produced yet).
+- `session` and `config` (real set: the clustered-bootstrap keys), with `machine` and
+  `label_basis`: written by `realset/labels.py` (`apply_labels`), which also sets `source`
+  and `family` to `real`, `scenario` to the session and `id` to `<session>/<candidate_id>`.
 
 ## Tier-2 task record (`gen/tier2_tasks.py`)
 
@@ -120,6 +123,9 @@ with
 | `registry` | `review`: the tools the model may call |
 | `gate_require` | `[{"kind": "property", "id": <from>}, {"kind": "property", "id": <to>}]`: both ends, cited with their values |
 
+This is `review_task(rec)`; a real review task is accepted only when it equals
+`review_task` of its frozen tier-1 parent (README, *Held-out and real-set rule*).
+
 The model's input is `rendering` (the reasoning model's prompt) and the tools of
 `labelgen tools -snapshot <snapshots>/<snapshot_id>.json -registry review`. Its decision
 is its gated `answer` (below): `suggested_action` confirm / reject / defer and, for an
@@ -130,7 +136,8 @@ for tier 2 and only reported.
 anchored to the first tier-1 record (by id) reviewed at that moment, whose
 `candidate_id source scenario family seed review_at_seconds cycle from to undirected
 label label_reverse stratum h1_stratum tier0 snapshot_id` it copies (the harness's join and
-bootstrap keys; `label` is not what the question asks).
+bootstrap keys; `label` is not what the question asks). Real Explain questions are refused
+until `STUDY.lock` pins them (README, *Held-out and real-set rule*).
 
 | Field | Meaning |
 |---|---|
@@ -264,6 +271,12 @@ One line per item × model × seed.
 
 - `item_id` = the dataset `id`. `(item_id, model_id, technique, seed)` must be unique.
   `seed` is the **model** seed (training or sampling), not the scenario seed.
+  `item_id`, `model_id` and `seed` are required.
+- On a verified real record, a `tier` that differs from the record's (default 1) is
+  refused: the record decides how it is scored.
+- A real prediction (README, *Held-out and real-set rule*) needs `--real-candidates`; its
+  `item_id` must be a frozen id or `<frozen id>/review`, and a `label`/`label_reverse` it
+  carries must equal the frozen candidate's.
 - LLMs give `p_confirm/p_reject/p_defer`, either as raw letter probabilities or as
   `Verdict.Actions` together with `option_mass`. Classical models give `p_causal`.
 - `orientation` covers undirected candidates. It is either a distribution keyed by the
@@ -312,9 +325,33 @@ Bootstrap keys:
 
 ## Summary (`--out`)
 
-Per `(model_id, technique, seed)` group, next to the overall blocks (`tier1`,
-`tier2_review`, `tier2_explain`, `tier2_pooled`, `ladder`, `cost`):
+Top level:
 
+| Field | Meaning |
+|---|---|
+| `min_option_mass`, `thresholds`, `level` | `MIN_OPTION_MASS`, `DEFAULT_THRESHOLDS`, `--level` |
+| `allow_heldout`, `require_transcript`, `redact` | the flags the run used |
+| `reweight_target`, `reweight_by` | with `--reweight` |
+| `name_cells` | with `--name-cells`: `{n_mixed_in_training, n_cells_in_training}` |
+| `dataset`, `predictions` | the paths as given |
+| `dataset_resolved`, `dataset_sha256` | resolved dataset paths, and `{resolved path: sha256}` of the bytes scored |
+| `predictions_resolved`, `predictions_sha256` | the same for the predictions file |
+| `groups` | one block per `(model_id, technique, seed)` |
+
+The path and hash fields are written by the CLI only (not by `evaluate`); `track/track.py`
+refuses a summary without them.
+
+Each group has `model_id`, `technique`, `seed`, `n`, `families`, `n_scenarios`, and the
+blocks below that apply:
+
+- `tier1`: `n`, `n_positive`, `macro_f1`, `ece_15_equal_mass`, `brier`, `accuracy`,
+  `n_low_option_mass`, `n_undefined`, `n_wrong_orientation`,
+  `n_undirected_confirm_without_orientation`, `mean_option_mass`, `mean_decision_share`
+  (raw probabilities: no temperature scaling, no ECE bias correction);
+- `ladder`: `n`, `level`, `utility_mean`, `utility_total`, `escalation_rate`, `outcomes`,
+  `actions`;
+- `cost`: `median_latency_ms`, `peak_mem_mb`, `median_energy_j` (null when no prediction
+  gives them);
 - `tier2_review`: `n`, `grounded_correct_rate`, `gate_pass_rate`, `decision_accuracy`,
   `actions`, `majority_baseline` (`accuracy`, the best constant `decision`, and
   `by_decision`), `n_with_probabilities` (and `brier`, `n_low_option_mass` when any);
@@ -323,7 +360,6 @@ Per `(model_id, technique, seed)` group, next to the overall blocks (`tier1`,
   with each template's rates and majority baseline;
 - `tier2_pooled` (when both are present): the two grounded-correct rates weighted by the
   fixed `weights` (`TIER2_POOL_WEIGHTS`, ½ each), whatever the mix;
-
 - `h1_strata`: `{h1_stratum: {n, labels, tier1: {n, n_positive, single_class, macro_f1,
   accuracy, brier}, ladder: {n, utility_mean}}}`, over the generated mix: the structural
   strata H1 is reported on. `single_class` is true when the stratum's evaluated tier-1
