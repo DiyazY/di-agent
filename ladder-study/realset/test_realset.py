@@ -9,11 +9,14 @@ import json
 import math
 import os
 import re
+import signal
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -476,6 +479,176 @@ class TestValidate(unittest.TestCase):
             self.assertFalse(r["valid"])
             self.assertIn("capture", r["reasons"][0])
 
+    def test_kube_system_preflight_requires_ready_and_quiet(self):
+        now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+        old_start = (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        def pod(name, ready=True, restarts=0, finished_at=None, start_time=old_start,
+                phase="Running"):
+            status = {"name": name + "-container", "restartCount": restarts, "ready": ready,
+                      "state": {"running": {}}}
+            if finished_at:
+                status["lastState"] = {"terminated": {"finishedAt": finished_at}}
+            if phase == "Succeeded":
+                status["state"] = {"terminated": {"exitCode": 0, "reason": "Completed"}}
+            return {"metadata": {"name": name, "uid": name + "-uid",
+                                 "creationTimestamp": start_time},
+                    "status": {"phase": phase, "startTime": start_time,
+                               "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+                               "containerStatuses": [status]}}
+
+        old_restart = (now - timedelta(minutes=6)).isoformat().replace("+00:00", "Z")
+        report = V.check_system_pods({"items": [pod("coredns", restarts=2, finished_at=old_restart)]}, now)
+        self.assertEqual(report["reasons"], [])
+        self.assertEqual(report["pods"][0]["restart_count"], 2)
+
+        recent_restart = (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        report = V.check_system_pods({"items": [
+            pod("coredns", ready=False),
+            pod("metrics-server", restarts=1, finished_at=recent_restart),
+        ]}, now)
+        self.assertIn("kube-system pod coredns is not Ready", report["reasons"])
+        self.assertIn("kube-system pod metrics-server restarted within the last 5 minutes", report["reasons"])
+
+        report = V.check_system_pods({"items": [pod("completed", ready=False, phase="Succeeded")]}, now)
+        self.assertEqual(report["reasons"], [])
+        self.assertEqual(report["pods"][0]["containers"][0]["state"], "terminated")
+        self.assertEqual(report["pods"][0]["containers"][0]["reason"], "Completed")
+
+        report = V.check_system_pods({"items": [pod("old-restart", restarts=1)]}, now)
+        self.assertIn("restarted at an unknown time", " ".join(report["reasons"]))  # long-running pod too
+        recent_start = (now - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        status_started = pod("status-start", start_time=old_start)
+        status_started["status"]["startTime"] = recent_start
+        report = V.check_system_pods({"items": [status_started]}, now)
+        self.assertIn("started within the last 5 minutes", " ".join(report["reasons"]))
+        fallback_started = pod("creation-start", start_time=recent_start)
+        del fallback_started["status"]["startTime"]
+        report = V.check_system_pods({"items": [fallback_started]}, now)
+        self.assertIn("started within the last 5 minutes", " ".join(report["reasons"]))
+        report = V.check_system_pods(
+            {"items": [pod("unknown-restart", restarts=1, start_time=recent_start)]}, now)
+        self.assertIn("started within the last 5 minutes", " ".join(report["reasons"]))
+        self.assertIn("restarted at an unknown time", " ".join(report["reasons"]))
+
+        payload = {"items": [pod("coredns")]}
+        result = subprocess.run([sys.executable, os.path.join(HERE, "validate.py"), "--check-system-pods"],
+                                input=json.dumps(payload), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["pods"][0]["name"], "coredns")
+        result = subprocess.run([sys.executable, os.path.join(HERE, "validate.py"), "--system-pods-snapshot"],
+                                input=json.dumps(payload), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["pods"][0]["restart_count"], 0)
+        result = subprocess.run([sys.executable, os.path.join(HERE, "validate.py"), "--system-pods-snapshot"],
+                                input="{", capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("error", json.loads(result.stdout))
+
+    def test_kube_system_restart_counts_and_legacy_sessions(self):
+        def pod(name="coredns", uid="pod-1", restart_count=2, ready=True, containers=None):
+            return {"name": name, "uid": uid, "restart_count": restart_count, "ready": ready,
+                    "containers": containers or []}
+
+        start = [pod()]
+        end = {"pods": [pod()]}
+        reasons, warnings = V.check_system_pod_restarts(start, end)
+        self.assertEqual((reasons, warnings), ([], []))
+
+        increased = {"pods": [pod(restart_count=3)]}
+        reasons, warnings = V.check_system_pod_restarts(start, increased)
+        self.assertEqual(warnings, [])
+        self.assertEqual(reasons, ["kube-system pod coredns restart count rose from 2 to 3"])
+
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [pod(uid="pod-2")]})
+        self.assertIn("coredns was replaced", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(
+            [pod(), pod(name="metrics-server", uid="pod-2")], {"pods": [pod()]})
+        self.assertIn("metrics-server is missing", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [pod(ready=False)]})
+        self.assertIn("coredns was not Ready at teardown", reasons[0])
+        finished = dict(pod(name="helm-install", uid="job-1", restart_count=0, ready=False), phase="Succeeded")
+        reasons, _ = V.check_system_pod_restarts([pod(), finished], {"pods": [pod(), finished]})
+        self.assertEqual(reasons, [])  # a finished Job pod is never Ready; not a restart
+        terminated = {"name": "dns", "state": "terminated", "exit_code": 137, "reason": "OOMKilled"}
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [pod(containers=[terminated])]})
+        self.assertIn("terminated with exit code 137 (OOMKilled)", reasons[0])
+        waiting = {"name": "dns", "state": "waiting", "last_exit_code": 2, "last_reason": "Error"}
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [pod(containers=[waiting])]})
+        self.assertIn("waiting after exit code 2 (Error)", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": []})
+        self.assertIn("snapshot has no pods", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(start, {"error": "kubectl failed", "pods": []})
+        self.assertIn("snapshot failed", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(
+            [{"name": "coredns", "restart_count": 2}], end)
+        self.assertIn("has no uid", reasons[0])
+        reasons, _ = V.check_system_pod_restarts(start, {"pods": [
+            {"name": "coredns", "restart_count": 2, "ready": True, "containers": []}]})
+        self.assertIn("has no uid", reasons[0])
+
+        reasons, warnings = V.check_system_pod_restarts(None, None)
+        self.assertEqual(reasons, [])
+        self.assertIn("legacy session", warnings[0])
+
+        with tempfile.TemporaryDirectory() as d:
+            self._session(d)
+            result = V.validate(d)
+            self.assertTrue(result["valid"], result["reasons"])
+            self.assertTrue(any("legacy session" in w for w in result["warnings"]))
+
+        with tempfile.TemporaryDirectory() as d:
+            self._session(d)
+            with open(os.path.join(d, "preflight.json"), "w") as fh:
+                json.dump({"system_pods": start}, fh)
+            with open(os.path.join(d, "system_pods_end.json"), "w") as fh:
+                json.dump(end, fh)
+            result = V.validate(d)
+            self.assertTrue(result["valid"], result["reasons"])
+
+        with tempfile.TemporaryDirectory() as d:
+            self._session(d)
+            with open(os.path.join(d, "preflight.json"), "w") as fh:
+                json.dump({"system_pods": start}, fh)
+            with open(os.path.join(d, "system_pods_end.json"), "w") as fh:
+                json.dump(increased, fh)
+            result = V.validate(d)
+            self.assertFalse(result["valid"])
+            self.assertIn("kube-system pod coredns restart count rose from 2 to 3", result["reasons"])
+
+        for end_payload, expected in (("{", "malformed"), ('{"pods":[]}', "has no pods")):
+            with tempfile.TemporaryDirectory() as d:
+                self._session(d)
+                with open(os.path.join(d, "preflight.json"), "w") as fh:
+                    json.dump({"system_pods": start}, fh)
+                with open(os.path.join(d, "system_pods_end.json"), "w") as fh:
+                    fh.write(end_payload)
+                result = V.validate(d)
+                self.assertFalse(result["valid"])
+                self.assertIn(expected, " ".join(result["reasons"]))
+    def test_kube_system_snapshot_invalidation_paths(self):
+        """Final review of #103: each fail-open path through validate()'s preflight /
+        teardown snapshot handling makes the session invalid, never a warning."""
+        start = [{"name": "coredns", "uid": "pod-1", "restart_count": 0, "ready": True, "containers": []}]
+        end = {"pods": start}
+        cases = (
+            ("{", end, "preflight.json is malformed"),                 # preflight.json unreadable
+            ({"system_pods": start}, None, "teardown restart count snapshot is missing"),
+            # not a list, though shaped like a teardown snapshot the restart check would unwrap
+            ({"system_pods": {"pods": start}}, end, "malformed system_pods snapshot"),
+        )
+        for pre, end_payload, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as d:
+                self._session(d)
+                with open(os.path.join(d, "preflight.json"), "w") as fh:
+                    fh.write(pre if isinstance(pre, str) else json.dumps(pre))
+                if end_payload is not None:
+                    with open(os.path.join(d, "system_pods_end.json"), "w") as fh:
+                        json.dump(end_payload, fh)
+                result = V.validate(d)
+                self.assertFalse(result["valid"], result)
+                self.assertTrue(any(expected in r for r in result["reasons"]), result["reasons"])
+
     def test_follower_throttle_and_contention_checks(self):
         plan = {"configs": [
             {"config": "h1", "host_unit": {"name": "realset-host-h1"},
@@ -543,6 +716,674 @@ class TestCollectScript(unittest.TestCase):
                   "'io-wave.yaml KEEP' 'hog.yaml OFF'; do reads_param $a && echo y || echo n; done") % (HERE, wl)
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout.split()
         self.assertEqual(out, ["y", "y", "y", "n", "n", "y"])
+
+    def test_check_binary_fails_clearly_when_lock_is_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = (
+                "die() { echo \"collect: $*\" >&2; exit 1; }; "
+                f"eval \"$(sed -n '/^check_binary()/,/^}}/p' {COLLECT})\"; "
+                'LOCK="$MISSING_LOCK"; check_binary'
+            )
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    env=dict(os.environ, MISSING_LOCK=os.path.join(d, "STUDY.lock")))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("study lock is missing or unreadable", result.stderr)
+
+    @unittest.skipIf(shutil.which("jq") is None, "page-cache probe requires jq")
+    def test_pagecache_probe_checks_rises_and_skips_non_nvme(self):
+        with tempfile.TemporaryDirectory() as root:
+            fakebin = os.path.join(root, "bin")
+            os.makedirs(fakebin)
+            fake_dd = os.path.join(fakebin, "dd")
+            with open(fake_dd, "w") as fh:
+                fh.write("""#!/bin/sh
+if [ "${1:-}" = --version ]; then
+    [ "${DD_GNU:-1}" = 1 ] || exit 1
+    echo 'dd (GNU coreutils)'
+    exit 0
+fi
+printf '%s\\n' "$*" >>"$DD_LOG"
+output=
+for arg do case "$arg" in of=*) output=${arg#of=} ;; esac; done
+case " $* " in *"if=/dev/zero"*) printf x >"$output" ;; esac
+""")
+            os.chmod(fake_dd, 0o755)
+            fake_cat = os.path.join(fakebin, "cat")
+            with open(fake_cat, "w") as fh:
+                fh.write('#!/bin/sh\nprintf read >"$READ_MARKER"\n'
+                          'printf "Cached: %s kB\\n" "$MEMINFO_AFTER_KIB" >"$MEMINFO_PATH"\n'
+                          'exec /bin/cat "$@"\n')
+            os.chmod(fake_cat, 0o755)
+            functions = ""
+            for name in ("netdata_sample_wait", "ram_dims_rising", "ram_dims_delta_mib", "meminfo_cached_mib",
+                         "pagecache_probe", "preflight_refuse", "pagecache_refuse_if_needed"):
+                functions += subprocess.check_output(
+                    ["sed", "-n", f"/^{name}()/,/^}}/p", COLLECT], text=True) + "\n"
+            harness = functions + r"""
+netdata_ram() {
+    local calls=0
+    if [ -f "$NETDATA_COUNT_FILE" ]; then read -r calls <"$NETDATA_COUNT_FILE"; fi
+    calls=$((calls + 1))
+    printf '%s\n' "$calls" >"$NETDATA_COUNT_FILE"
+    if [ "${FAIL_NETDATA_AT:-}" = "$calls" ]; then return 1; fi
+    if [ -f "$READ_MARKER" ] && [ "${NETDATA_RISE:-1}" = 1 ]; then
+        printf '{"cached":201,"free":300}\n'
+    else
+        printf '{"cached":1,"free":500}\n'
+    fi
+}
+sleep() { printf '%s\n' "$1" >>"$SLEEP_LOG"; }
+"""
+            helpers = (harness + 'wait=$(netdata_sample_wait)\n'
+                       'pagecache_probe "$KIND" "$PROBE_DIR" "$wait" "$MEMINFO_PATH"\n')
+            fake_curl = os.path.join(fakebin, "curl")
+            with open(fake_curl, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$*" >>"$CURL_LOG"\nprintf "%s\\n" "$CHART_JSON"\n')
+            os.chmod(fake_curl, 0o755)
+            probe_dir = os.path.join(root, "k0s")
+            os.makedirs(probe_dir)
+            meminfo_path = os.path.join(root, "meminfo")
+            with open(meminfo_path, "w") as fh:
+                fh.write("Cached: 102400 kB\n")
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"],
+                       DD_LOG=os.path.join(root, "dd.log"),
+                       NETDATA_COUNT_FILE=os.path.join(root, "netdata.count"),
+                       READ_MARKER=os.path.join(root, "read.marker"),
+                       SLEEP_LOG=os.path.join(root, "sleep.log"),
+                       CURL_LOG=os.path.join(root, "curl.log"), NETDATA="http://netdata",
+                       CHART_JSON='{"update_every":3}',
+                       MEMINFO_PATH=meminfo_path, MEMINFO_AFTER_KIB="256000",
+                       PROBE_DIR=probe_dir, KIND="nvme")
+            result = subprocess.run(["bash", "-c", helpers], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["dims"], ["cached"])
+            self.assertEqual(report["probe"], "file")
+            self.assertIsNone(report["error"])
+            self.assertEqual(report["check"]["meminfo_cached_rise_mib"], 150)
+            self.assertEqual(report["check"]["netdata_rises_mib"]["cached"], 200)
+            self.assertEqual(os.listdir(probe_dir), [])
+            with open(env["SLEEP_LOG"]) as fh:
+                self.assertEqual(fh.read().splitlines(), ["6", "6"])
+            with open(env["CURL_LOG"]) as fh:
+                self.assertIn("http://netdata/api/v1/chart?chart=system.ram", fh.read())
+            with open(env["DD_LOG"]) as fh:
+                dd_calls = fh.read()
+            self.assertIn("bs=1M count=256 conv=fsync", dd_calls)
+            self.assertIn("iflag=nocache count=0", dd_calls)
+            self.assertIn("oflag=nocache conv=notrunc,fdatasync count=0", dd_calls)
+
+            for kind in ("sd", "other", "null"):
+                skip_dir = os.path.join(root, f"skip-{kind}")
+                os.makedirs(skip_dir)
+                result = subprocess.run(["bash", "-c", helpers], capture_output=True, text=True,
+                                        env=dict(env, KIND=kind, PROBE_DIR=skip_dir))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                skipped = json.loads(result.stdout)
+                self.assertEqual(skipped["dims"], [])
+                self.assertEqual(skipped["probe"], f"skipped ({kind})")
+                self.assertEqual(os.listdir(skip_dir), [])
+
+            no_gnu_dir = os.path.join(root, "no-gnu")
+            os.makedirs(no_gnu_dir)
+            result = subprocess.run(["bash", "-c", helpers], capture_output=True, text=True,
+                                    env=dict(env, DD_GNU="0", KIND="nvme", PROBE_DIR=no_gnu_dir))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            no_gnu = json.loads(result.stdout)
+            self.assertEqual(no_gnu["dims"], [])
+            self.assertEqual(no_gnu["probe"], "not run (no GNU dd)")
+            self.assertEqual(no_gnu["error"], "page-cache probe needs GNU dd on an NVMe node")
+            self.assertEqual(os.listdir(no_gnu_dir), [])
+
+            def reset_probe_fixtures(meminfo_after="102400", netdata_rise="0"):
+                with open(meminfo_path, "w") as fh:
+                    fh.write("Cached: 102400 kB\n")
+                for path in (env["READ_MARKER"], env["NETDATA_COUNT_FILE"], env["SLEEP_LOG"]):
+                    if os.path.exists(path):
+                        os.unlink(path)
+                return dict(env, MEMINFO_AFTER_KIB=meminfo_after, NETDATA_RISE=netdata_rise)
+
+            def check_refusal(name, expected_error, meminfo_after="102400", netdata_rise="0"):
+                out = os.path.join(root, name)
+                probe_path = os.path.join(root, name + "-probe")
+                os.makedirs(out)
+                os.makedirs(probe_path)
+                refusal_script = (harness + 'wait=$(netdata_sample_wait)\n'
+                                  'report=$(pagecache_probe "$KIND" "$PROBE_DIR" "$wait" "$MEMINFO_PATH")\n'
+                                  'pagecache_refuse_if_needed "$OUT" \'[]\' "$report"\n')
+                result = subprocess.run(
+                    ["bash", "-c", refusal_script], capture_output=True, text=True,
+                    env=dict(reset_probe_fixtures(meminfo_after, netdata_rise), CHART_JSON='{"update_every":3}',
+                             OUT=out, PROBE_DIR=probe_path))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                with open(os.path.join(out, "preflight.json")) as fh:
+                    refusal = json.load(fh)
+                self.assertEqual(refusal["preflight_errors"], [expected_error])
+                self.assertIn("meminfo_cached_rise_mib", refusal["ram_pagecache_check"])
+                self.assertIn("netdata_rises_mib", refusal["ram_pagecache_check"])
+                self.assertEqual(os.listdir(probe_path), [])
+
+            check_refusal("no-rises", "cache drop failed")
+            check_refusal("netdata-missed", "Netdata did not see the page cache",
+                          meminfo_after="256000", netdata_rise="0")
+            check_refusal("meminfo-missed", "/proc/meminfo Cached did not rise by 150 MiB",
+                          meminfo_after="102400", netdata_rise="1")
+
+            no_gnu_out = os.path.join(root, "no-gnu-out")
+            os.makedirs(no_gnu_out)
+            result = subprocess.run(
+                ["bash", "-c", harness + 'report=$(pagecache_probe nvme "$PROBE_DIR" 0 "$MEMINFO_PATH")\n'
+                 'pagecache_refuse_if_needed "$OUT" \'[]\' "$report"\n'],
+                capture_output=True, text=True,
+                env=dict(reset_probe_fixtures(), DD_GNU="0", OUT=no_gnu_out, PROBE_DIR=no_gnu_dir))
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            with open(os.path.join(no_gnu_out, "preflight.json")) as fh:
+                self.assertEqual(json.load(fh)["preflight_errors"],
+                                 ["page-cache probe needs GNU dd on an NVMe node"])
+            self.assertEqual(os.listdir(no_gnu_dir), [])
+
+            catbin = os.path.join(root, "bad-cat")
+            os.makedirs(catbin)
+            with open(os.path.join(catbin, "cat"), "w") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(catbin, "cat"), 0o755)
+            read_fail_dir = os.path.join(root, "read-fail")
+            os.makedirs(read_fail_dir)
+            result = subprocess.run(
+                ["bash", "-c", helpers], capture_output=True, text=True,
+                env=dict(reset_probe_fixtures(), CHART_JSON='{"update_every":3}',
+                         PATH=catbin + os.pathsep + env["PATH"],
+                         PROBE_DIR=read_fail_dir))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(os.listdir(read_fail_dir), [])
+
+            netdata_fail_dir = os.path.join(root, "netdata-fail")
+            os.makedirs(netdata_fail_dir)
+            result = subprocess.run(
+                ["bash", "-c", helpers], capture_output=True, text=True,
+                env=dict(reset_probe_fixtures(), CHART_JSON='{"update_every":3}', FAIL_NETDATA_AT="1",
+                         NETDATA_COUNT_FILE=os.path.join(root, "fail.count"),
+                         PROBE_DIR=netdata_fail_dir))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(os.listdir(netdata_fail_dir), [])
+
+    @unittest.skipIf(shutil.which("jq") is None, "Netdata sample wait requires jq")
+    def test_netdata_update_every_waits_after_tmpfs_write(self):
+        with tempfile.TemporaryDirectory() as root:
+            fakebin = os.path.join(root, "bin")
+            os.makedirs(fakebin)
+            fake_dd = os.path.join(fakebin, "dd")
+            with open(fake_dd, "w") as fh:
+                fh.write("""#!/bin/sh
+output=
+for arg do case "$arg" in of=*) output=${arg#of=} ;; esac; done
+printf x >"$output"
+""")
+            os.chmod(fake_dd, 0o755)
+            fake_curl = os.path.join(fakebin, "curl")
+            with open(fake_curl, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$CHART_JSON"\n')
+            os.chmod(fake_curl, 0o755)
+            wait_fn = subprocess.check_output(
+                ["sed", "-n", "/^netdata_sample_wait()/,/^}/p", COLLECT], text=True)
+            shmem_fn = subprocess.check_output(
+                ["sed", "-n", "/^ram_shmem_after_write()/,/^}/p", COLLECT], text=True)
+            script = (wait_fn + "\n" + shmem_fn + r"""
+netdata_ram() { printf '{"used":10}\n'; }
+sleep() { printf '%s\n' "$1" >>"$SLEEP_LOG"; }
+wait=$(netdata_sample_wait)
+ram_shmem_after_write "$wait" "$SHMEM_FILE" >/dev/null
+printf '%s\n' "$wait"
+""")
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"],
+                       NETDATA="http://netdata", CHART_JSON='{"update_every":3}',
+                       SLEEP_LOG=os.path.join(root, "sleep.log"),
+                       SHMEM_FILE=os.path.join(root, "shmem-probe"))
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "6")
+            with open(env["SLEEP_LOG"]) as fh:
+                self.assertEqual(fh.read().splitlines(), ["6"])
+            result = subprocess.run(["bash", "-c", wait_fn + "\nnetdata_sample_wait\n"],
+                                    capture_output=True, text=True,
+                                    env=dict(env, CHART_JSON="{}"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "4")
+
+    @unittest.skipIf(shutil.which("jq") is None, "storage snapshot composition requires jq")
+    def test_storage_snapshot_follows_pagecache_probe(self):
+        with tempfile.TemporaryDirectory() as d:
+            function = subprocess.check_output(
+                ["sed", "-n", "/^pagecache_storage_snapshot()/,/^}/p", COLLECT], text=True)
+            script = function + r"""
+pagecache_probe() {
+    printf 'pagecache\n' >>"$TRACE"
+    printf '%s\n' '{"dims":["cached"],"probe":"file","check":{},"error":null}'
+}
+storage_facts() {
+    printf 'storage\n' >>"$TRACE"
+    printf '%s\n' '{"sectors_written":100}'
+}
+pagecache_storage_snapshot nvme /tmp 6
+"""
+            trace = os.path.join(d, "order")
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    env=dict(os.environ, TRACE=trace))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(trace) as fh:
+                self.assertEqual(fh.read().splitlines(), ["pagecache", "storage"])
+            facts = json.loads(result.stdout)
+            self.assertEqual(facts["storage"]["sectors_written"], 100)
+            self.assertEqual(facts["pagecache"]["probe"], "file")
+
+    def test_sigint_during_pagecache_probe_removes_temp_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            fakebin = os.path.join(root, "bin")
+            os.makedirs(fakebin)
+            fake_dd = os.path.join(fakebin, "dd")
+            with open(fake_dd, "w") as fh:
+                fh.write("""#!/bin/sh
+if [ "${1:-}" = --version ]; then echo 'dd (GNU coreutils)'; exit 0; fi
+output=
+for arg do case "$arg" in of=*) output=${arg#of=} ;; esac; done
+case " $* " in *"if=/dev/zero"*) printf x >"$output" ;; esac
+""")
+            os.chmod(fake_dd, 0o755)
+            fake_cat = os.path.join(fakebin, "cat")
+            with open(fake_cat, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "Cached: 256000 kB\\n" >"$MEMINFO_PATH"\nexec /bin/cat "$@"\n')
+            os.chmod(fake_cat, 0o755)
+            functions = ""
+            for name in ("ram_dims_rising", "ram_dims_delta_mib", "meminfo_cached_mib", "pagecache_probe"):
+                functions += subprocess.check_output(
+                    ["sed", "-n", f"/^{name}()/,/^}}/p", COLLECT], text=True) + "\n"
+            script = functions + r"""
+netdata_ram() { printf '{"cached":1,"free":500}\n'; }
+sleep() { : >"$SLEEP_MARKER"; /bin/sleep 30; }
+pagecache_probe nvme "$PROBE_DIR" 4 "$MEMINFO_PATH"
+"""
+            probe_dir = os.path.join(root, "k0s")
+            os.makedirs(probe_dir)
+            meminfo_path = os.path.join(root, "meminfo")
+            with open(meminfo_path, "w") as fh:
+                fh.write("Cached: 102400 kB\n")
+            sleep_marker = os.path.join(root, "sleep.marker")
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"],
+                       PROBE_DIR=probe_dir, MEMINFO_PATH=meminfo_path,
+                       SLEEP_MARKER=sleep_marker)
+            proc = subprocess.Popen(["bash", "-c", script], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if os.path.exists(sleep_marker):
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(sleep_marker), "probe did not reach its wait")
+            self.assertTrue(any(name.startswith(".realset-pagecache.") for name in os.listdir(probe_dir)))
+            os.killpg(proc.pid, signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=10)
+            self.assertNotEqual(proc.returncode, 0, stdout + stderr)
+            self.assertEqual(os.listdir(probe_dir), [])
+
+    def test_stale_pagecache_files_are_removed_and_logged(self):
+        with tempfile.TemporaryDirectory() as d:
+            stale = os.path.join(d, ".realset-pagecache.old")
+            other = os.path.join(d, "keep")
+            open(stale, "w").close()
+            open(other, "w").close()
+            function = subprocess.check_output(
+                ["sed", "-n", "/^remove_stale_pagecache_files()/,/^}/p", COLLECT], text=True)
+            result = subprocess.run(["bash", "-c", function + f'\nremove_stale_pagecache_files "{d}"\n'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.exists(other))
+            self.assertIn(stale, result.stderr)
+
+    def test_system_pods_preflight_uses_fake_kubectl(self):
+        with tempfile.TemporaryDirectory() as d:
+            fakebin = os.path.join(d, "bin")
+            os.makedirs(fakebin)
+            fake_k0s = os.path.join(fakebin, "k0s")
+            with open(fake_k0s, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$*" >"$K0S_ARGS"\n'
+                          '[ "${K0S_FAIL:-0}" = 1 ] && exit 7\ncat\n')
+            os.chmod(fake_k0s, 0o755)
+            args_path = os.path.join(d, "k0s-args")
+            function = subprocess.check_output(
+                ["sed", "-n", "/^system_pods_preflight()/,/^}/p", COLLECT], text=True)
+            script = (f'HERE="{HERE}"\nPY="${{PY_OVERRIDE:-{sys.executable}}}"\nKUBECTL=(k0s kubectl)\n'
+                      f'{function}\nsystem_pods_preflight\n')
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"], K0S_ARGS=args_path)
+            start = "2026-12-16T19:50:00Z"
+            payload = {"items": [{"metadata": {"name": "coredns", "uid": "dns-1",
+                                               "creationTimestamp": start},
+                                  "status": {"phase": "Running", "startTime": start,
+                                             "conditions": [{"type": "Ready", "status": "True"}],
+                                             "containerStatuses": [{"name": "dns", "restartCount": 0,
+                                                                   "ready": True, "state": {"running": {}}}]}}]}
+            result = subprocess.run(["bash", "-c", script], input=json.dumps(payload),
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["pods"][0]["restart_count"], 0)
+            with open(args_path) as fh:
+                self.assertIn("--request-timeout=30s", fh.read())
+
+            payload["items"][0]["status"]["conditions"][0]["status"] = "False"
+            result = subprocess.run(["bash", "-c", script], input=json.dumps(payload),
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("coredns is not Ready", json.loads(result.stdout)["reasons"][0])
+
+            result = subprocess.run(["bash", "-c", script], input="{", capture_output=True,
+                                    text=True, env=env)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("error", json.loads(result.stdout))
+
+            result = subprocess.run(["bash", "-c", script], input="{}", capture_output=True,
+                                    text=True, env=dict(env, K0S_FAIL="1"))
+            self.assertEqual(result.returncode, 20)
+            result = subprocess.run(["bash", "-c", script], input="{}", capture_output=True,
+                                    text=True, env=dict(env, PY_OVERRIDE="/bin/false"))
+            self.assertEqual(result.returncode, 21)
+
+    def test_record_system_pods_end_captures_success_and_query_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            fakebin = os.path.join(d, "bin")
+            os.makedirs(fakebin)
+            fake_k0s = os.path.join(fakebin, "k0s")
+            with open(fake_k0s, "w") as fh:
+                fh.write('#!/bin/sh\nprintf "%s\\n" "$*" >"$K0S_ARGS"\n'
+                          '[ "${K0S_FAIL:-0}" = 1 ] && exit 7\ncat "$K0S_JSON"\n')
+            os.chmod(fake_k0s, 0o755)
+            fake_jq = os.path.join(fakebin, "jq")
+            with open(fake_jq, "w") as fh:
+                fh.write('#!/bin/sh\nprintf \'{"error":"could not query kube-system pods at teardown","pods":[]}\\n\'\n')
+            os.chmod(fake_jq, 0o755)
+
+            out = os.path.join(d, "session")
+            os.makedirs(out)
+            args_path = os.path.join(d, "k0s-args")
+            payload_path = os.path.join(d, "pods.json")
+            start = "2026-12-16T19:50:00Z"
+            payload = {"items": [{"metadata": {"name": "coredns", "uid": "dns-1",
+                                               "creationTimestamp": start},
+                                  "status": {"phase": "Running", "startTime": start,
+                                             "conditions": [{"type": "Ready", "status": "True"}],
+                                             "containerStatuses": [{"name": "dns", "restartCount": 0,
+                                                                   "ready": True, "state": {"running": {}}}]}}]}
+            with open(payload_path, "w") as fh:
+                json.dump(payload, fh)
+            function = subprocess.check_output(
+                ["sed", "-n", "/^record_system_pods_end()/,/^}/p", COLLECT], text=True)
+            script = (f'OUT="{out}"\nHERE="{HERE}"\nPY="{sys.executable}"\n'
+                      'KUBECTL=(k0s kubectl)\n'
+                      f'{function}\nrecord_system_pods_end\n')
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"],
+                       K0S_ARGS=args_path, K0S_JSON=payload_path)
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(os.path.join(out, "system_pods_end.json")) as fh:
+                self.assertEqual(json.load(fh)["pods"][0]["uid"], "dns-1")
+            with open(args_path) as fh:
+                self.assertIn("--request-timeout=30s", fh.read())
+
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    env=dict(env, K0S_FAIL="1"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(os.path.join(out, "system_pods_end.json")) as fh:
+                self.assertIn("could not query", json.load(fh)["error"])
+            self.assertIn("could not query kube-system pods", result.stderr)
+
+    def test_preflight_refusal_prints_failures_when_jq_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            fakebin = os.path.join(d, "bin")
+            os.makedirs(fakebin)
+            fake_jq = os.path.join(fakebin, "jq")
+            with open(fake_jq, "w") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(fake_jq, 0o755)
+            out = os.path.join(d, "session")
+            os.makedirs(out)
+            function = subprocess.check_output(
+                ["sed", "-n", "/^preflight_refuse()/,/^}/p", COLLECT], text=True)
+            script = (f'OUT="{out}"\n{function}\n'
+                      'preflight_refuse "$OUT" \'[]\' null "kube-system pod refused" "agent missing"\n')
+            env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"])
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("kube-system pod refused", result.stderr)
+            self.assertIn("agent missing", result.stderr)
+            self.assertIn("jq failed to serialize preflight refusal details", result.stderr)
+
+    def test_run_calls_preflight_with_errexit_in_force(self):
+        """Final review of #103: `if ! preflight` (or `preflight || ...`) turns errexit off inside
+        preflight, so a failing step carries on and preflight still says ok. run() must call it
+        plainly under the script's `set -euo pipefail`, and a mid-body failure must stop run."""
+        with open(COLLECT) as fh:
+            text = fh.read()
+        self.assertIn("set -euo pipefail", text[:4000])
+        body = subprocess.check_output(["sed", "-n", "/^run()/,/^}/p", COLLECT], text=True)
+        calls = [ln.strip() for ln in body.splitlines() if re.match(r"\s*(if\s+!\s*)?preflight\b", ln) or re.search(r"\bpreflight\s+\"\$OUT\"\s*\|\|", ln)]
+        self.assertEqual(calls, ['preflight "$OUT"'])
+        # The behaviour the plain call relies on: a failing step inside the function stops the script.
+        demo = ('set -euo pipefail\n'
+                'preflight() { local x; x=$(false); echo "preflight ok"; }\n'
+                'run() { preflight "$OUT"; echo "session started"; }\n'
+                'OUT=/nonexistent; run\n')
+        result = subprocess.run(["bash", "-c", demo], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("session started", result.stdout)
+        self.assertNotIn("preflight ok", result.stdout)
+
+    # preflight() run whole, with every node dependency faked: the stubs come after the
+    # extracted functions, so they win; each check outside the one under test passes.
+    PREFLIGHT_STUBS = r'''
+id() { echo 0; }
+stat() { echo cgroup2fs; }
+cat() { case "$1" in /proc/pressure/*) return 0 ;; esac; command cat "$@"; }
+curl() { return 0; }
+pgrep() { return 1; }
+systemctl() { return 1; }
+jetson_facts() { echo null; }
+remove_stale_pagecache_files() { :; }
+netdata_sample_wait() { echo 4; }
+system_pods_preflight() {
+    printf '%s\n' "$SYSTEM_REPORT"
+    return "$SYSTEM_RC"
+}
+sleep() { :; }
+dd() { :; }
+netdata_ram() { echo "REACHED_PROBES" >&2; echo '{}'; }
+'''
+
+    def _preflight(self, d, functions, stubs, env_extra):
+        fakebin = os.path.join(d, "bin")
+        os.makedirs(fakebin, exist_ok=True)
+        for name, body in (("k0s", '#!/bin/sh\ncase "$*" in *"get nodes"*) echo "node1   Ready";; esac\n'),
+                           ("systemd-run", "#!/bin/sh\n"), ("findmnt", "#!/bin/sh\n"),
+                           ("lsblk", "#!/bin/sh\n"), ("agent", "#!/bin/sh\n")):
+            path = os.path.join(fakebin, name)
+            with open(path, "w") as fh:
+                fh.write(body)
+            os.chmod(path, 0o755)
+        out = os.path.join(d, "session")
+        extracted = "".join(subprocess.check_output(["sed", "-n", f"/^{f}()/,/^}}/p", COLLECT], text=True)
+                            for f in functions)
+        script = (f'KUBECTL=(k0s kubectl)\nAGENT="{fakebin}/agent"\nNETDATA=http://netdata.invalid\n'
+                  f'{extracted}\n{stubs}\npreflight "{out}"\n')
+        env = dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"], **env_extra)
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+        try:
+            with open(os.path.join(out, "preflight.json")) as fh:
+                pre = json.load(fh)
+        except (OSError, ValueError):
+            pre = None  # the success path's facts need a real node; only refusals are read
+        return result, pre
+
+    def test_preflight_refuses_unhealthy_kube_system(self):
+        """Final review of #103: system_pods_preflight's rc reaches preflight's refusal; an
+        unhealthy kube-system is the only failing check, so it alone must refuse."""
+        healthy = {"pods": [{"name": "coredns", "uid": "dns-1", "restart_count": 0, "ready": True}],
+                   "reasons": []}
+        unhealthy = dict(healthy, reasons=["kube-system pod coredns is not Ready"])
+        cases = (
+            (0, healthy, None),
+            (1, unhealthy, "kube-system pod coredns is not Ready"),
+            (2, {"error": "Expecting value"}, "kube-system pod JSON parse failed: Expecting value"),
+            (20, None, "k0s kubectl failed to list kube-system pods"),
+            (21, None, "kube-system pod validator failed unexpectedly"),
+        )
+        for rc, report, expected in cases:
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as d:
+                result, pre = self._preflight(
+                    d, ("preflight_refuse", "preflight"), self.PREFLIGHT_STUBS,
+                    {"SYSTEM_RC": str(rc), "SYSTEM_REPORT": json.dumps(report) if report else ""})
+                if expected is None:
+                    # past the refusal gate (a refusal returns before the probes; whether the
+                    # probes then pass is the page-cache test's concern)
+                    self.assertIn("REACHED_PROBES", result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("REACHED_PROBES", result.stderr)
+                self.assertIn("preflight refused", result.stderr)
+                self.assertEqual(pre["preflight_errors"], [expected])
+                if rc == 1:
+                    self.assertEqual(pre["system_pods"], healthy["pods"])
+
+    # The stages after the refusal gate, for the page-cache tests: the probe's report and the
+    # interval come from the environment; psi_probe marks that preflight went past the probe.
+    PAGECACHE_STUBS = PREFLIGHT_STUBS + r'''
+netdata_sample_wait() { [ -n "${SAMPLE_WAIT:-}" ] || return 1; echo "$SAMPLE_WAIT"; }
+ram_shmem_after_write() { echo '{}'; }
+ram_dims_rising() { echo '[]'; }
+k0s_storage_kind() { echo nvme; }
+pagecache_storage_snapshot() { printf '%s\n' "$PAGECACHE_STORAGE"; return "${PAGECACHE_RC:-0}"; }
+psi_probe() { echo "REACHED_PSI" >&2; echo '{}'; }
+'''
+
+    def test_preflight_refuses_a_failed_pagecache_probe(self):
+        """Final review of #104: the probe's refusals act through preflight() — an error the
+        probe reports, a report of the wrong shape, a failed snapshot and an unreadable
+        update interval each stop preflight before the PSI probe; a clean report passes."""
+        check = {"meminfo_cached_rise_mib": 3.0, "netdata_rises_mib": {"cached": 1.0}}
+
+        def report(**pc):
+            pagecache = dict({"dims": ["cached"], "probe": "file", "check": check, "error": None}, **pc)
+            return json.dumps({"pagecache": pagecache, "storage": {}})
+
+        probe_failed = ("page-cache probe failed (writing, dropping or rereading a 256 MiB file under "
+                        "/var/lib/k0s, or reading system.ram from Netdata)")
+        cases = (
+            ("ok", {"PAGECACHE_STORAGE": report()}, None),
+            ("cache drop failed", {"PAGECACHE_STORAGE": report(dims=[], error="cache drop failed")},
+             "cache drop failed"),
+            ("netdata blind", {"PAGECACHE_STORAGE": report(dims=[], error="Netdata did not see the page cache")},
+             "Netdata did not see the page cache"),
+            ("dims not a list", {"PAGECACHE_STORAGE": report(dims="cached")}, probe_failed),
+            ("error not a string", {"PAGECACHE_STORAGE": report(error=1)}, probe_failed),
+            ("snapshot failed", {"PAGECACHE_STORAGE": report(), "PAGECACHE_RC": "1"}, probe_failed),
+            ("no update interval", {"PAGECACHE_STORAGE": report(), "SAMPLE_WAIT": ""},
+             "could not read a valid system.ram update interval from Netdata"),
+        )
+        functions = ("preflight_refuse", "pagecache_refuse_if_needed", "preflight")
+        for name, env, expected in cases:
+            env = dict({"SYSTEM_RC": "0", "SAMPLE_WAIT": "4",
+                        "SYSTEM_REPORT": json.dumps({"pods": [], "reasons": []})}, **env)
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                result, pre = self._preflight(d, functions, self.PAGECACHE_STUBS, env)
+                if expected is None:
+                    self.assertNotIn("preflight refused", result.stderr)
+                    self.assertIn("REACHED_PSI", result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn("REACHED_PSI", result.stderr)
+                self.assertIn("preflight refused", result.stderr)
+                self.assertEqual(pre["preflight_errors"], [expected])
+                if name in ("cache drop failed", "netdata blind"):
+                    self.assertEqual(pre["ram_pagecache_check"], check)
+
+    def test_device_kind_and_k0s_storage_kind(self):
+        """Final review of #104: the gate deciding whether the page-cache probe runs at all."""
+        functions = "".join(subprocess.check_output(["sed", "-n", f"/^{f}()/,/^}}/p", COLLECT], text=True)
+                            for f in ("device_kind", "k0s_storage_kind"))
+        for disk, kind in (("nvme0n1p1", "nvme"), ("nvme0n1", "nvme"), ("mmcblk0p2", "sd"),
+                           ("mmcblk0", "sd"), ("dm-0", "other"), ("sda1", "other"), ("", "other")):
+            with self.subTest(device_kind=disk):
+                out = subprocess.run(["bash", "-c", f'{functions}\ndevice_kind "$1"\n', "_", disk],
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertEqual(out.strip(), kind)
+        # k0s_storage_kind as the script runs it (errexit, pipefail): the parent disk from lsblk,
+        # else the mount source's own name, else "unknown"; a failing findmnt or lsblk is not fatal
+        cases = (
+            ("/dev/nvme0n1p1", "nvme0n1", "nvme"),
+            ("/dev/mmcblk0p2", "mmcblk0", "sd"),
+            ("/dev/dm-0", "", "other"),
+            ("/dev/nvme0n1p2", None, "nvme"),     # lsblk fails: the source's own name decides
+            (None, None, "other"),                # findmnt fails: no source at all
+        )
+        for src, pkname, kind in cases:
+            with self.subTest(src=src, pkname=pkname), tempfile.TemporaryDirectory() as d:
+                fakebin = os.path.join(d, "bin")
+                os.makedirs(fakebin)
+                for tool, value in (("findmnt", src), ("lsblk", pkname)):
+                    body = "exit 1" if value is None else f'echo "{value}"'
+                    with open(os.path.join(fakebin, tool), "w") as fh:
+                        fh.write(f"#!/bin/sh\n{body}\n")
+                    os.chmod(os.path.join(fakebin, tool), 0o755)
+                script = f'set -euo pipefail\n{functions}\nk0s_storage_kind\n'
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                        env=dict(os.environ, PATH=fakebin + os.pathsep + os.environ["PATH"]))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), kind)
+
+    def test_preflight_refusal_prints_the_retry_hint(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "session")
+            os.makedirs(out)
+            function = subprocess.check_output(
+                ["sed", "-n", "/^preflight_refuse()/,/^}/p", COLLECT], text=True)
+            script = f'OUT="{out}"\n{function}\npreflight_refuse "$OUT" \'[]\' null "agent missing"\n'
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("keep the evidence in " + out + " and retry with a new directory", result.stderr)
+
+    def test_stage_list_prints_hashes_for_node_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            here = os.path.join(root, "ladder-study", "realset")
+            required = (
+                "ladder-study/STUDY.lock",
+                "ladder-study/realset/agent-realset.yaml",
+                "ladder-study/realset/collect.sh",
+                "ladder-study/realset/sessions.json",
+                "ladder-study/realset/validate.py",
+                "poc/casestudy/agent",
+                "poc/casestudy/capture.sh",
+                "poc/casestudy/workloads/io-wave.yaml",
+            )
+            for rel in required:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as fh:
+                    fh.write(rel)
+            function = subprocess.check_output(
+                ["sed", "-n", "/^stage_list()/,/^)/p", COLLECT], text=True)
+            script = f'die() {{ echo "collect: $*" >&2; exit 1; }}\nHERE="{here}"\n{function}\nstage_list\n'
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            lines = result.stdout.splitlines()
+            self.assertEqual(len(lines), len(required))
+            self.assertTrue(all(re.match(r"^[0-9a-f]{64}  ", line) for line in lines), lines)
+            actual = {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in lines}
+            self.assertEqual(set(actual), set(required))
+            self.assertEqual(actual, {rel: hashlib.sha256(rel.encode()).hexdigest() for rel in required})
+
+            os.unlink(os.path.join(root, "ladder-study", "realset", "sessions.json"))
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("required file is missing: ladder-study/realset/sessions.json", result.stderr)
 
 
 def _exportlive_flags():
