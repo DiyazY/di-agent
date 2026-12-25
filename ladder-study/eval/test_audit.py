@@ -588,6 +588,46 @@ class TestRealSet(AuditCase):
         with self.assertRaisesRegex(H.HeldOutError, "real-set"):
             self.real_sample(allow_heldout=False, gate=None, real_candidates=self.candidates)
 
+    def test_real_candidates_without_allow_heldout_refused_before_read(self):
+        # a frozen candidates file at a path no real-set guard names, and the real one: neither is opened
+        frozen = self.fx.write("data/frozen/candidates.jsonl", self.cands)
+        real_open = open
+        for cands in (frozen, self.candidates):
+            with self.subTest(cands=cands):
+                opened = []
+
+                def spy(f, *a, **kw):
+                    opened.append(os.path.abspath(f) if isinstance(f, str) else f)
+                    return real_open(f, *a, **kw)
+                out, kp = self.dirs()
+                argv = ["sample", "--arms", f"rl={self.arms['rl']}", f"distill={self.arms['distill']}",
+                        "--predictions", f"rl={self.preds['rl']}", f"distill={self.preds['distill']}",
+                        "--dataset", self.fx.dataset, "--seeds", "0", "1", "--seed", "7", "--n", "5",
+                        "--rubric", self.fx.rubric, "--out-dir", out, "--key-out", kp, "--real-candidates", cands]
+                with mock.patch("builtins.open", side_effect=spy):
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(A.main(argv), 2)
+                self.assertNotIn(os.path.abspath(cands), opened)
+                self.assertFalse(os.path.exists(kp))
+                if cands == frozen:
+                    self.assertIn("only used with --allow-heldout", err.getvalue())
+        key = self.sample(n=5)  # a simulated sample without --real-candidates stays scoreable
+        self.assertIsNone(key["real_candidates"])
+        self.assertEqual(A.score(self.key_path, self.blinded_path, self.flags(key))["arms"]["rl"]["n"], 5)
+
+    def test_real_candidates_changed_during_sampling_refused(self):
+        rescore = A.rescore_check
+
+        def tamper(*a, **kw):
+            with open(self.candidates, "a") as f:
+                f.write("\n")
+            return rescore(*a, **kw)
+        with mock.patch.object(A, "rescore_check", side_effect=tamper):
+            with self.assertRaisesRegex(A.AuditError, "changed while the sample was drawn"):
+                self.real_sample(real_candidates=self.candidates)
+        self.assertFalse(os.path.exists(self.key_path))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "blinded.jsonl")))
+
     def test_real_dataset_flag_reaches_the_cli(self):
         p = self.fx.write("runs/real-rl.preds.jsonl", self.real_preds)
         out, key = self.dirs()
