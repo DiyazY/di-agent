@@ -485,7 +485,11 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
         raise AuditError(f"--key-out {key_out} exists; refusing to overwrite a key")
     if os.path.isdir(out_dir) and os.listdir(out_dir):
         raise AuditError(f"--out-dir {out_dir} is not empty; refusing to overwrite a sample")
-    guard_paths(list(arms.values()) + list(predictions.values()) + list(datasets), allow_heldout)
+    guard_paths(list(arms.values()) + list(predictions.values()) + list(datasets)
+                + ([real_candidates] if real_candidates else []), allow_heldout)
+    if real_candidates and not allow_heldout:  # refused before the candidates file is read (or hashed)
+        raise AuditError("--real-candidates is only used with --allow-heldout: the frozen real candidates are read "
+                         "only after the freeze, to verify real data")
     if allow_heldout and gate is None:
         raise AuditError("--allow-heldout needs --gate-bin: the audit of real answers re-runs the pinned gate on "
                          "every drawn item, which binds the citations and transcript the rater sees to the row")
@@ -500,6 +504,14 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
                 if ident in seen:
                     raise AuditError(f"{what}: arms {seen[ident]} and {a} are given the same file ({p})")
                 seen[ident] = a
+    # The bytes of the frozen candidates the key records: read and verified against STUDY.lock by the harness's
+    # own read-and-verify path before the harness guards read them, and re-hashed before the key is written.
+    cand_sha = None
+    if real_candidates:
+        cand_bytes = H._read_jsonl_bytes(real_candidates)
+        H._verify_frozen_bytes(real_candidates, cand_bytes)
+        cand_sha = hashlib.sha256(cand_bytes).hexdigest()
+        del cand_bytes
     # The harness's real-set guard: real records are verified against the frozen candidates (--real-candidates).
     ds = H.load_dataset(datasets, allow_heldout, real_candidates)
     guard_rows(list(ds.values()), "dataset", allow_heldout)
@@ -579,6 +591,9 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
         key_items[bid] = {"arm": arm, **dict(zip(ROW_KEY, k)), "redacted": counts,
                           "n_duplicate_key_text": stats.get("n_duplicate_key_text", 0)}
     blinded.sort(key=lambda x: x[BLIND_ID])
+    if real_candidates and sha256_file(real_candidates) != cand_sha:
+        raise AuditError(f"real candidates: {real_candidates} changed while the sample was drawn (sha256 differs "
+                         "from the bytes verified against the frozen hash); no key written")
 
     blinded_text = "".join(json.dumps(item, sort_keys=True) + "\n" for item in blinded)
     template_text = "".join(json.dumps({BLIND_ID: item[BLIND_ID], **{c: None for c in criteria}, NOTE: ""}) + "\n"
@@ -591,8 +606,7 @@ def sample(arms: dict[str, str], predictions: dict[str, str], datasets: list[str
            "rescore_settings": {"gate": gate is not None, "snapshots": snapshots,
                                 "require_transcript": require_transcript, "redact": redact},
            "datasets": [{"path": p, "sha256": sha256_file(p)} for p in datasets],
-           "real_candidates": ({"path": real_candidates, "sha256": sha256_file(real_candidates)}
-                               if real_candidates else None),
+           "real_candidates": {"path": real_candidates, "sha256": cand_sha} if real_candidates else None,
            "items": dict(sorted(key_items.items()))}
     _write_all([(os.path.join(out_dir, "blinded.jsonl"), blinded_text),
                 (os.path.join(out_dir, "flags.template.jsonl"), template_text),
