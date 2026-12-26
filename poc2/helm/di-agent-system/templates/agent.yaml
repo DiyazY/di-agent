@@ -64,6 +64,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            {{- if .Values.agent.discovery }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PEER_DISCOVERY
+              value: "true"
+            {{- end }}
             - name: REGIME
               value: {{ .Values.agent.regime | quote }}
             - name: PROFILE
@@ -147,4 +155,20 @@ spec:
     - name: http
       port: {{ .Values.agent.port }}
       targetPort: http
+{{- if .Values.agent.discovery }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: di-agent-discovery
+spec:
+  clusterIP: None
+  selector:
+    app: di-agent
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.agent.port }}
+      targetPort: http
+{{- end }}
 {{- end }}

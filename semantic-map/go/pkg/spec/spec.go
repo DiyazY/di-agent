@@ -184,6 +184,7 @@ type Peers struct {
 	URLs       []string      `yaml:"urls"`
 	StatePoll  time.Duration `yaml:"state_poll"`
 	StateStale time.Duration `yaml:"state_stale"`
+	Discovery  bool          `yaml:"discovery"`
 }
 
 // Domain is the path to domain_spec.json; empty searches upward from the working directory,
