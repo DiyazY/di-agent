@@ -137,7 +137,9 @@ anchored to the first tier-1 record (by id) reviewed at that moment, whose
 `candidate_id source scenario family seed review_at_seconds cycle from to undirected
 label label_reverse stratum h1_stratum tier0 snapshot_id` it copies (the harness's join and
 bootstrap keys; `label` is not what the question asks). Real Explain questions are refused
-until `STUDY.lock` pins them (README, *Held-out and real-set rule*).
+until `STUDY.lock` pins them (README, *Held-out and real-set rule*). The real tier-2 file
+(`realset/tier2_real.py`, one file, no split) has the same records; a real Explain question
+also copies its anchor's `session config machine label_basis`.
 
 | Field | Meaning |
 |---|---|
