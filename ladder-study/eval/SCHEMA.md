@@ -297,6 +297,10 @@ One line per item × model × seed.
   (default) a tier-2 prediction without one is gated as an episode that called nothing,
   so every citation fails.
 - A record with `ladder_action` is scored as a whole-ladder record only.
+- `calibrated` (object), with `p_confirm_raw`/`p_reject_raw` (or `p_causal_raw`): written by `eval/calibrate.py`
+  on temperature-scaled records (`map_q`, `apply_T_all`): `{"method": "crossfit" | "T_all", "T", ...}`. Such a
+  record is scored as tier 1 (its P(causal) is the scaled one) but a ladder record carrying it is refused: the
+  rescaled letters change di-agent's action (`metrics.choose`), so the ladder and H5 take raw verdicts only.
 
 ## Items-out record (`--items-out`)
 
@@ -357,7 +361,8 @@ blocks below that apply:
   gives them);
 - `tier2_review`: `n`, `grounded_correct_rate`, `gate_pass_rate`, `decision_accuracy`,
   `actions`, `majority_baseline` (`accuracy`, the best constant `decision`, and
-  `by_decision`), `n_with_probabilities` (and `brier`, `n_low_option_mass` when any);
+  `by_decision`), `n_with_probabilities` (and `brier`, `n_low_option_mass` when any; `brier` follows the same rule
+  as tier 1: an item below `MinOptionMass` or with an undefined P(causal) enters it at 0.5);
 - `tier2_explain`: `n`, `grounded_correct_rate`, `gate_pass_rate`, `answer_accuracy`,
   `majority_baseline.accuracy` (a constant answer per template), and `by_template`
   with each template's rates and majority baseline;

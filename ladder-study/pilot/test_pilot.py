@@ -294,3 +294,77 @@ class Classical(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReportReproducesPilot(unittest.TestCase):
+    """pilot/report.py reads the pre-rule P(causal) (``p_causal_raw``), so its ECE/Brier equal what the harness
+    reported before eval 5337cd3 (renormalised P(causal) even below MinOptionMass), the frozen pilot figures."""
+
+    OLD_COMMIT = "666b20f"
+
+    def setUp(self):
+        import report as R
+        self.R = R
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        recs = []
+        for f in sorted((TESTDATA / "tier1").glob("*.jsonl")):
+            recs += [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
+        self.recs = recs
+        self.val = self.root / "split" / "tier1" / "val.jsonl"
+        self.val.parent.mkdir(parents=True)
+        self.val.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        preds = []
+        for i, r in enumerate(recs):
+            pc = (i * 37 % 100) / 100 * 0.9 + 0.05
+            mass = 0.3 if i % 4 == 0 else 0.9  # every fourth item below MinOptionMass
+            p = {"item_id": r["id"], "model_id": "m", "seed": 0, "technique": "zero-shot",
+                 "p_confirm": 0.9 * pc, "p_reject": 0.9 * (1 - pc), "p_defer": 0.1, "option_mass": mass}
+            if r["undirected"]:
+                p["orientation"] = {r["from"]: 0.6, r["to"]: 0.3, "unclear": 0.1}
+            preds.append(p)
+        self.preds = preds
+        self.pf = self.root / "p.jsonl"
+        self.pf.write_text("".join(json.dumps(p) + "\n" for p in preds))
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _score(self, harness_py: str, tag: str):
+        out, items = self.root / f"{tag}.json", self.root / f"{tag}.items.jsonl"
+        r = subprocess.run([os.sys.executable, harness_py, "--dataset", str(self.val), "--predictions", str(self.pf),
+                            "--out", str(out), "--items-out", str(items)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return (json.loads(out.read_text())["groups"][0]["tier1"],
+                [json.loads(x) for x in items.read_text().splitlines() if x.strip()])
+
+    def test_pre_rule_values_from_new_harness(self):
+        t1, rows = self._score(self.R.HARNESS, "new")
+        got = self.R.tier1_calibration(rows)
+        by = {r["id"]: r for r in self.recs}
+        p = [__import__("metrics").p_causal(x["p_confirm"], x["p_reject"], x["p_defer"],
+                                            option_mass=x["option_mass"]).p_causal for x in self.preds]
+        y = [r["y_true"] for r in rows]
+        import metrics as M
+        self.assertEqual(got, {"ece": M.ece(p, y), "brier": M.brier(p, y)})
+        self.assertNotEqual(got["brier"], t1["brier"])  # the new summary follows the plan's 0.5 rule
+        self.assertTrue(any(r["low_mass"] for r in rows) and by)
+
+    def test_equals_harness_before_5337cd3(self):
+        old = self.root / "old"
+        old.mkdir()
+        r = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", self.OLD_COMMIT,
+                            "ladder-study/eval", "ladder-study/gen"], capture_output=True)
+        if r.returncode != 0:
+            self.skipTest(f"commit {self.OLD_COMMIT} not available: {r.stderr.decode()[:200]}")
+        subprocess.run(["tar", "-x", "-C", str(old)], input=r.stdout, check=True)
+        t1_old, _ = self._score(str(old / "ladder-study" / "eval" / "harness.py"), "old")
+        _, rows = self._score(self.R.HARNESS, "new")
+        got = self.R.tier1_calibration(rows)
+        self.assertEqual(got["brier"], t1_old["brier"])
+        self.assertEqual(got["ece"], t1_old["ece_15_equal_mass"])
+
+    def test_ladder_refuses_calibrated_record(self):
+        pred = dict(self.preds[1], calibrated={"method": "T_all", "T": 2.0})
+        with self.assertRaises(ValueError):
+            self.R.ladder_tier1(pred, self.recs[1])

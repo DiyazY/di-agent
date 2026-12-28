@@ -24,6 +24,10 @@ row's ``p_causal`` -- what Brier, ECE and calibration use -- is 0.5 for an item 
 ``MIN_OPTION_MASS`` or whose P(causal) is undefined (``scored_p_causal``); the renormalised value is kept as
 ``p_causal_raw``.
 
+Calibrated records (``eval/calibrate.py``, field ``calibrated``) are scored as tier-1 records -- their P(causal)
+is the temperature-scaled one -- but refused as ladder records: rescaling the letters keeps P(causal) but changes
+di-agent's action (``metrics.choose``), so the ladder and H5 take raw verdicts only.
+
 Tier 2. A review task is scored from its gated answer: the answer's
 ``suggested_action`` and, for an undirected confirm, its ``from`` (the decision the
 gate checked), under the correct-outcome table -- a confirm is correct when the pair it
@@ -71,6 +75,9 @@ HELDOUT_FAMILIES = frozenset({"saturation", "twin"})
 # decision, not this harness's.
 TIER2_POOL_WEIGHTS = {"review": 0.5, "explain": 0.5}
 REVIEW_ACTIONS = (M.CONFIRM, M.REJECT, M.DEFER)
+# eval/calibrate.py marks every temperature-scaled record with this field; such a record is for the tier-1
+# P(causal) metrics only and is refused as a ladder record (score_item).
+CALIBRATED_MARKER = "calibrated"
 
 
 class HeldOutError(RuntimeError):
@@ -500,6 +507,10 @@ def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optio
     t0 = _tier0(rec)
 
     if "ladder_action" in pred:
+        if CALIBRATED_MARKER in pred:
+            raise DataError(f"{pred['item_id']}: a calibrated record (field {CALIBRATED_MARKER!r}, eval/calibrate.py) "
+                            "cannot be scored as a ladder record: temperature scaling keeps P(causal) but changes "
+                            "di-agent's action (metrics.choose), so the ladder and H5 take raw verdicts only")
         tier = int(pred.get("tier_reached", 0))
         action = pred["ladder_action"]
         if t0 is not None and (tier != 0 or action != t0):

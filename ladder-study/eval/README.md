@@ -93,7 +93,7 @@ A person deliberately rewriting both the inputs and the lock can defeat this loc
 ## Definitions
 
 - **Option mass** is di-agent's `Verdict.OptionMass`: the share of the model's first-token probability on the option letters, summed before normalisation. For an undirected candidate it is the minimum over the action and orientation questions. Give either raw letter probabilities (`p_confirm/p_reject/p_defer` with no `option_mass`, plus `orientation_mass` if undirected), or `Verdict.Actions` together with `option_mass`. `option_mass: 0` means the backend answers over the options by construction, and no check applies. A mass below `MIN_OPTION_MASS = 0.5` makes the item a wrong answer.
-- **P(causal)** = P(confirm) / (P(confirm) + P(reject)). If both are 0 the value is undefined: the item is wrong for the forced choice and enters calibration at 0.5. An item below `MIN_OPTION_MASS` is scored the same way, the plan's rule ("An item below `MinOptionMass` gets P(causal) = 0.5"): the harness row's `p_causal`, which Brier, ECE and `calibrate.py` use, is 0.5 for it (`harness.scored_p_causal`), and the renormalised value is kept as `p_causal_raw`. `decision_share` = (P(confirm)+P(reject)) / total is reported. Classical models give `p_causal` directly.
+- **P(causal)** = P(confirm) / (P(confirm) + P(reject)). If both are 0 the value is undefined: the item is wrong for the forced choice and enters calibration at 0.5. An item below `MIN_OPTION_MASS` is scored the same way, the plan's rule ("An item below `MinOptionMass` gets P(causal) = 0.5"): the harness row's `p_causal`, which Brier, ECE and `calibrate.py` use, is 0.5 for it (`harness.scored_p_causal`), and the renormalised value is kept as `p_causal_raw`. **Summaries written before eval commit 5337cd3 used the renormalised value** for such items (their Brier and ECE differ from a re-score for any run with low-mass items); `pilot/report.py` reads `p_causal_raw` so it still reproduces the frozen pilot figures (tested against the pre-5337cd3 harness). `decision_share` = (P(confirm)+P(reject)) / total is reported. Classical models give `p_causal` directly.
 - **Macro-F1** is the mean of the two class F1s. It is undefined (NaN, written as `null` in the summary) when the truth holds a single class.
 - **Forced choice:** confirm iff P(causal) ≥ 0.5. The truth is positive iff the candidate is causal; an undirected candidate takes the higher-precedence label of its two orders. An undirected confirm asserts the order running from the orientation argmax. di-agent's `argmax` sorts keys, and the first strict maximum wins. The confirm is correct iff that ordered pair is causal. An argmax of `unclear`, or no orientation at all, makes the confirm wrong. Classical models have no orientation of their own. They can pass a deterministic `orientation` (the chosen end id as a string, e.g. from a separate classifier). Without one, every undirected confirm they make is scored wrong (`n_undirected_confirm_without_orientation`). A wrong item goes in the confusion cell opposite its truth.
 - **ECE:** 15 equal-mass bins whose edges are value quantiles, and ties are never split.
@@ -197,22 +197,33 @@ python ladder-study/eval/calibrate.py --val <split>/tier1/val.jsonl \
   resamples, seed 0). Items are taken in val-file order, the order `train/classical.py` fits in, so for a classical
   raw run T₀, T₁ and `T_all` equal the ones it recorded bit for bit (tested).
 - **Calibrated predictions** (`<out>/<run_id>-calibrated/`, technique `<technique>-temperature`): q mapped back so the
-  harness re-scores it. With s = p_confirm + p_reject, `p_confirm' = q·s`, `p_reject' = (1−q)·s`; `p_defer`,
-  `option_mass`, `orientation_mass` and `orientation` are kept, so the option mass, `decision_share` and the low-mass
-  flag do not change and the harness's P(causal) is q (checked to 1e-12 before writing). A classical record gets
-  `p_causal' = q`. s = 0 is left as is. Low-mass items get q = 0.5 and are still scored wrong. Each has a harness
-  `summary.json` (val only) bound with `track.bind_summary` to its own manifest (source manifest id and sha256,
-  temperatures, folds, metrics).
+  harness re-scores it. For an item the harness scores as valid, with s = p_confirm + p_reject: `p_confirm' = q·s`,
+  `p_reject' = s − p_confirm'` (a 1-ulp shortfall at the `MIN_OPTION_MASS` boundary is closed by nudging `p_reject'`
+  up, so the harness's valid/low-mass flags never change); `p_defer`, `option_mass`, `orientation_mass` and
+  `orientation` are kept, so the option mass and `decision_share` do not change and the harness's P(causal) is q
+  (checked to 1e-12 before writing). An item below `MIN_OPTION_MASS` or undefined keeps its letters (the harness
+  scores it at 0.5 = q, still wrong). A classical record gets `p_causal' = q`. Every mapped record keeps the original
+  letters as `p_confirm_raw`/`p_reject_raw` (`p_causal_raw` for a classical record) and carries the marker
+  `calibrated` (`{"method": "crossfit", "T": <the other fold's T>, "fold", "source_run_id", "source_technique"}`).
+  Each run has a harness `summary.json` (val only) bound with `track.bind_summary` to its own manifest (source
+  manifest id and sha256, temperatures, folds, metrics).
+- **Never for the ladder or H5.** Rescaling the letters keeps P(causal) and the forced choice but changes di-agent's
+  action (`metrics.choose`: the argmax over confirm/reject/defer and the 0.85/0.95/0.7 thresholds). Calibrated records
+  (calibrate.py's files and `apply_T_all` output) are for the tier-1 P(causal) metrics only. The harness refuses a
+  ladder record carrying `calibrated`, and so does `pilot/report.py`'s tier-1 ladder; the ladder takes raw verdicts.
 - **`calibrated.json`** (`--results`, default `<out>/calibrated.json`; the plan's file is
-  `results/stage1/calibrated.json`; an existing file is refused): one row per run (model_id, technique, seed, source manifest id + sha256, predictions sha256,
-  T₀, T₁, `T_all`, folds, n, `n_below_min_mass`, before, after). It and the calibrated predictions are byte-identical
-  across invocations on the same inputs.
-- **Test and real predictions are never read here.** P-07 calls `apply_T_all(records, T_all)` inside its analysis run:
-  raw P(causal) (low mass → 0.5), `apply_temperature(·, T_all)`, the same mapping back.
-- **All or nothing**: everything is computed before `--out` is created; an existing `--out`, a run listed twice
-  or `--results`, a run listed twice (same directory, run id, or model/technique/seed), or a degenerate calibration
-  fold (the message names the run) is refused with exit 2 and nothing written; a failure while writing removes
-  `--out`.
+  `results/stage1/calibrated.json`; an existing file is refused): one row per run (model_id, technique, seed, source
+  manifest id + sha256, predictions sha256, T₀, T₁, `T_all`, folds, n, `n_below_min_mass`, before, after). It and the
+  calibrated predictions are byte-identical across invocations on the same inputs.
+- **Test and real predictions are never read here.** P-07 calls `apply_T_all(records, T_all, undirected)` inside its
+  analysis run: P(causal) as the harness scores it (low mass → 0.5), `apply_temperature(·, T_all)`, the same mapping
+  back, marker `{"method": "T_all", "T": T_all, ...}`. `undirected` (item_id → the dataset record's flag) is
+  required. It refuses already-calibrated, tier-2 and ladder records (`ValueError`) and real records not verified by
+  `harness.guard_real_predictions` (`HeldOutError`).
+- **All or nothing**: everything is computed before `--out` is created. An existing `--out` or `--results`, a run
+  listed twice (same directory, run id, or model/technique/seed), or a degenerate calibration fold (the message
+  names the run) is refused with exit 2 and nothing written. A failure while writing removes `--out` and any parent
+  directory of `--results` the invocation created.
 
 ## Record schemas
 

@@ -35,6 +35,8 @@ import metrics as M  # noqa: E402
 import track as T  # noqa: E402
 
 TESTDATA = HERE / "testdata" / "labelgen"
+PIN_BEFORE_BC = 0.09373024369903449  # bias-corrected ECE of the overconfident fixture run, seed 0
+PIN_AFTER_BC = 0.11380173805446278
 REPO = CAL.STUDY.parent
 
 
@@ -212,7 +214,9 @@ class Calibration(Base):
         self.assertEqual(row["folds"]["n_scenarios"], [3, 3])
         bc = row["after"]["ece_bias_corrected"]
         self.assertEqual((bc["n_boot"], bc["seed"], bc["cluster"]), (CAL.ECE_N_BOOT, CAL.ECE_SEED, "scenario"))
-        self.assertAlmostEqual(bc["value"], bc["ece"] - bc["bias"], places=12)
+        # pinned (synthetic fixture, seed 0, 2000 resamples): a changed seed or estimator moves these
+        self.assertAlmostEqual(row["before"]["ece_bias_corrected"]["value"], PIN_BEFORE_BC, places=12)
+        self.assertAlmostEqual(bc["value"], PIN_AFTER_BC, places=12)
 
     def test_underconfident_model_gets_T_below_one(self):
         (row,) = self.calibrate([self.llm_run(sharpen=0.4)])["rows"]
@@ -228,6 +232,40 @@ class Calibration(Base):
         self.assertEqual(row["T_all"], M.fit_temperature(p, y))
         self.assertEqual(row["before"]["brier"], M.brier(p, y))
         self.assertEqual(row["after"]["brier"], M.brier(cf.q, y))
+        for k, pp in (("before", p), ("after", cf.q)):
+            self.assertEqual(row[k]["ece_bias_corrected"]["value"], M.ece_bias_corrected(pp, y, sc, 2000, 0).value)
+            self.assertNotEqual(row[k]["ece_bias_corrected"]["value"],
+                                M.ece_bias_corrected(pp, y, sc, 2000, 1).value)
+
+    def test_marker_and_raw_letters(self):
+        rd = self.llm_run()
+        (row,) = self.calibrate([rd])["rows"]
+        out = read_lines(self.root / "cal" / row["calibrated"]["dir"] / "predictions.jsonl")
+        src = {x["item_id"]: x for x in read_lines(Path(rd) / "predictions.jsonl")}
+        p, y, sc, ids = self.raw_p(rd)
+        fold = dict(zip(ids, M.crossfit_temperature(p, y, sc).fold))
+        temps = (row["T_0"], row["T_1"])
+        for o in out:
+            mk = o["calibrated"]
+            self.assertEqual(mk["method"], "crossfit")
+            self.assertEqual(mk["fold"], fold[o["item_id"]])
+            self.assertEqual(mk["T"], temps[1 - mk["fold"]])
+            self.assertEqual((mk["source_run_id"], mk["source_technique"]), ("llm-a", "prompting-zeroshot"))
+            self.assertEqual((o["p_confirm_raw"], o["p_reject_raw"]),
+                             (src[o["item_id"]]["p_confirm"], src[o["item_id"]]["p_reject"]))
+
+    def test_harness_refuses_calibrated_ladder_record(self):
+        rd = self.llm_run()
+        (row,) = self.calibrate([rd])["rows"]
+        out = read_lines(self.root / "cal" / row["calibrated"]["dir"] / "predictions.jsonl")
+        ds = H.load_dataset([self.val])
+        H.evaluate(ds, out)  # tier-1 scoring of calibrated records is what they are for
+        lad = dict(out[0], ladder_action="reject", tier_reached=1)
+        with self.assertRaises(H.DataError) as cm:
+            H.evaluate(ds, [lad])
+        self.assertIn("cannot be scored as a ladder record", str(cm.exception))
+        raw = dict(read_lines(Path(rd) / "predictions.jsonl")[0], ladder_action="reject", tier_reached=1)
+        H.evaluate(ds, [raw])  # a raw ladder record is still scored
 
     def test_before_brier_equals_harness_summary(self):
         rd = self.llm_run()
@@ -270,11 +308,16 @@ class Calibration(Base):
         self.assertEqual(row["n_undefined"], 0)
         out = read_lines(self.root / "cal" / row["calibrated"]["dir"] / "predictions.jsonl")
         _, items = H.evaluate(H.load_dataset([self.val]), out)
+        src = {x["item_id"]: x for x in read_lines(Path(rd) / "predictions.jsonl")}
+        outs = {o["item_id"]: o for o in out}
         for it in items:
             if it["item_id"] in self.low_ids:
                 self.assertEqual(it["p_causal"], 0.5)
                 self.assertTrue(it["low_mass"])
                 self.assertFalse(it["correct"])
+                o, s0 = outs[it["item_id"]], src[it["item_id"]]
+                self.assertEqual((o["p_confirm"], o["p_reject"]), (s0["p_confirm"], s0["p_reject"]))  # untouched
+                self.assertEqual(it["p_causal_raw"], H._prob(s0, False).p_causal)
         # They do not move the temperature: the same run without them fits the same T_all.
         p, y, _, ids = self.raw_p(rd)
         keep = [i for i, rid in enumerate(ids) if rid not in self.low_ids]
@@ -382,13 +425,15 @@ class ApplyTAll(unittest.TestCase):
              "p_defer": 0.0, "orientation_mass": 0.4},  # raw letters 0.6; undirected: min(0.6, 0.4) < 0.5
         ]
 
+    UND = {"a": False, "b": True, "c": False, "d": False, "e": False, "f": True}
+
     def harness_p(self, rec, undirected=False) -> float:
-        return H._prob(rec, undirected).p_causal
+        return H.scored_p_causal(H._prob(rec, undirected))
 
     def test_rescaled_and_mapped(self):
         before = copy.deepcopy(self.recs)
         t = 2.5
-        out = CAL.apply_T_all(self.recs, t)
+        out = CAL.apply_T_all(self.recs, t, self.UND)
         self.assertEqual(self.recs, before, "apply_T_all must not mutate its input")
         expect = {"a": 0.8, "b": 0.6 / 0.9, "c": 0.5 / 0.7}
         for o in out:
@@ -403,6 +448,12 @@ class ApplyTAll(unittest.TestCase):
         self.assertTrue(H._prob(by["d"], False).low_mass)
         self.assertEqual((by["e"]["p_confirm"], by["e"]["p_reject"]), (0.0, 0.0))  # undefined left as is
         self.assertEqual(self.harness_p(by["f"], True), 0.5)      # orientation mass applied
+        self.assertEqual((by["f"]["p_confirm"], by["f"]["p_reject"]), (0.45, 0.15))  # not valid: letters kept
+        for o in out:
+            self.assertEqual(o["calibrated"], {"method": "T_all", "T": t,
+                                               "source_technique": before[0 if o["item_id"] == "a" else 1]["technique"]})
+        self.assertEqual(by["a"]["p_causal_raw"], 0.8)
+        self.assertEqual((by["b"]["p_confirm_raw"], by["b"]["p_reject_raw"]), (0.6, 0.3))
         self.assertEqual(by["b"]["p_defer"], 0.1)
         self.assertEqual(by["b"]["option_mass"], 0.9)
         self.assertEqual(by["b"]["orientation"], before[1]["orientation"])
@@ -414,11 +465,50 @@ class ApplyTAll(unittest.TestCase):
 
     def test_p_causal_alongside_letters_is_updated(self):
         r = dict(self.recs[1], p_causal=0.1)
-        o = CAL.apply_T_all([r], 3.0)[0]
+        o = CAL.apply_T_all([r], 3.0, {"b": True})[0]
         self.assertAlmostEqual(o["p_causal"], self.harness_p(o), places=12)
 
     def test_empty(self):
-        self.assertEqual(CAL.apply_T_all([], 2.0), [])
+        self.assertEqual(CAL.apply_T_all([], 2.0, {}), [])
+
+    def test_undirected_is_required(self):
+        with self.assertRaises(TypeError):
+            CAL.apply_T_all(self.recs, 2.0)  # noqa
+        with self.assertRaises(ValueError) as cm:
+            CAL.apply_T_all(self.recs, 2.0, {"a": False})
+        self.assertIn("undirected has no entry", str(cm.exception))
+
+    def _refused(self, rec, exc=ValueError, contains=""):
+        with self.assertRaises(exc) as cm:
+            CAL.apply_T_all([rec], 2.0, {rec["item_id"]: False})
+        self.assertIn(contains, str(cm.exception))
+
+    def test_refuses_tier2(self):
+        self._refused(dict(self.recs[1], tier=2), contains="not a tier-1 prediction")
+
+    def test_refuses_ladder(self):
+        self._refused(dict(self.recs[1], ladder_action="confirm"), contains="not a tier-1 prediction")
+
+    def test_refuses_unverified_real(self):
+        self._refused(dict(self.recs[1], source="real"), H.HeldOutError, "not been verified")
+
+    def test_refuses_already_calibrated(self):
+        once = CAL.apply_T_all([self.recs[1]], 2.0, {"b": True})[0]
+        self._refused(once, contains="already calibrated")
+
+    def test_min_option_mass_boundary(self):
+        """Raw letters summing to exactly MIN_OPTION_MASS: the naive (q*s, (1-q)*s) mapping loses an ulp and turns
+        the item low-mass; map_q keeps the harness's flags (and P(causal) = q)."""
+        r = {"item_id": "z", "model_id": "m", "seed": 0, "technique": "t",
+             "p_confirm": 0.04542643014268156, "p_reject": 0.40457356985731846, "p_defer": 0.05}
+        q = 0.6113917498214947
+        self.assertTrue(H._prob(r, False).valid)
+        s = r["p_confirm"] + r["p_reject"]
+        self.assertFalse(H._prob(dict(r, p_confirm=q * s, p_reject=(1 - q) * s), False).valid)  # the hazard
+        o = CAL.map_q(r, q, False, {"method": "test"})
+        prob = H._prob(o, False)
+        self.assertTrue(prob.valid)
+        self.assertAlmostEqual(prob.p_causal, q, delta=1e-12)
 
 
 class Guards(Base):
@@ -619,8 +709,27 @@ class Guards(Base):
         rd = self.llm_run()
         res = self.root / "results" / "calibrated.json"
         with mock.patch.object(CAL.os, "replace", side_effect=OSError("disk full")):
-            self.refused([rd], contains="nothing kept")
+            with self.assertRaises(CAL.Refused) as cm:
+                CAL.run([rd], self.val, str(self.root / "cal"), results=str(res))
+        self.assertIn("nothing kept", str(cm.exception))
         self.assertFalse(res.exists())
+        self.assertFalse((self.root / "results").exists(), "a parent directory it created must be removed")
+        self.assertFalse((self.root / "cal").exists())
+
+    def test_results_failure_keeps_existing_parent(self):
+        rd = self.llm_run()
+        (self.root / "results").mkdir()
+        (self.root / "results" / "other.txt").write_text("x")
+        res = self.root / "results" / "stage1" / "calibrated.json"
+        with mock.patch.object(CAL.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(CAL.Refused):
+                CAL.run([rd], self.val, str(self.root / "cal"), results=str(res))
+        self.assertEqual(sorted(p.name for p in (self.root / "results").iterdir()), ["other.txt"])
+
+    def test_calibrated_source_record_refused(self):
+        rd = self.llm_run()
+        forge(rd, edit_preds=lambda ps: ps[2].update(calibrated={"method": "x"}))
+        self.refused([rd], contains="a calibrated record")
 
     def test_no_runs_refused(self):
         self.refused([], contains="no run directories")
@@ -657,8 +766,8 @@ class Guards(Base):
         rd = self.llm_run()
         real_map = CAL.map_q
 
-        def off(pred, q):
-            out = real_map(pred, q)
+        def off(pred, q, *a):
+            out = real_map(pred, q, *a)
             out["p_confirm"] = out["p_confirm"] * (1 + 1e-6)
             return out
         with mock.patch.object(CAL, "map_q", off):

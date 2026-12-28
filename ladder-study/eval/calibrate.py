@@ -56,20 +56,27 @@ What it does
   and the fold sizes. A degenerate fold (one class, all p = 0.5, optimum at a bound) refuses the whole invocation
   (house style); the message names the run (run id and directory).
 * **Calibrated val predictions** (per run, ``<out>/<source run_id>-calibrated/``): the source records with q mapped
-  back (``map_q``) and ``technique`` = source technique + ``-temperature``; everything else (``p_defer``,
-  ``option_mass``, ``orientation_mass``, ``orientation``, ids, seed) is kept. The mapping, for an item with
-  s = p_confirm + p_reject:
+  back (``map_q``) and ``technique`` = source technique + ``-temperature``; ``p_defer``, ``option_mass``,
+  ``orientation_mass``, ``orientation``, ids and seed are kept. The mapping, for an item with s = p_confirm + p_reject:
 
-  - LLM record (``p_confirm/p_reject/p_defer``): ``p_confirm' = q*s``, ``p_reject' = (1-q)*s``, ``p_defer`` kept, so
-    the total, the option mass (raw-letter mode: the total; ``Verdict.Actions`` mode: ``option_mass``),
-    ``decision_share`` and the low-mass flag are unchanged, and the harness's P(causal) = p_confirm'/(p_confirm' +
-    p_reject') = q (to rounding, checked to 1e-12 before anything is written). A record that also carries a
-    ``p_causal`` (ignored by the harness when ``p_confirm`` is present) has it set to q too. s = 0 (undefined):
-    the record is left as is (the harness gives 0.5, and q = 0.5).
+  - LLM record (``p_confirm/p_reject/p_defer``) that the harness scores as valid: ``p_confirm' = q*s``,
+    ``p_reject' = s - p_confirm'``, ``p_defer`` kept, so the total, the option mass (raw-letter mode: the total;
+    ``Verdict.Actions`` mode: ``option_mass``), ``decision_share`` and the harness's valid/low-mass/defined flags are
+    unchanged (checked with the harness's own ``_prob``; a 1-ulp shortfall at the MinOptionMass boundary is closed by
+    nudging ``p_reject'`` up), and the harness's P(causal) = q (checked to 1e-12 before anything is written). A
+    record that also carries a ``p_causal`` (ignored by the harness when ``p_confirm`` is present) has it set to q.
+  - LLM record the harness does not score as valid (below MinOptionMass, or s = 0): letters left as they are; the
+    harness scores it at 0.5 (the plan's rule), and q = 0.5.
   - Classical record (``p_causal`` only): ``p_causal' = q``.
 
-  Low-mass items: q = 0.5, so ``p_confirm' = p_reject' = s/2``; the harness still scores them wrong, now with
-  P(causal) 0.5 (the plan's rule) where the raw summary used the renormalised value.
+  Every mapped record keeps its original letters as ``p_confirm_raw``/``p_reject_raw`` (``p_causal_raw`` for a
+  classical record) and carries the marker ``calibrated``: ``{"method": "crossfit", "T": <the other fold's T>,
+  "fold": k, "source_run_id", "source_technique"}`` here, ``{"method": "T_all", "T": T_all, "source_technique"}``
+  from ``apply_T_all``.
+  **Calibrated records are for the tier-1 P(causal) metrics only (Brier, ECE, the H1 calibration criterion), never
+  for the ladder or H5.** Rescaling the letters keeps P(causal) and the forced choice but changes di-agent's action
+  (``metrics.choose``: the argmax over confirm/reject/defer and the 0.85/0.95/0.7 thresholds), so a ladder built from
+  them would silently change escalation and utility. The harness refuses a ladder record carrying the marker.
   The harness CLI scores the written file against the val file (``summary.json``), bound to a new ``track``
   manifest (datasets: the val file; config: the source run's manifest id and sha256, its predictions sha256, the
   temperatures, the folds, the before/after metrics, the mapping) with ``track.bind_summary``. In phase 1 the
@@ -82,12 +89,14 @@ What it does
   commit), T_0, T_1, T_all (for P-07), folds, n, n_positive, n_below_min_mass, n_undefined, before, after, and the
   calibrated run (relative directory, technique, predictions sha256). No timestamps or output paths: it and the
   calibrated predictions are byte-identical across invocations on the same inputs (the manifests carry times).
-* **Test and real predictions are not read here.** ``apply_T_all(records, T_all)`` is the pure function P-07 calls
-  inside its analysis run: raw P(causal) per record as above, rescaled by ``T_all`` and mapped back with ``map_q``.
+* **Test and real predictions are not read here.** ``apply_T_all(records, T_all, undirected)`` is the pure function
+  P-07 calls inside its analysis run: P(causal) per record as the harness scores it, rescaled by ``T_all`` and mapped
+  back with ``map_q``. ``undirected`` (item_id -> the dataset record's flag) is required. It refuses an already
+  calibrated, tier-2 or ladder record, and a real record that ``harness.guard_real_predictions`` has not verified.
 * **All or nothing** (house style of ``train/classical.py``): every input check, fit, metric, mapped prediction,
   in-memory harness evaluation and manifest is computed before ``--out`` is created; an existing ``--out`` is
   refused; a refusal is ``Refused`` (CLI exit 2, a message, nothing written); a failure while writing removes
-  ``--out``.
+  ``--out``, and any parent directory of ``--results`` this invocation created.
 """
 
 from __future__ import annotations
@@ -138,9 +147,12 @@ PLAN_QUOTE = {
     "d16": "T_all = fit_temperature on all of the run's val predictions is applied to its test/real predictions; "
            "the 2-fold cross-fit gives the reported validation Brier",
 }
-MAPPING = ("LLM record: p_confirm' = q*s, p_reject' = (1-q)*s with s = p_confirm + p_reject; p_defer, option_mass, "
-           "orientation_mass and orientation kept (an existing p_causal is set to q); s = 0 left as is. "
-           "Classical record: p_causal' = q. technique += '-temperature'.")
+MAPPING = ("LLM record scored valid: p_confirm' = q*s, p_reject' = s - p_confirm' with s = p_confirm + p_reject "
+           "(1-ulp boundary nudge of p_reject' so the harness's option-mass flags are unchanged); p_defer, "
+           "option_mass, orientation_mass and orientation kept (an existing p_causal is set to q). Not valid "
+           "(below MinOptionMass or s = 0): letters kept, scored 0.5. Classical record: p_causal' = q. Original "
+           "letters kept as p_confirm_raw/p_reject_raw (p_causal_raw); marker 'calibrated'; technique += "
+           "'-temperature'. For tier-1 P(causal) metrics only: never for the ladder/H5 (metrics.choose changes).")
 
 
 class Refused(RuntimeError):
@@ -293,6 +305,8 @@ def load_run(run_dir: str, val_sha: str, val_ids: set) -> dict:
             raise Refused(f"{where}: a real-set prediction; refused")
         if "ladder_action" in p or str(p.get("tier", TIER)) != str(TIER):
             raise Refused(f"{where}: not a tier-1 prediction (tier {p.get('tier')!r})")
+        if MARKER in p:
+            raise Refused(f"{where}: a calibrated record ({MARKER!r} present); give the raw run")
         for f in ("model_id", "technique", "seed"):
             if p.get(f) != manifest[f]:
                 raise Refused(f"{where}: {f} {p.get(f)!r} differs from the manifest's {manifest[f]!r}")
@@ -317,39 +331,80 @@ def raw_prob(pred: dict, undirected: bool) -> tuple[float, M.CausalProb]:
     return H.scored_p_causal(prob), prob
 
 
-def map_q(pred: dict, q: float) -> dict:
-    """A copy of ``pred`` whose harness P(causal) is q (module docstring, *Calibrated val predictions*)."""
+MARKER = "calibrated"   # the field every mapped record carries; the harness refuses it as a ladder record
+MAX_ULP_NUDGES = 8
+
+
+def _flags(pred: dict, undirected: bool) -> tuple[bool, bool, bool]:
+    prob = H._prob(pred, undirected)
+    return prob.valid, prob.low_mass, prob.defined
+
+
+def map_q(pred: dict, q: float, undirected: bool, marker: dict) -> dict:
+    """A copy of ``pred`` whose harness P(causal) is q (module docstring, *Calibrated val predictions*), carrying
+    ``marker`` as its ``calibrated`` field and the original letters as ``p_confirm_raw``/``p_reject_raw``
+    (``p_causal_raw`` for a classical record). An item the harness does not score as valid (below MinOptionMass,
+    or undefined) keeps its letters: the harness scores it at 0.5 = q. For a valid item, the harness's own flags
+    (valid, low mass, defined) on the mapped record must equal the source's; a 1-ulp shortfall of the recomputed
+    total at the MinOptionMass boundary is closed by nudging ``p_reject'`` up by ulps (q moves by ~1e-16)."""
     out = dict(pred)
     q = float(q)
-    if "p_causal" in pred and pred.get("p_confirm") is None:
-        out["p_causal"] = q
-    else:
-        s = float(pred["p_confirm"]) + float(pred["p_reject"])
-        if s > 0:
-            out["p_confirm"] = q * s
-            out["p_reject"] = (1.0 - q) * s
-            if "p_causal" in pred:
-                out["p_causal"] = q
+    out[MARKER] = dict(marker, source_technique=pred.get("technique"))
     out["technique"] = f"{pred.get('technique')}{TECH_SUFFIX}"
+    if "p_causal" in pred and pred.get("p_confirm") is None:
+        out["p_causal_raw"] = pred["p_causal"]
+        out["p_causal"] = q
+        return out
+    out["p_confirm_raw"], out["p_reject_raw"] = pred["p_confirm"], pred["p_reject"]
+    flags = _flags(pred, undirected)
+    if not flags[0]:
+        return out
+    s = float(pred["p_confirm"]) + float(pred["p_reject"])
+    out["p_confirm"] = q * s
+    out["p_reject"] = s - out["p_confirm"]
+    if "p_causal" in pred:
+        out["p_causal"] = q
+    for _ in range(MAX_ULP_NUDGES):
+        if _flags(out, undirected) == flags:
+            return out
+        out["p_reject"] = math.nextafter(out["p_reject"], math.inf)
+    if _flags(out, undirected) != flags:
+        raise ValueError(f"map_q: item {pred.get('item_id')!r}: the mapped record changes the harness's "
+                         "option-mass flags")
     return out
 
 
-def apply_T_all(records: Sequence[dict], T_all: float,
-                undirected: Optional[Mapping[str, bool]] = None) -> list[dict]:
-    """P-07's step (D-16): each record's raw P(causal) (below MinOptionMass -> 0.5) rescaled by ``T_all`` with
-    ``metrics.apply_temperature`` and mapped back with ``map_q``. Pure: reads no file, returns new records.
+def _check_record_for_T_all(r: dict) -> None:
+    rid = r.get("item_id")
+    if MARKER in r:
+        raise ValueError(f"apply_T_all: record {rid!r} is already calibrated ({MARKER!r} present)")
+    if "ladder_action" in r or str(r.get("tier", TIER)) != str(TIER):
+        raise ValueError(f"apply_T_all: record {rid!r} is not a tier-1 prediction (tier {r.get('tier')!r})")
+    H._require_verified_real_record(r)  # HeldOutError for a real record not verified by guard_real_predictions
 
-    ``undirected`` maps item_id -> the dataset record's ``undirected`` (the harness applies a raw-letter record's
-    ``orientation_mass`` only to undirected items); without it a record's ``orientation_mass`` is applied whenever
-    present (the LLM runners write it on undirected items only). Records in ``Verdict.Actions`` form or with
-    ``p_causal`` do not depend on it."""
+
+def apply_T_all(records: Sequence[dict], T_all: float, undirected: Mapping[str, bool]) -> list[dict]:
+    """P-07's step (D-16): each record's P(causal) as the harness scores it (below MinOptionMass -> 0.5) rescaled
+    by ``T_all`` with ``metrics.apply_temperature`` and mapped back with ``map_q``; every output carries the
+    ``calibrated`` marker ``{"method": "T_all", "T": T_all, ...}``. Pure: reads no file, returns new records.
+
+    ``undirected`` (required) maps every item_id to its dataset record's ``undirected`` (the harness applies a
+    raw-letter record's ``orientation_mass`` only to undirected items). Refused (``ValueError``): a record that is
+    already calibrated, a tier-2 or ladder record; a real-set record not verified against the frozen candidates
+    (``harness.guard_real_predictions``) raises ``harness.HeldOutError``. The output is for the tier-1 P(causal)
+    metrics only, never for the ladder (module docstring)."""
     if not records:
         return []
-    und = [bool(undirected[str(r["item_id"])]) if undirected is not None else "orientation_mass" in r
-           for r in records]
+    for r in records:
+        _check_record_for_T_all(r)
+    try:
+        und = [bool(undirected[str(r["item_id"])]) for r in records]
+    except KeyError as e:
+        raise ValueError(f"apply_T_all: undirected has no entry for item {e}") from e
     p = [raw_prob(r, u)[0] for r, u in zip(records, und)]
     q = M.apply_temperature(p, T_all)
-    return [map_q(r, qi) for r, qi in zip(records, q)]
+    marker = {"method": "T_all", "T": float(T_all)}
+    return [map_q(r, qi, u, marker) for r, qi, u in zip(records, q, und)]
 
 
 def metric_block(p: Sequence[float], y: Sequence[int], scenario: Sequence[str]) -> dict:
@@ -391,7 +446,10 @@ def calibrate_run(run: dict, val_by_id: dict, ds: dict) -> dict:
     except ValueError as e:
         raise Refused(f"run {run_id} ({run['dir']}): calibration refused: {e}") from e
     folds = M.scenario_folds(scen)
+    t_applied = [cf.temperatures[1 - int(k)] for k in cf.fold]  # fold k is rescaled by the other fold's T
     return {"preds": preds, "p": p, "q": [float(x) for x in cf.q], "y": y, "scenario": scen,
+            "fold": [int(k) for k in cf.fold], "t_applied": t_applied,
+            "undirected": [bool(r["undirected"]) for r in recs],
             "T_0": cf.temperatures[0], "T_1": cf.temperatures[1], "T_all": t_all,
             "folds": {"rule": "metrics.scenario_folds",
                       "n_scenarios": [sum(1 for f in folds.values() if f == k) for k in (0, 1)],
@@ -461,6 +519,11 @@ def _run(run_dirs, val_path, out_dir, repo_dir, results) -> dict:
         raise Refused(f"{res} exists; choose another --results")
     if res.resolve().parent == res.resolve() or res.resolve() == out.resolve():
         raise Refused(f"--results {res} is not a file path")
+    created_top = None  # the highest directory of --results' parent this invocation will create
+    for anc in [res.parent, *res.parent.parents]:
+        if anc.exists():
+            break
+        created_top = anc
     resolved = [str(Path(d).resolve()) for d in run_dirs]
     if len(set(resolved)) != len(resolved):
         raise Refused("a run directory is listed twice")
@@ -483,7 +546,9 @@ def _run(run_dirs, val_path, out_dir, repo_dir, results) -> dict:
         t0 = time.perf_counter()
         m = r["manifest"]
         cal = calibrate_run(r, val_by_id, ds)
-        mapped = [map_q(pr, q) for pr, q in zip(cal["preds"], cal["q"])]
+        mapped = [map_q(pr, q, u, {"method": "crossfit", "T": t, "fold": k, "source_run_id": m["run_id"]})
+                  for pr, q, u, t, k in zip(cal["preds"], cal["q"], cal["undirected"], cal["t_applied"],
+                                            cal["fold"])]
         run_id = f"{m['run_id']}{RUN_SUFFIX}"
         check_mapped(cal, mapped, ds, run_id)
         pbytes = predictions_bytes(mapped)
@@ -555,6 +620,8 @@ def _run(run_dirs, val_path, out_dir, repo_dir, results) -> dict:
             Path(tmp).unlink(missing_ok=True)
     except BaseException as e:
         shutil.rmtree(out, ignore_errors=True)
+        if created_top is not None:
+            shutil.rmtree(created_top, ignore_errors=True)
         if isinstance(e, (ValueError, T.TrackingError, OSError)):
             raise Refused(f"writing failed, nothing kept: {type(e).__name__}: {e}") from e
         raise
