@@ -1,0 +1,5 @@
+# llama.cpp pin for the tier-1 edge latency harness (P-03). Flat `key: value` lines.
+# latency.py refuses a llama-server whose reported commit is not this one (unless --allow-unpinned,
+# which marks the run confirmatory: false); build_gguf.py refuses a checkout whose HEAD is not it.
+tag: b13761
+commit: e87e6459b5c1c7cb0e4262b47b70b84c98eb032c

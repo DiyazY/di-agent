@@ -1,0 +1,273 @@
+"""Build a GGUF Q8_0 of a tier-1 HF checkpoint at the pinned llama.cpp (backlog P-03; plan Task 2.2 "GGUF Q8_0").
+
+    python ladder-study/deploy/tier1-latency/build_gguf.py --checkpoint <hf checkpoint dir> \
+        --llama-cpp <llama.cpp checkout at LLAMA_CPP.lock> --python <llama.cpp>/.venv-convert/bin/python --out <dir> \
+        [--tokenizer-from <the base student's pinned Hub snapshot>] [--outtype q8_0|f16]
+
+Steps:
+
+1. Refuse unless the checkout's HEAD is ``LLAMA_CPP.lock``'s commit and ``git status`` (tracked and untracked files,
+   ignored ones aside) is clean.
+2. Refuse unless ``--python`` can import the converter's dependencies (``sentencepiece``, ``torch``, ``numpy``,
+   ``transformers``; the converter imports ``sentencepiece`` even for a BPE tokenizer such as Qwen3's) and ``pip freeze``
+   runs. That interpreter is a venv built from the checkout's ``requirements/requirements-convert_hf_to_gguf.txt``; this
+   script installs nothing.
+3. ``--tokenizer-from <dir>``: the checkpoint is staged as a temporary directory holding a link to each of its files
+   except the tokenizer files (``TOKENIZER_FILES``), plus copies of the tokenizer files of ``<dir>``; weights and config
+   are untouched. For a fine-tuned or merged student saved by the train venv (whose tokenizer_config.json the
+   converter venv's transformers cannot read), ``<dir>`` is the base student's pinned Hub snapshot. ``tokenizer_pinned``
+   is true only when the tokenizer files come from ``models--<org>--<name>/snapshots/<revision>`` with
+   ``<org>/<name>@<revision>`` a STUDY.lock student pin (with or without ``--tokenizer-from``); ``latency.py``
+   treats a build with ``tokenizer_pinned: false`` as not confirmatory.
+4. ``<checkout>/convert_hf_to_gguf.py <checkpoint> --outtype f16`` (it finds ``gguf-py`` in the checkout;
+   ``NO_LOCAL_GGUF`` is removed from its environment).
+5. ``<checkout>/build/bin/llama-quantize <f16> <q8> Q8_0``; refused unless the version line its log prints names the
+   lock commit (the binary has no ``--version``). ``--outtype f16`` stops after step 4 (``quant_type: F16``; tests
+   only: latency.py refuses it).
+
+Recorded in ``<out>/build.json``: the lock, the checkout HEAD, ``quant_type``, the sha256 of every checkpoint file
+(as staged), ``tokenizer_files`` (name -> sha256 of the tokenizer files that went into the build), ``tokenizer_from``,
+``tokenizer_pinned``, the f16 (and Q8_0) sha256, ``llama-quantize``'s sha256 and version line, the converter
+interpreter's path, version and ``pip freeze`` (and its sha256), both commands and their exit codes; each command's
+output goes to ``convert.log`` / ``quantize.log``. Everything is built in a temporary directory next to ``--out`` and
+renamed into place at the end; an existing ``--out`` is refused; a refusal exits 2 with a message and leaves nothing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LOCK = HERE / "LLAMA_CPP.lock"
+STUDY_LOCK = HERE.parent.parent / "STUDY.lock"
+CONVERTER_DEPS = ("sentencepiece", "torch", "numpy", "transformers")
+TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "special_tokens_map.json",
+                   "added_tokens.json", "chat_template.jinja", "chat_template.json", "tokenizer.model")
+OUTTYPES = ("q8_0", "f16")
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def read_lock(path=LOCK) -> dict:
+    out = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#") and ":" in line and not line[0].isspace():
+            k, v = line.split(":", 1)
+            out[k.strip()] = re.sub(r"\s+#.*$", "", v).strip()
+    return out
+
+
+def student_revisions(path=STUDY_LOCK) -> dict[str, set[str]]:
+    """{40-hex revision: {repos pinned at it}} of STUDY.lock's ``student_*`` pins."""
+    pins: dict[str, set[str]] = {}
+    for k, v in read_lock(path).items():
+        m = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)@([0-9a-f]{40})", v)
+        if k.startswith("student_") and m:
+            pins.setdefault(m.group(2), set()).add(m.group(1))
+    return pins
+
+
+def is_pinned_snapshot(d: Path, pins: dict[str, set[str]]) -> bool:
+    """``d`` is the Hub cache directory ``models--<org>--<name>/snapshots/<revision>`` of a STUDY.lock student pin
+    ``<org>/<name>@<revision>`` (repository and revision both match)."""
+    d = Path(os.path.abspath(d))
+    if d.parent.name != "snapshots":
+        return False
+    return any(d.parent.parent.name == "models--" + repo.replace("/", "--") for repo in pins.get(d.name, ()))
+
+
+def sha256(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git(checkout: Path, *args) -> str:
+    p = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise Refused(f"git {' '.join(args)} in {checkout} failed: {p.stderr.strip()}")
+    return p.stdout.strip()
+
+
+def check_checkout(checkout: Path, lock: dict) -> str:
+    head = git(checkout, "rev-parse", "HEAD")
+    if head != lock["commit"]:
+        raise Refused(f"llama.cpp checkout {checkout} is at {head}, not LLAMA_CPP.lock's {lock['commit']} "
+                      f"(tag {lock.get('tag')}); check out the pin")
+    dirty = git(checkout, "status", "--porcelain", "--untracked-files=normal")
+    if dirty:
+        raise Refused(f"llama.cpp checkout {checkout} is not clean: {dirty.splitlines()[:3]}")
+    return head
+
+
+def check_python(python: str) -> dict:
+    code = ("import importlib.util, json, sys; missing = [m for m in %r if importlib.util.find_spec(m) is None]; "
+            "print(json.dumps({'missing': missing, 'version': sys.version.split()[0]}))" % (CONVERTER_DEPS,))
+    try:
+        p = subprocess.run([python, "-c", code], capture_output=True, text=True)
+    except OSError as e:
+        raise Refused(f"--python {python} cannot be run: {e}") from e
+    if p.returncode != 0:
+        raise Refused(f"--python {python} failed: {p.stderr.strip()[-300:]}")
+    info = json.loads(p.stdout.strip().splitlines()[-1])
+    if info["missing"]:
+        raise Refused(f"--python {python} lacks the converter's dependencies {info['missing']}; give the venv built "
+                      "from the checkout's requirements/requirements-convert_hf_to_gguf.txt (this script installs "
+                      "nothing)")
+    fr = subprocess.run([python, "-m", "pip", "freeze"], capture_output=True, text=True)
+    if fr.returncode != 0 or not fr.stdout.strip():
+        raise Refused(f"`{python} -m pip freeze` failed (exit {fr.returncode}); the converter environment must be "
+                      f"recordable: {fr.stderr.strip()[-300:]}")
+    return {"path": str(Path(python).absolute()), "version": info["version"], "pip_freeze": fr.stdout,
+            "pip_freeze_sha256": hashlib.sha256(fr.stdout.encode()).hexdigest()}
+
+
+def checkpoint_hashes(ckpt: Path) -> dict:
+    files = sorted(p for p in ckpt.rglob("*")
+                   if p.is_file() and not any(x.startswith(".") for x in p.relative_to(ckpt).parts))
+    if not files:
+        raise Refused(f"checkpoint {ckpt} holds no files")
+    return {str(p.relative_to(ckpt)): sha256(p) for p in files}
+
+
+def tokenizer_files(d: Path) -> dict:
+    return {n: sha256(d / n) for n in TOKENIZER_FILES if (d / n).is_file()}
+
+
+def stage_checkpoint(ckpt: Path, tok_from: Path, into: Path) -> Path:
+    """A copy of ``ckpt`` with the tokenizer files of ``tok_from``: links to every non-tokenizer file of ``ckpt``
+    (weights and config untouched), copies of ``tok_from``'s tokenizer files."""
+    if not tokenizer_files(tok_from):
+        raise Refused(f"--tokenizer-from {tok_from} holds none of {TOKENIZER_FILES}")
+    staged = into / "checkpoint"
+    staged.mkdir()
+    for p in sorted(ckpt.iterdir()):
+        if p.name in TOKENIZER_FILES or p.name.startswith("."):
+            continue
+        if p.is_dir():
+            raise Refused(f"checkpoint {ckpt} holds a directory {p.name}; stage it by hand")
+        os.symlink(p.resolve(), staged / p.name)
+    for n in TOKENIZER_FILES:
+        if (tok_from / n).is_file():
+            shutil.copyfile(tok_from / n, staged / n)
+    return staged
+
+
+def run_cmd(argv: list[str], log: Path, env=None) -> int:
+    with open(log, "wb") as f:
+        return subprocess.run(argv, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+
+
+def quantize_version(log_text: str, lock: dict) -> str:
+    """The version line llama-quantize printed; refused unless it names the lock commit."""
+    m = re.search(r"^version: .*commit ([0-9a-f]{7,40}).*$", log_text, re.M)
+    if not m or not lock["commit"].startswith(m.group(1)):
+        raise Refused(f"llama-quantize reports {m.group(0) if m else 'no version line'}, not LLAMA_CPP.lock's commit "
+                      f"{lock['commit']}; rebuild it at the pin")
+    return m.group(0)
+
+
+def build(checkpoint: str, llama_cpp: str, python: str, out: str, quantize: str | None = None,
+          tokenizer_from: str | None = None, outtype: str = "q8_0") -> dict:
+    out_p = Path(out)
+    if out_p.exists():
+        raise Refused(f"{out_p} exists; choose another --out")
+    if outtype not in OUTTYPES:
+        raise Refused(f"--outtype must be one of {OUTTYPES}")
+    ckpt, lc = Path(checkpoint), Path(llama_cpp)
+    if not (ckpt / "config.json").is_file():
+        raise Refused(f"--checkpoint {ckpt} is not an HF checkpoint directory (no config.json)")
+    lock = read_lock()
+    head = check_checkout(lc, lock)
+    py = check_python(python)
+    qbin = Path(quantize) if quantize else lc / "build" / "bin" / "llama-quantize"
+    if outtype == "q8_0" and not qbin.is_file():
+        raise Refused(f"llama-quantize not found at {qbin}; build llama.cpp at the pin first (README)")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".build-gguf-", dir=out_p.parent))
+    stage = Path(tempfile.mkdtemp(prefix="build-gguf-stage-")) if tokenizer_from else None
+    try:
+        tok_src = Path(tokenizer_from) if tokenizer_from else ckpt
+        src = stage_checkpoint(ckpt, tok_src, stage) if tokenizer_from else ckpt
+        hashes = checkpoint_hashes(src)
+        tok = tokenizer_files(src)
+        f16, q8 = tmp / "model-f16.gguf", tmp / "model-Q8_0.gguf"
+        conv = [py["path"], str(lc / "convert_hf_to_gguf.py"), str(src.resolve()), "--outtype", "f16",
+                "--outfile", str(f16)]
+        env = {k: v for k, v in os.environ.items() if k != "NO_LOCAL_GGUF"}
+        rc = run_cmd(conv, tmp / "convert.log", env)
+        if rc != 0 or not f16.is_file():
+            raise Refused(f"convert_hf_to_gguf.py exited {rc}: "
+                          f"{(tmp / 'convert.log').read_bytes()[-1500:].decode('utf-8', 'replace')}")
+        outputs = {"f16": {"file": f16.name, "sha256": sha256(f16)}}
+        commands = {"convert": {"argv": conv, "exit": rc, "log": "convert.log"}}
+        quant = None
+        if outtype == "q8_0":
+            qargv = [str(qbin), str(f16), str(q8), "Q8_0"]
+            rq = run_cmd(qargv, tmp / "quantize.log")
+            if rq != 0 or not q8.is_file():
+                raise Refused(f"llama-quantize exited {rq}: "
+                              f"{(tmp / 'quantize.log').read_bytes()[-1500:].decode('utf-8', 'replace')}")
+            quant = {"path": str(qbin.resolve()), "sha256": sha256(qbin),
+                     "version": quantize_version((tmp / "quantize.log").read_bytes().decode("utf-8", "replace"),
+                                                 lock)}
+            outputs["q8_0"] = {"file": q8.name, "sha256": sha256(q8)}
+            commands["quantize"] = {"argv": qargv, "exit": rq, "log": "quantize.log"}
+        record = {"task": "P-03 (plan Task 2.2: GGUF Q8_0)", "built_at": datetime.now(timezone.utc).isoformat(),
+                  "quant_type": "Q8_0" if outtype == "q8_0" else "F16",
+                  "llama_cpp_lock": lock, "llama_cpp_checkout": str(lc.resolve()), "llama_cpp_head": head,
+                  "checkpoint": str(ckpt.resolve()), "checkpoint_sha256": hashes,
+                  "tokenizer_files": tok,
+                  "tokenizer_from": str(Path(tokenizer_from).absolute()) if tokenizer_from else None,
+                  "tokenizer_pinned": is_pinned_snapshot(tok_src, student_revisions()),
+                  "converter_python": py, "llama_quantize": quant, "commands": commands, "outputs": outputs}
+        (tmp / "build.json").write_text(json.dumps(record, indent=1, sort_keys=True), encoding="utf-8")
+        if out_p.exists():
+            raise Refused(f"{out_p} appeared during the build; nothing kept")
+        os.rename(tmp, out_p)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
+    return record
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--checkpoint", required=True, help="HF checkpoint directory (config, safetensors, tokenizer)")
+    ap.add_argument("--llama-cpp", required=True, help="llama.cpp checkout at LLAMA_CPP.lock, built (build/bin)")
+    ap.add_argument("--python", required=True,
+                    help="interpreter of the venv built from requirements/requirements-convert_hf_to_gguf.txt")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--quantize", help="llama-quantize binary (default <llama-cpp>/build/bin/llama-quantize)")
+    ap.add_argument("--tokenizer-from", help="take the tokenizer files from this directory (the base student's "
+                                             "pinned Hub snapshot) instead of the checkpoint's")
+    ap.add_argument("--outtype", choices=OUTTYPES, default="q8_0", help="f16: tests only (not deployable)")
+    a = ap.parse_args(argv)
+    try:
+        rec = build(a.checkpoint, a.llama_cpp, a.python, a.out, a.quantize, a.tokenizer_from, a.outtype)
+    except Refused as e:
+        print(f"build_gguf: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(rec["outputs"], sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

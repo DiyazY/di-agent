@@ -10,6 +10,7 @@ Code for a comparative study of small models for di-agent's review ladder: tier 
 | `realset/` | the real held-out set: session plan, collection, validity gate, labels, power model |
 | `pilot/` | the out-of-the-box pilot that informed the pre-registration |
 | `track/` | per-run manifests and a local MLflow mirror |
+| `deploy/tier1-latency/` | the tier-1 edge latency and memory harness and the GGUF Q8_0 build, at a pinned llama.cpp (P-03) |
 | `STUDY.lock` | the pinned di-agent commit, ladder configuration, checkpoints and teacher |
 
 To reproduce: check out `di_agent_commit` from `STUDY.lock` (tag `ladder-study-v1`), install `requirements.txt` into `ladder-study/.venv`, build `semantic-map/go/cmd/labelgen`, generate the data with `gen/` (its README), and score predictions with `eval/harness.py` (its README). Datasets are generated, not committed (`.gitignore`); the real set is published with its hash at its freeze.
