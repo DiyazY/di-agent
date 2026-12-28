@@ -130,7 +130,7 @@ class Helpers(unittest.TestCase):
             LT.tegra_peak(["nothing"])
 
     def test_ctx_sizing_and_refusal(self):
-        self.assertEqual(LT.ctx_for([100, 700, 300], None), (1024, 700))  # 701 + 64 -> 1024
+        self.assertEqual(LT.ctx_for([100, 700, 300], None), (768, 700))  # 701 + 64 = 765 -> 768
         self.assertEqual(LT.ctx_for([100], 2048), (2048, 100))
         self.assertEqual(LT.ctx_for([700], 701), (701, 700))
         with self.assertRaisesRegex(LT.Refused, "does not fit"):
@@ -406,9 +406,10 @@ class ServerPostUnit(Tmp):
         self.assertAlmostEqual(a["mass"], mass, places=15)
         for i, (k, _) in enumerate(self.P.ACTION_OPTIONS):
             self.assertAlmostEqual(a["probs"][k], raw[i] / mass, places=15)
-        # A: "A" + " A"; B: "B" + "B."; C: "(C)"; "D" is not an option of a 3-option question
+        # A: "A" + " A"; B: "B" + "B."; C: "c" (upper-cased); "(C)" keeps its "(" (not in the trim set); "D" is
+        # not an option of a 3-option question
         import math
-        self.assertAlmostEqual(mass, sum(math.exp(x) for x in (-0.4, -1.9, -2.0, -3.3, -3.1)), places=12)
+        self.assertAlmostEqual(mass, sum(math.exp(x) for x in (-0.4, -1.9, -2.0, -3.3, -5.5)), places=12)
         b = conn.bodies[0]
         self.assertEqual({k: b[k] for k in ("n_predict", "n_probs", "temperature", "cache_prompt")},
                          {"n_predict": 1, "n_probs": 10, "temperature": 0, "cache_prompt": True})
@@ -459,6 +460,7 @@ class LlmGuards(Tmp):
         self.assertIn("missing.gguf is not a file", err)
 
     def test_val_shots_refused(self):
+        (self.root / "missing.gguf").write_bytes(b"x")
         rc, err = self.llm(fake_binary(self.root, PINNED_VERSION),
                            extra=("--shots", "4", "--shots-train", self.val))
         self.assertEqual(rc, 2)
