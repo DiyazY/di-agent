@@ -351,7 +351,10 @@ def metric_block(p: Sequence[float], y: Sequence[int], scenario: Sequence[str]) 
 
 
 def calibrate_run(run: dict, val_by_id: dict) -> dict:
-    preds = sorted(run["preds"], key=lambda p: str(p["item_id"]))
+    """Items in val-file order (``val_by_id`` keeps it): the order train/classical.py fits in, so the optimiser
+    sums in the same order and the temperatures agree to the last bit, whatever the prediction file's order."""
+    order = {k: i for i, k in enumerate(val_by_id)}
+    preds = sorted(run["preds"], key=lambda p: order[str(p["item_id"])])
     recs = [val_by_id[str(p["item_id"])] for p in preds]
     p, n_low, n_undef = [], 0, 0
     for pr, rec in zip(preds, recs):
