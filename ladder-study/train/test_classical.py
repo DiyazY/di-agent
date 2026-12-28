@@ -1,0 +1,572 @@
+"""Tests for train/classical.py (Task 1.1 runner) on a synthetic 200-record tier-1 split.
+
+    cd ladder-study && .venv/bin/python -m unittest discover -s train -p 'test_classical.py'
+
+The toy split is learnable on purpose (the label depends on |r|; an undirected causal pair runs from the
+end with the larger value), so the tests can assert skill, correct orientation and no leakage, not only
+shape. The LightGBM tests skip, with the reason (not installed / libomp missing), when ``import
+lightgbm`` fails; the refusal tests do not need lightgbm.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import os
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import classical as C  # noqa: E402
+
+TESTDATA = C.STUDY / "eval" / "testdata" / "labelgen"
+
+
+def _lightgbm_status() -> str | None:
+    try:
+        C.import_lightgbm()
+        return None
+    except C.LightGBMUnavailable as e:
+        return e.reason
+
+
+LGBM_SKIP = _lightgbm_status()
+HAVE_LGBM = LGBM_SKIP is None
+SKIP_MSG = f"lightgbm unavailable here: {LGBM_SKIP}"
+
+
+def _templates(tier: str = "tier1") -> list[dict]:
+    out = []
+    for f in sorted((TESTDATA / tier).glob("*.jsonl")):
+        out += [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+    for r in out:
+        r.pop("rendering", None)
+    return out
+
+
+def toy_records(n: int, scenarios: list[str], seed: int) -> list[dict]:
+    """n tier-1 records over ``scenarios`` (round-robin), cloned from the labelgen fixture records with fresh
+    evidence. Causal with probability sigmoid(8(|r| - 0.65)); an undirected causal pair runs from the end
+    with the larger current value (a planted, learnable orientation)."""
+    rng = random.Random(seed)
+    tpl = _templates()
+    recs = []
+    for i in range(n):
+        r = copy.deepcopy(tpl[i % len(tpl)])
+        sc = scenarios[i % len(scenarios)]
+        cid = f"{r['candidate_id']}#{i}"
+        abs_r = rng.uniform(0.3, 0.99)
+        causal = rng.random() < 1 / (1 + np.exp(-8 * (abs_r - 0.65)))
+        r.update(id=f"{sc}/{cid}", candidate_id=cid, scenario=sc, tier0={"settled": False},
+                 abs_r=abs_r, p_value=rng.uniform(1e-6, 0.01), p_bar=0.005,
+                 n_observations=rng.randint(40, 200), direction=rng.choice(["positive", "negative"]),
+                 persistent_windows=rng.randint(0, 5), persistence_pairs=rng.randint(0, 12),
+                 cycle=rng.randint(1, 20), review_at_seconds=rng.randint(60, 1200))
+        r["from_property"]["value"] = rng.random()
+        r["to_property"]["value"] = rng.random()
+        for nb in r.get("neighbours") or []:
+            nb["abs_r"] = rng.uniform(0.3, 0.99)
+        if r["undirected"]:
+            fwd = r["from_property"]["value"] > r["to_property"]["value"]
+            r["label"] = "causal" if causal and fwd else "spurious"
+            r["label_reverse"] = "causal" if causal and not fwd else "spurious"
+        else:
+            r["label"] = "causal" if causal else rng.choice(["spurious", "confounded"])
+            r.pop("label_reverse", None)
+        recs.append(r)
+    return recs
+
+
+def write_jsonl(path: Path, recs: list[dict]) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    return str(path)
+
+
+def toy_split(root: Path, n_train_scen: int = 10) -> tuple[str, str]:
+    """200 records: train 140 over 10 scenarios, val 60 over 4 (two per calibration fold)."""
+    tr = toy_records(140, [f"toy-tr{k:02d}" for k in range(n_train_scen)], seed=1)
+    va = toy_records(60, [f"toy-va{k:02d}" for k in range(4)], seed=2)
+    return (write_jsonl(root / "split" / "tier1" / "train.jsonl", tr),
+            write_jsonl(root / "split" / "tier1" / "val.jsonl", va))
+
+
+def read_lines(path) -> list[dict]:
+    return [json.loads(x) for x in Path(path).read_text().splitlines() if x.strip()]
+
+
+def source_end(r: dict) -> str | None:
+    """The causal end of an undirected record causal in exactly one order."""
+    if not r["undirected"] or (r["label"] == "causal") == (r["label_reverse"] == "causal"):
+        return None
+    return r["from"] if r["label"] == "causal" else r["to"]
+
+
+class ToySplit(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.train, self.val = toy_split(self.root)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _run(self, models, out="out", seed=0, **kw):
+        return C.run(self.train, self.val, str(self.root / out), seed=seed, models=models, **kw)
+
+
+class ToySplitShape(ToySplit):
+    def test_toy_split_shape(self):
+        tr, va = read_lines(self.train), read_lines(self.val)
+        self.assertEqual(len(tr) + len(va), 200)
+        self.assertGreaterEqual(len({r["scenario"] for r in va}), 2)
+        self.assertGreater(sum(source_end(r) is not None for r in va), 5)
+
+    def test_features_are_the_pilots(self):
+        tr, va = read_lines(self.train), read_lines(self.val)
+        f = C.fit("lr", C.LR_GRID[0], 0, tr)
+        pilot = C.PC.Featuriser("evidence", scale=True).fit(tr)
+        np.testing.assert_array_equal(f.X(va), pilot.transform(va))
+        np.testing.assert_array_equal(C.raw_features(va, C.CAUSAL), C.PC.Featuriser("evidence", False).transform(va))
+
+
+class Units(ToySplit):
+    def test_model_has_skill(self):
+        """Direct, so a flipped probability column fails here and not only by a calibration refusal."""
+        from sklearn.metrics import roc_auc_score
+        tr, va = read_lines(self.train), read_lines(self.val)
+        y = [C.common.is_causal(r) for r in va]
+        for kind in ("lr",) + (("lgbm",) if HAVE_LGBM else ()):
+            self.assertGreater(roc_auc_score(y, C.fit(kind, C.grid_for(kind)[0], 0, tr).p(va)), 0.7, kind)
+
+    def test_cv_folds_scenario_disjoint(self):
+        tr = read_lines(self.train)
+        folds = C.cv_folds(tr, "train")
+        self.assertEqual(len(folds), 5)
+        for tri, tei in folds:
+            self.assertFalse({tr[i]["scenario"] for i in tri} & {tr[i]["scenario"] for i in tei})
+
+    def test_single_class_refused(self):
+        tr = [dict(r, label="spurious", label_reverse="spurious") if r["undirected"] else dict(r, label="spurious")
+              for r in read_lines(self.train)]
+        with self.assertRaises(C.Refused) as cm:
+            C.cv_select("lr", tr, 0)
+        self.assertIn("single class", str(cm.exception))
+
+    def test_check_scored(self):
+        va = read_lines(self.val)
+        with self.assertRaises(C.Refused):
+            C.check_scored({"groups": [{"n": len(va) - 1}]}, va, "x")
+        with self.assertRaises(C.Refused):
+            C.check_scored({"groups": [{"n": len(va)}, {"n": 1}]}, va, "x")
+        self.assertEqual(C.check_scored({"groups": [{"n": len(va)}]}, va, "x"), {"n": len(va)})
+
+
+class EndToEnd(ToySplit):
+    def _check_runs(self, index, model_id, min_orient_acc):
+        val = read_lines(self.val)
+        train = read_lines(self.train)
+        runs = {r["technique"]: r for r in index["runs"] if r["model_id"] == model_id}
+        self.assertEqual(set(runs), {C.TECH_RAW, C.TECH_TEMP})
+        preds = {}
+        for tech, row in runs.items():
+            rd = Path(row["dir"])
+            ps = read_lines(rd / "predictions.jsonl")
+            preds[tech] = ps
+            ds = C.H.load_dataset([self.val])  # the harness schema: it loads and scores them
+            summary, items = C.H.evaluate(ds, ps)
+            self.assertEqual(len(items), len(val))
+            g = summary["groups"][0]
+            self.assertEqual((g["model_id"], g["technique"], g["seed"]), (model_id, tech, 0))
+            self.assertEqual(g["tier1"]["n_undirected_confirm_without_orientation"], 0)
+            self.assertEqual(row["val_n_wrong_orientation"], g["tier1"]["n_wrong_orientation"])
+            self.assertEqual(row["val_macro_f1"], g["tier1"]["macro_f1"])
+            for p in ps:
+                self.assertEqual(p["tier"], 1)
+                self.assertTrue(0 <= p["p_causal"] <= 1)
+            self.assertEqual(sum("orientation" in p for p in ps), sum(bool(r["undirected"]) for r in val))
+            m = json.loads((rd / "manifest.json").read_text())
+            C.T.validate_manifest(m)
+            C.T.validate_heldout(m)
+            C.T.bind_summary(m, json.loads((rd / "summary.json").read_text()), rd / "predictions.jsonl")
+            self.assertEqual((m["technique"], m["tier"], m["model_id"], m["seed"]), (tech, 1, model_id, 0))
+            self.assertEqual({Path(d["path"]).name for d in m["datasets"]}, {"train.jsonl", "val.jsonl"})
+            cfg = m["config"]
+            self.assertEqual(cfg["feature_set"], "evidence")
+            for block, items_ in ((cfg["cv"], train), (cfg["orienter"]["cv"], C.orient_subset(train))):
+                self.assertEqual(block["n_splits"], 5)
+                self.assertEqual(len(block["scores"]), len(cfg["grid"]))
+                self.assertIn(block["chosen"], cfg["grid"])
+                # folds are scenario-disjoint: every scenario is held out in exactly one fold
+                held = [s for fold in block["fold_eval_scenarios"] for s in fold]
+                self.assertEqual(sorted(held), sorted({r["scenario"] for r in items_}))
+            self.assertEqual(cfg["orienter"]["estimator"], cfg["estimator"])
+            for k in ("T_0", "T_1", "T_all"):
+                self.assertGreater(cfg["calibration"][k], 0)
+            for a in cfg["artifacts"].values():
+                self.assertTrue((rd / a["path"]).is_file())
+        raw = np.array([p["p_causal"] for p in preds[C.TECH_RAW]])
+        q = [p["p_causal"] for p in preds[C.TECH_TEMP]]
+        y = np.array([C.common.is_causal(r) for r in val])
+        # skill: the learnable toy label is learnt (a flipped probability column fails this)
+        base = float(np.mean([C.common.is_causal(r) for r in train]))
+        self.assertLess(float(np.mean((raw - y) ** 2)), float(np.mean((base - y) ** 2)))
+        from sklearn.metrics import roc_auc_score
+        self.assertGreater(roc_auc_score(y, raw), 0.7)
+        # confirmatory val predictions are the cross-fit q
+        self.assertNotEqual(raw.tolist(), q)
+        cf = C.M.crossfit_temperature(raw, y, [r["scenario"] for r in val])
+        for a, b in zip(q, cf.q):
+            self.assertAlmostEqual(a, float(b), places=12)
+        m = json.loads((Path(runs[C.TECH_TEMP]["dir"]) / "manifest.json").read_text())
+        cal = m["config"]["calibration"]
+        self.assertAlmostEqual(cal["T_0"], cf.temperatures[0], places=9)
+        self.assertAlmostEqual(cal["T_1"], cf.temperatures[1], places=9)
+        self.assertAlmostEqual(cal["T_all"], C.M.fit_temperature(raw, y), places=9)
+        # orientation: the planted source end is found
+        ors = {p["item_id"]: p.get("orientation") for p in preds[C.TECH_RAW]}
+        planted = [(ors[r["id"]], source_end(r)) for r in val if source_end(r) is not None]
+        acc = sum(a == b for a, b in planted) / len(planted)
+        self.assertGreaterEqual(acc, min_orient_acc, planted)
+        self.assertEqual([p.get("orientation") for p in preds[C.TECH_RAW]],
+                         [p.get("orientation") for p in preds[C.TECH_TEMP]])
+        # the saved model and orienter reproduce val
+        for row in runs.values():
+            got = C.score_saved(row["dir"], val)
+            mf = json.loads((Path(row["dir"]) / "manifest.json").read_text())
+            self.assertEqual(C.vector_sha256(got["p_raw"]), mf["config"]["val_p_raw_sha256"])
+            self.assertEqual(got["orientation"], [p.get("orientation") for p in preds[C.TECH_RAW]])
+            np.testing.assert_allclose(got["p_temperature"], C.M.apply_temperature(raw, cal["T_all"]))
+
+    def test_lr_end_to_end(self):
+        index = self._run(["lr"])
+        self._check_runs(index, "lr-evidence", 0.8)
+        self.assertTrue((self.root / "out" / "classical-lr-seed0.json").is_file())
+
+    @unittest.skipUnless(HAVE_LGBM, SKIP_MSG)
+    def test_lgbm_end_to_end(self):
+        index = self._run(["lgbm"])
+        self._check_runs(index, "lgbm-evidence", 0.6)  # ~35 orienter items, min_child_samples 20
+        m = json.loads((Path(index["runs"][0]["dir"]) / "manifest.json").read_text())
+        self.assertEqual(m["config"]["estimator"], "lightgbm.LGBMClassifier")
+        self.assertEqual(m["config"]["orienter"]["estimator"], "lightgbm.LGBMClassifier")
+        self.assertIn("lightgbm", m["config"]["versions"])
+
+    def _spy_run(self, models):
+        """Run with every estimator fit recorded: (task, item ids, y)."""
+        calls, cur = [], {}
+        orig_fit, orig_make = C.fit, C.make_model
+
+        def spy_fit(kind, hp, seed, rs, task=C.CAUSAL):
+            cur.update(rs=rs, task=task)
+            return orig_fit(kind, hp, seed, rs, task)
+
+        def spy_make(kind, hp, seed):
+            est = orig_make(kind, hp, seed)
+            real = est.fit
+
+            def rec(X, y, *a, **k):
+                est.__dict__.pop("fit")
+                calls.append((cur["task"], [r["id"] for r in cur["rs"]], [int(v) for v in y], X.shape[0]))
+                return real(X, y, *a, **k)
+            est.fit = rec
+            return est
+        with mock.patch.object(C, "fit", spy_fit), mock.patch.object(C, "make_model", spy_make):
+            self._run(models, exploratory_platt=True)
+        return calls
+
+    def _check_spy(self, calls):
+        val_ids = {r["id"] for r in read_lines(self.val)}
+        by_id = {r["id"]: r for r in read_lines(self.train)}
+        tasks = {c[0] for c in calls}
+        self.assertEqual(tasks, {C.CAUSAL, C.ORIENT})
+        for task, ids, y, n in calls:
+            self.assertEqual(n, len(ids))
+            self.assertFalse(val_ids & set(ids), f"a val item reached a {task} fit")
+            want = [C.common.is_causal(by_id[i]) for i in ids] if task == C.CAUSAL \
+                else [int(by_id[i]["label"] == "causal") for i in ids]
+            self.assertEqual(y, want, f"{task} fit trained on the wrong target")
+            if task == C.ORIENT:
+                self.assertTrue(all(source_end(by_id[i]) is not None for i in ids))
+        # the target the causal model trains on counts the reverse order (is_causal), not label == causal
+        self.assertTrue(any(by_id[i]["label"] != "causal" and yy == 1
+                            for task, ids, y, _ in calls if task == C.CAUSAL for i, yy in zip(ids, y)))
+
+    def test_no_val_reaches_a_fit_and_targets_right(self):
+        self._check_spy(self._spy_run(["lr"]))
+
+    @unittest.skipUnless(HAVE_LGBM, SKIP_MSG)
+    def test_no_val_reaches_a_fit_lgbm(self):
+        self._check_spy(self._spy_run(["lgbm"]))
+
+    def test_tampered_saved_model_refused(self):
+        index = self._run(["lr"])
+        rd = Path(index["runs"][0]["dir"])
+        art = json.loads((rd / "manifest.json").read_text())["config"]["artifacts"]["model"]
+        f = rd / art["path"]
+        f.write_bytes(f.read_bytes() + b"\0")
+        with self.assertRaises(C.Refused):
+            C.score_saved(rd, read_lines(self.val))
+
+    def test_exploratory_platt_is_labelled(self):
+        index = self._run(["lr"], exploratory_platt=True)
+        techs = {r["technique"]: r for r in index["runs"]}
+        self.assertIn("classical-platt-exploratory", techs)
+        self.assertFalse(techs["classical-platt-exploratory"]["confirmatory"])
+        self.assertEqual([r["technique"] for r in index["runs"] if r["confirmatory"]], [C.TECH_TEMP])
+        m = json.loads((Path(techs[C.TECH_PLATT]["dir"]) / "manifest.json").read_text())
+        self.assertIn("platt", m["config"]["artifacts"])
+
+    def test_no_platt_without_flag(self):
+        index = self._run(["lr"])
+        self.assertNotIn(C.TECH_PLATT, {r["technique"] for r in index["runs"]})
+
+    def _bytes(self, out, models):
+        index = self._run(models, out=out)
+        return {r["run_id"]: (Path(r["dir"]) / "predictions.jsonl").read_bytes() for r in index["runs"]}
+
+    def test_deterministic(self):
+        self.assertEqual(self._bytes("a", ["lr"]), self._bytes("b", ["lr"]))
+
+    @unittest.skipUnless(HAVE_LGBM, SKIP_MSG)
+    def test_deterministic_lgbm(self):
+        self.assertEqual(self._bytes("a", ["lgbm"]), self._bytes("b", ["lgbm"]))
+
+    def test_existing_run_refused(self):
+        self._run(["lr"])
+        (self.root / "out" / "classical-lr-seed0.json").unlink()  # only the run directories remain
+        before = {p: p.read_bytes() for p in (self.root / "out").rglob("*") if p.is_file()}
+        with self.assertRaises(C.Refused) as cm:
+            self._run(["lr"])
+        self.assertIn("choose another --out", str(cm.exception))  # refused in phase 1, not by a failed mkdir
+        self.assertEqual({p: p.read_bytes() for p in (self.root / "out").rglob("*") if p.is_file()}, before)
+
+    def test_harness_checks_run_before_any_output(self):
+        out = self.root / "out"
+        seen = []
+        orig = C.H.evaluate
+
+        def short(ds, preds, *a, **k):  # a harness that scores one item fewer than val
+            seen.append(out.exists())
+            return orig(ds, preds[:-1], *a, **k)
+        with mock.patch.object(C.H, "evaluate", short), self.assertRaises(C.Refused) as cm:
+            self._run(["lr"])
+        self.assertIn("harness scored", str(cm.exception))
+        self.assertEqual(seen[0], False)
+        self.assertFalse(out.exists())
+
+    def test_index_per_invocation_never_overwritten(self):
+        self._run(["lr"], seed=0)
+        first = (self.root / "out" / "classical-lr-seed0.json").read_bytes()
+        self._run(["lr"], seed=1)
+        self.assertEqual((self.root / "out" / "classical-lr-seed0.json").read_bytes(), first)
+        self.assertEqual(json.loads((self.root / "out" / "classical-lr-seed1.json").read_text())["seed"], 1)
+
+    def _p_and_orient(self, index):
+        out = {}
+        for r in index["runs"]:
+            ps = read_lines(Path(r["dir"]) / "predictions.jsonl")
+            out[r["technique"]] = [(p["item_id"], p["p_causal"], p.get("orientation")) for p in ps]
+        return out
+
+    def _check_seed_invariant(self, models):
+        a, b = self._run(models, out="s0", seed=0), self._run(models, out="s1", seed=1)
+        self.assertEqual(self._p_and_orient(a), self._p_and_orient(b))  # seed replicates are identical copies
+        m = json.loads((Path(a["runs"][0]["dir"]) / "manifest.json").read_text())
+        self.assertEqual(m["config"]["seed_dependence"], C.SEED_DEPENDENCE)
+        self.assertTrue(C.SEED_DEPENDENCE.startswith("none"))
+
+    def test_seed_invariant(self):
+        self._check_seed_invariant(["lr"])
+
+    @unittest.skipUnless(HAVE_LGBM, SKIP_MSG)
+    def test_seed_invariant_lgbm(self):
+        self._check_seed_invariant(["lgbm"])
+
+    def test_score_saved_refuses_platt_run(self):
+        index = self._run(["lr"], exploratory_platt=True)
+        rd = next(r["dir"] for r in index["runs"] if r["technique"] == C.TECH_PLATT)
+        with self.assertRaises(C.Refused) as cm:
+            C.score_saved(rd, read_lines(self.val))
+        self.assertIn("exploratory", str(cm.exception))
+
+    def test_write_failure_into_existing_out_keeps_only_foreign_files(self):
+        out = self.root / "out"
+        out.mkdir()
+        (out / "keep.txt").write_text("not ours")
+        orig = C.run_harness
+        n = []
+
+        def flaky(*a, **k):
+            n.append(1)
+            if len(n) == 2:
+                raise C.Refused("injected")
+            return orig(*a, **k)
+        with mock.patch.object(C, "run_harness", flaky), self.assertRaises(C.Refused):
+            self._run(["lr"])
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["keep.txt"])
+
+    def test_existing_index_refused(self):
+        out = self.root / "out"
+        out.mkdir()
+        (out / "classical-lr-seed0.json").write_text("{}")
+        with self.assertRaises(C.Refused):
+            self._run(["lr"])
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["classical-lr-seed0.json"])
+
+    def test_write_failure_leaves_nothing(self):
+        orig = C.run_harness
+        n = []
+
+        def flaky(*a, **k):
+            n.append(1)
+            if len(n) == 2:
+                raise C.Refused("injected")
+            return orig(*a, **k)
+        with mock.patch.object(C, "run_harness", flaky), self.assertRaises(C.Refused):
+            self._run(["lr"])
+        self.assertFalse((self.root / "out").exists())
+
+
+class Refusals(ToySplit):
+    def _copy(self, rel: str, src: str, edit=None) -> str:
+        recs = read_lines(src)
+        if edit:
+            edit(recs)
+        return write_jsonl(self.root / rel, recs)
+
+    def _refused(self, train=None, val=None, models=("lr",), **kw):
+        out = self.root / "out-refused"
+        with self.assertRaises(C.Refused) as cm:
+            C.run(train or self.train, val or self.val, str(out), models=models, **kw)
+        self.assertFalse(out.exists(), "a refused run must not write output")
+        return str(cm.exception)
+
+    def test_test_file_refused(self):
+        self.assertIn("test", self._refused(val=self._copy("split/tier1/test.jsonl", self.val)))
+
+    def test_test_directory_refused(self):
+        self._refused(val=self._copy("test/tier1/val.jsonl", self.val))
+
+    def test_real_path_refused(self):
+        self._refused(val=self._copy("realset/tier1/val.jsonl", self.val))
+
+    def test_tier0_file_refused(self):
+        self.assertIn("tier-0 file", self._refused(train=self._copy("s2/tier0/train.jsonl", self.train)))
+
+    def test_swapped_roles_refused(self):
+        tr = self._copy("s3/tier1/val.jsonl", self.train)
+        va = self._copy("s3/tier1/train.jsonl", self.val)
+        self.assertIn("swapped", self._refused(train=tr, val=va))
+
+    def test_heldout_family_refused(self):
+        def edit(rs):
+            rs[3]["family"] = "twin"
+        self._refused(val=self._copy("v2/tier1/val.jsonl", self.val, edit))
+
+    def test_real_record_refused(self):
+        def edit(rs):  # a real-set session-id scenario; caught by the harness's is_real_record only
+            rs[0]["scenario"] = "s01-abc"
+            rs[0]["id"] = "s01-abc/" + rs[0]["candidate_id"]
+        self.assertIn("real-set record", self._refused(val=self._copy("v3/tier1/val.jsonl", self.val, edit)))
+
+    def test_tier0_settled_record_refused(self):
+        settled = [r for r in _templates("tier0") if r["tier0"].get("settled")]
+        self.assertTrue(settled)
+
+        def edit(rs):  # a settled record with a non-composition label: only the tier-0 rule refuses it
+            r = copy.deepcopy(settled[0])
+            r["label"] = "causal"
+            r["scenario"] = "toy-tr00"
+            r["id"] = "toy-tr00/" + r["candidate_id"]
+            rs.append(r)
+        self.assertIn("tier 0", self._refused(train=self._copy("t1/tier1/train.jsonl", self.train, edit)))
+
+    def test_composition_record_refused(self):
+        def edit(rs):
+            d = next(r for r in rs if not r["undirected"])
+            d["label"] = "composition"
+        self.assertIn("composition", self._refused(train=self._copy("t2/tier1/train.jsonl", self.train, edit)))
+
+    def test_tier2_record_refused(self):
+        def edit(rs):
+            rs[0]["tier"] = 2
+        self.assertIn("not a tier-1", self._refused(train=self._copy("t3/tier1/train.jsonl", self.train, edit)))
+
+    def test_explain_record_refused(self):
+        def edit(rs):
+            rs[0]["task"] = "explain"
+        self.assertIn("not a tier-1", self._refused(train=self._copy("t4/tier1/train.jsonl", self.train, edit)))
+
+    def test_scenario_overlap_refused(self):
+        self.assertIn("share scenario", self._refused(val=self._copy("v4/tier1/val.jsonl", self.train)))
+
+    def test_too_few_train_scenarios_refused(self):
+        tr, _ = toy_split(self.root / "few", n_train_scen=4)
+        self.assertIn("scenario-grouped CV", self._refused(train=tr))
+
+    def test_degenerate_calibration_fold_exits_2_without_output(self):
+        def edit(rs):  # val folds: toy-va00, toy-va02 -> fold 0; make fold 0 all negative
+            for r in rs:
+                if r["scenario"] in ("toy-va00", "toy-va02"):
+                    r["label"] = "spurious"
+                    if r["undirected"]:
+                        r["label_reverse"] = "spurious"
+        va = self._copy("v5/tier1/val.jsonl", self.val, edit)
+        out = self.root / "out-cal"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = C.main(["--train", self.train, "--val", va, "--out", str(out), "--models", "lr"])
+        self.assertEqual(rc, 2)
+        self.assertIn("single class", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertFalse(out.exists())
+
+    def test_tracking_error_refused_without_output(self):
+        with tempfile.TemporaryDirectory() as not_git:
+            msg = self._refused(repo_dir=not_git)
+        self.assertIn("TrackingError", msg)
+
+    def test_lightgbm_not_installed_refused(self):
+        with mock.patch.dict(sys.modules, {"lightgbm": None}):  # import lightgbm -> ImportError
+            msg = self._refused(models=("lr", "lgbm"))
+        self.assertIn("not installed", msg)
+        with mock.patch.dict(sys.modules, {"lightgbm": None}):
+            with self.assertRaises(C.LightGBMUnavailable) as cm:
+                C.import_lightgbm()
+        self.assertEqual(cm.exception.reason, "lightgbm not installed")
+
+    def test_lightgbm_libomp_missing_refused(self):
+        import builtins
+        real_import = builtins.__import__
+
+        def fake(name, *a, **k):
+            if name == "lightgbm":
+                raise OSError("dlopen(lib_lightgbm.dylib): Library not loaded: @rpath/libomp.dylib")
+            return real_import(name, *a, **k)
+        with mock.patch.dict(sys.modules), mock.patch("builtins.__import__", fake):
+            sys.modules.pop("lightgbm", None)
+            with self.assertRaises(C.LightGBMUnavailable) as cm:
+                C.import_lightgbm()
+            msg = self._refused(models=("lgbm",))
+        self.assertEqual(cm.exception.reason, "libomp missing")
+        self.assertIn("libomp", msg)
+
+    def test_cli_refusal_exit_code(self):
+        bad = self._copy("split/tier1/test.jsonl", self.val)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(C.main(["--train", self.train, "--val", bad, "--out", str(self.root / "o"),
+                                     "--models", "lr"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
