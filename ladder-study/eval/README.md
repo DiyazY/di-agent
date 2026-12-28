@@ -174,7 +174,7 @@ runs, after training:
 ```sh
 python ladder-study/eval/calibrate.py --val <split>/tier1/val.jsonl \
     --run results/stage1/classical/lr-evidence-raw-seed0 --run results/stage1/prompting/<run> ... \
-    [--runs-file runs.txt] --out results/stage1/calibration
+    [--runs-file runs.txt] --out results/stage1/calibration --results results/stage1/calibrated.json
 ```
 
 - **Inputs, bound by content.** Each run directory holds `predictions.jsonl`, `manifest.json` and `summary.json`.
@@ -185,10 +185,14 @@ python ladder-study/eval/calibrate.py --val <split>/tier1/val.jsonl \
   so a run directory copied from CSC binds. Every prediction is tier 1 with the manifest's model, technique and seed,
   one per val item. Val records pass `train/classical.py`'s guards (training families, no real records, not tier-0
   settled, not composition, tier-1 review). A test, held-out or real path is refused before it is opened.
-- **Raw runs only.** A technique naming `temperature`, `platt` or `calibrat`, or a `config.calibration` that does not
-  start with `none`, is refused: give `classical-raw`, not `classical-temperature`, so nothing is scaled twice.
-- **Per run** (one row per run; seeds are not pooled): raw P(causal) as the harness forms it, with an item below
-  `MIN_OPTION_MASS` (or undefined) at 0.5 (plan); `crossfit_temperature` → T₀, T₁ and q; `T_all = fit_temperature`.
+- **Raw runs only.** A technique naming `temperature`, `platt` or `calibrat`, a `config.calibration` that does not
+  start with `none`, or a manifest without `config.calibration` is refused: a raw run says so explicitly
+  (`classical-raw`: `{"method": "none (raw model probabilities)", ...}`; `train/prompting.py`: `"none: raw letter
+  probabilities; ..."`). Give `classical-raw`, not `classical-temperature`, so nothing is scaled twice.
+- **Per run** (one row per run; seeds are not pooled): the harness scores the source predictions in memory and its
+  rows' `p_causal` (an item below `MIN_OPTION_MASS`, or undefined, at 0.5: the plan's rule, `harness.scored_p_causal`)
+  and `y_true` are calibrated, so the before-Brier is the source summary's Brier (bit for bit with predictions in
+  val order, as the runners write them); `crossfit_temperature` → T₀, T₁ and q; `T_all = fit_temperature`.
   Before (p) and after (q): Brier, ECE (15 equal-mass bins) and `ece_bias_corrected` (scenario clusters, 2000
   resamples, seed 0). Items are taken in val-file order, the order `train/classical.py` fits in, so for a classical
   raw run T₀, T₁ and `T_all` equal the ones it recorded bit for bit (tested).
@@ -199,14 +203,16 @@ python ladder-study/eval/calibrate.py --val <split>/tier1/val.jsonl \
   `p_causal' = q`. s = 0 is left as is. Low-mass items get q = 0.5 and are still scored wrong. Each has a harness
   `summary.json` (val only) bound with `track.bind_summary` to its own manifest (source manifest id and sha256,
   temperatures, folds, metrics).
-- **`calibrated.json`**: one row per run (model_id, technique, seed, source manifest id + sha256, predictions sha256,
+- **`calibrated.json`** (`--results`, default `<out>/calibrated.json`; the plan's file is
+  `results/stage1/calibrated.json`; an existing file is refused): one row per run (model_id, technique, seed, source manifest id + sha256, predictions sha256,
   T₀, T₁, `T_all`, folds, n, `n_below_min_mass`, before, after). It and the calibrated predictions are byte-identical
   across invocations on the same inputs.
 - **Test and real predictions are never read here.** P-07 calls `apply_T_all(records, T_all)` inside its analysis run:
   raw P(causal) (low mass → 0.5), `apply_temperature(·, T_all)`, the same mapping back.
 - **All or nothing**: everything is computed before `--out` is created; an existing `--out`, a run listed twice
-  (same directory, run id, or model/technique/seed), or a degenerate calibration fold is refused with exit 2 and
-  nothing written; a failure while writing removes `--out`.
+  or `--results`, a run listed twice (same directory, run id, or model/technique/seed), or a degenerate calibration
+  fold (the message names the run) is refused with exit 2 and nothing written; a failure while writing removes
+  `--out`.
 
 ## Record schemas
 

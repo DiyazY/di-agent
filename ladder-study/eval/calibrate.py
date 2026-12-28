@@ -2,7 +2,7 @@
 
     python ladder-study/eval/calibrate.py --val <split>/tier1/val.jsonl \
         --run <results/stage1/classical/lr-evidence-raw-seed0> --run <results/stage1/prompting/...> ... \
-        [--runs-file runs.txt] --out <results/stage1/calibration>
+        [--runs-file runs.txt] --out <results/stage1/calibration> [--results results/stage1/calibrated.json]
 
 Plan text (``small-models-review-ladder-plan.md``, frozen):
 
@@ -34,22 +34,27 @@ What it does
 * **Already-calibrated runs are refused**, so nothing is scaled twice: a technique naming ``temperature``,
   ``platt`` or ``calibrat`` (``classical-temperature``, ``classical-platt-exploratory``, this script's own
   ``*-temperature`` outputs), or a manifest whose ``config.calibration`` (a string, or a dict's ``method``) does not
-  start with ``none``. A manifest without ``config.calibration`` is taken as raw. For the classical arms P-06 takes
+  start with ``none``. ``config.calibration`` is required: a raw run says so explicitly (``classical-raw``: a dict
+  whose ``method`` is ``none (raw model probabilities)``; ``train/prompting.py``: ``none: raw letter
+  probabilities; ...``); a manifest without it is refused. For the classical arms P-06 takes
   the ``classical-raw`` run.
 * **Val records** pass the guards ``train/classical.py`` applies, through the same predicates: the pilot's
   ``common.check_record`` (training families only, no ``source: real``), ``harness.is_real_record``, not settled by
   tier 0 (``harness._tier0``), not composition (``metrics.candidate_label``), a tier-1 review record (no ``tier``
   other than 1, no ``task`` other than ``review``).
-* **Per run (one row per run; several seeds of one model are calibrated separately, never pooled).** Raw P(causal)
-  is formed exactly as the harness does (``harness._prob``): ``p_causal`` for a classical record, otherwise
-  P(confirm)/(P(confirm)+P(reject)) with the option-mass bookkeeping. An item whose option mass is below
-  ``MIN_OPTION_MASS`` (or whose P(causal) is undefined) enters calibration at 0.5, as the plan says; the count is
-  reported (``n_below_min_mass``, ``n_undefined``). It contributes the constant log 2 to the temperature's log-loss,
-  so it never moves a temperature, and rescaling 0.5 gives 0.5. Truth y = the candidate is causal (the harness's
-  ``y_true``). Then ``crossfit_temperature(p, y, scenario)`` gives T_0, T_1 and the cross-fitted q, and
-  ``T_all = fit_temperature(p, y)``. Before (p) and after (q): Brier, ECE (15 equal-mass bins) and
-  ``ece_bias_corrected`` (scenario clusters, ``ECE_N_BOOT`` resamples, seed ``ECE_SEED``), with n, n_positive and
-  the fold sizes. A degenerate fold (one class, all p = 0.5, optimum at a bound) refuses the whole invocation.
+* **Per run (one row per run; several seeds of one model are calibrated separately, never pooled).** The harness
+  scores the source predictions in memory (``harness.evaluate`` on the val dataset) and its rows' ``p_causal`` and
+  ``y_true`` are calibrated: P(causal) is ``p_causal`` for a classical record, otherwise
+  P(confirm)/(P(confirm)+P(reject)) with the option-mass bookkeeping, and an item whose option mass is below
+  ``MIN_OPTION_MASS`` (or whose P(causal) is undefined) is scored at 0.5, the plan's rule
+  (``harness.scored_p_causal``); the counts are reported (``n_below_min_mass``, ``n_undefined``). So the
+  before-Brier is the harness summary's Brier (bit for bit when the prediction file is in val order, as the runners
+  write it). Such an item contributes the constant log 2 to the temperature's log-loss, so it never moves a
+  temperature, and rescaling 0.5 gives 0.5. Then ``crossfit_temperature(p, y, scenario)`` gives T_0, T_1 and the
+  cross-fitted q, and ``T_all = fit_temperature(p, y)``. Before (p) and after (q): Brier, ECE (15 equal-mass bins)
+  and ``ece_bias_corrected`` (scenario clusters, ``ECE_N_BOOT`` resamples, seed ``ECE_SEED``), with n, n_positive
+  and the fold sizes. A degenerate fold (one class, all p = 0.5, optimum at a bound) refuses the whole invocation
+  (house style); the message names the run (run id and directory).
 * **Calibrated val predictions** (per run, ``<out>/<source run_id>-calibrated/``): the source records with q mapped
   back (``map_q``) and ``technique`` = source technique + ``-temperature``; everything else (``p_defer``,
   ``option_mass``, ``orientation_mass``, ``orientation``, ids, seed) is kept. The mapping, for an item with
@@ -69,7 +74,9 @@ What it does
   manifest (datasets: the val file; config: the source run's manifest id and sha256, its predictions sha256, the
   temperatures, the folds, the before/after metrics, the mapping) with ``track.bind_summary``. In phase 1 the
   in-memory harness evaluation must give P(causal) = q per item and a Brier equal to the after-Brier.
-* **``calibrated.json``** (``<out>/calibrated.json``, the ``results/stage1/calibrated.json`` shape): the val file
+* **``calibrated.json``** (``--results``, default ``<out>/calibrated.json``; the plan's file is
+  ``results/stage1/calibrated.json``, so pass ``--results results/stage1/calibrated.json``; an existing file is
+  refused): the val file
   and its sha256, the ECE settings, and one row per run, sorted by (model_id, technique, seed): model_id,
   technique, seed, source (run directory as given, manifest run_id, manifest sha256, predictions sha256, git
   commit), T_0, T_1, T_all (for P-07), folds, n, n_positive, n_below_min_mass, n_undefined, before, after, and the
@@ -214,9 +221,10 @@ def already_scaled(manifest: dict) -> Optional[str]:
     for mark in SCALED_MARKERS:
         if mark in tech.lower():
             return f"technique {tech!r} names {mark!r}"
-    cal = (manifest.get("config") or {}).get("calibration")
-    if cal is None:
-        return None
+    config = manifest.get("config") or {}
+    if "calibration" not in config:
+        return "config.calibration is missing (a raw run must say so explicitly, e.g. 'none: ...')"
+    cal = config["calibration"]
     method = cal.get("method") if isinstance(cal, dict) else cal
     if not isinstance(method, str) or not method.strip().lower().startswith("none"):
         return f"config.calibration says {method!r}"
@@ -254,7 +262,7 @@ def load_run(run_dir: str, val_sha: str, val_ids: set) -> dict:
         raise Refused(f"{mf}: datasets include test, held-out or real paths {bad}")
     why = already_scaled(manifest)
     if why:
-        raise Refused(f"{mf}: already calibrated ({why}); give the raw run so nothing is scaled twice")
+        raise Refused(f"{mf}: not a raw run ({why}); give the raw run so nothing is scaled twice")
     ds_shas = {row["sha256"] for row in manifest["datasets"]}
     if val_sha not in ds_shas:
         raise Refused(f"{mf}: the model was scored on a different val file (the given val file's sha256 "
@@ -303,9 +311,10 @@ def load_run(run_dir: str, val_sha: str, val_ids: set) -> dict:
 # --- P(causal), the mapping, T_all ----------------------------------------------------
 
 def raw_prob(pred: dict, undirected: bool) -> tuple[float, M.CausalProb]:
-    """(P(causal) as calibration takes it, the harness's CausalProb). Below MinOptionMass or undefined -> 0.5."""
+    """(P(causal) as the harness scores it, the harness's CausalProb): ``harness.scored_p_causal``, i.e. below
+    MinOptionMass or undefined -> 0.5 (the plan's rule)."""
     prob = H._prob(pred, undirected)
-    return (prob.p_causal if prob.valid else 0.5), prob
+    return H.scored_p_causal(prob), prob
 
 
 def map_q(pred: dict, q: float) -> dict:
@@ -350,29 +359,37 @@ def metric_block(p: Sequence[float], y: Sequence[int], scenario: Sequence[str]) 
                                    "seed": ECE_SEED, "cluster": "scenario"}}
 
 
-def calibrate_run(run: dict, val_by_id: dict) -> dict:
-    """Items in val-file order (``val_by_id`` keeps it): the order train/classical.py fits in, so the optimiser
-    sums in the same order and the temperatures agree to the last bit, whatever the prediction file's order."""
+def calibrate_run(run: dict, val_by_id: dict, ds: dict) -> dict:
+    """The harness scores the source predictions in memory (``H.evaluate`` against the val dataset ``ds``); its
+    rows' ``p_causal`` (below MinOptionMass or undefined -> 0.5, ``harness.scored_p_causal``) and ``y_true`` are
+    what is calibrated, so the before-Brier is the harness summary's Brier. Items in val-file order (``val_by_id``
+    keeps it): the order train/classical.py fits in, so the optimiser sums in the same order and the temperatures
+    agree to the last bit, whatever the prediction file's order (the runners write val order, and then the
+    before-Brier equals the source summary's bit for bit)."""
+    run_id = run["manifest"]["run_id"]
+    try:
+        _, rows = H.evaluate(ds, run["preds"])
+    except (H.DataError, H.HeldOutError, ValueError) as e:
+        raise Refused(f"run {run_id} ({run['dir']}): the harness refused its predictions: {e}") from e
     order = {k: i for i, k in enumerate(val_by_id)}
+    by_item = {str(r["item_id"]): r for r in rows}
     preds = sorted(run["preds"], key=lambda p: order[str(p["item_id"])])
+    if set(by_item) != {str(p["item_id"]) for p in preds}:
+        raise Refused(f"run {run_id} ({run['dir']}): the harness did not score every prediction")
+    rows = [by_item[str(p["item_id"])] for p in preds]
+    if any(r.get("kind") != "tier1" for r in rows):
+        raise Refused(f"run {run_id} ({run['dir']}): the harness did not score every prediction as tier 1")
     recs = [val_by_id[str(p["item_id"])] for p in preds]
-    p, n_low, n_undef = [], 0, 0
-    for pr, rec in zip(preds, recs):
-        try:
-            pc, prob = raw_prob(pr, bool(rec["undirected"]))
-        except (H.DataError, ValueError) as e:
-            raise Refused(f"{run['dir']}: prediction {pr.get('item_id')!r}: {e}") from e
-        p.append(pc)
-        n_low += prob.low_mass
-        n_undef += not prob.defined
-    y = [int(M.candidate_label(r["label"], r.get("label_reverse"), bool(r["undirected"])) == M.CAUSAL)
-         for r in recs]
+    p = [float(r["p_causal"]) for r in rows]
+    y = [int(r["y_true"]) for r in rows]
+    n_low = sum(bool(r["low_mass"]) for r in rows)
+    n_undef = sum(not r["defined"] for r in rows)
     scen = [str(r["scenario"]) for r in recs]
     try:
         cf = M.crossfit_temperature(p, y, scen)
         t_all = M.fit_temperature(p, y)
     except ValueError as e:
-        raise Refused(f"{run['dir']}: calibration refused: {e}") from e
+        raise Refused(f"run {run_id} ({run['dir']}): calibration refused: {e}") from e
     folds = M.scenario_folds(scen)
     return {"preds": preds, "p": p, "q": [float(x) for x in cf.q], "y": y, "scenario": scen,
             "T_0": cf.temperatures[0], "T_1": cf.temperatures[1], "T_all": t_all,
@@ -423,22 +440,27 @@ def read_runs_file(path: str) -> list[str]:
 
 
 def run(run_dirs: Sequence[str], val_path: str, out_dir: str,
-        repo_dir: str | os.PathLike = STUDY.parent) -> dict:
+        repo_dir: str | os.PathLike = STUDY.parent, results: Optional[str] = None) -> dict:
     try:
-        return _run(list(run_dirs), val_path, out_dir, repo_dir)
+        return _run(list(run_dirs), val_path, out_dir, repo_dir, results)
     except Refused:
         raise
     except (ValueError, T.TrackingError, H.DataError, H.HeldOutError) as e:
         raise Refused(f"{type(e).__name__}: {e}") from e
 
 
-def _run(run_dirs, val_path, out_dir, repo_dir) -> dict:
+def _run(run_dirs, val_path, out_dir, repo_dir, results) -> dict:
     t_start = time.perf_counter()
     if not run_dirs:
         raise Refused("no run directories given")
     out = Path(out_dir)
     if out.exists():
         raise Refused(f"{out} exists; choose another --out")
+    res = Path(results) if results is not None else out / "calibrated.json"
+    if res.exists() or res.is_symlink():
+        raise Refused(f"{res} exists; choose another --results")
+    if res.resolve().parent == res.resolve() or res.resolve() == out.resolve():
+        raise Refused(f"--results {res} is not a file path")
     resolved = [str(Path(d).resolve()) for d in run_dirs]
     if len(set(resolved)) != len(resolved):
         raise Refused("a run directory is listed twice")
@@ -460,7 +482,7 @@ def _run(run_dirs, val_path, out_dir, repo_dir) -> dict:
         started = _now()
         t0 = time.perf_counter()
         m = r["manifest"]
-        cal = calibrate_run(r, val_by_id)
+        cal = calibrate_run(r, val_by_id, ds)
         mapped = [map_q(pr, q) for pr, q in zip(cal["preds"], cal["q"])]
         run_id = f"{m['run_id']}{RUN_SUFFIX}"
         check_mapped(cal, mapped, ds, run_id)
@@ -521,10 +543,16 @@ def _run(run_dirs, val_path, out_dir, repo_dir) -> dict:
             T.bind_summary(man, summary, pf)
             man["harness_summary"] = {"path": str(sf.resolve()), "sha256": _sha256(sf.read_bytes())}
             T.write_manifest(rd / "manifest.json", man)
-        fd, tmp = tempfile.mkstemp(prefix=".calibrated-", dir=out)
-        with os.fdopen(fd, "wb") as f:
-            f.write(table_bytes)
-        os.replace(tmp, out / "calibrated.json")
+        res.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".calibrated-", dir=res.parent)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(table_bytes)
+            if res.exists():
+                raise Refused(f"{res} appeared while writing; nothing kept")
+            os.replace(tmp, res)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
     except BaseException as e:
         shutil.rmtree(out, ignore_errors=True)
         if isinstance(e, (ValueError, T.TrackingError, OSError)):
@@ -540,10 +568,12 @@ def main(argv=None) -> int:
     ap.add_argument("--run", action="append", default=[], help="a tier-1 run directory (repeatable)")
     ap.add_argument("--runs-file", help="a text file of run directories, one per line")
     ap.add_argument("--out", required=True, help="output directory (must not exist)")
+    ap.add_argument("--results", help="calibrated.json path (default <out>/calibrated.json; the plan's file is "
+                                      "results/stage1/calibrated.json); must not exist")
     a = ap.parse_args(argv)
     try:
         dirs = list(a.run) + (read_runs_file(a.runs_file) if a.runs_file else [])
-        table = run(dirs, a.val, a.out)
+        table = run(dirs, a.val, a.out, results=a.results)
     except Refused as e:
         print(f"calibrate: {e}", file=sys.stderr)
         return 2

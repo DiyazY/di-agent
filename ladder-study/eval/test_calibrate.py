@@ -229,6 +229,39 @@ class Calibration(Base):
         self.assertEqual(row["before"]["brier"], M.brier(p, y))
         self.assertEqual(row["after"]["brier"], M.brier(cf.q, y))
 
+    def test_before_brier_equals_harness_summary(self):
+        rd = self.llm_run()
+        (row,) = self.calibrate([rd])["rows"]
+        t1 = json.loads((Path(rd) / "summary.json").read_text())["groups"][0]["tier1"]
+        self.assertEqual(row["before"]["brier"], t1["brier"])
+        self.assertEqual(row["before"]["ece_15_equal_mass"], t1["ece_15_equal_mass"])
+        self.assertEqual(row["n_below_min_mass"], t1["n_low_option_mass"])
+
+    def test_before_brier_matches_summary_in_any_file_order(self):
+        rd = self.llm_run()
+        forge(rd, edit_preds=lambda ps: list(reversed(ps)))
+        assert H.main(["--dataset", self.val, "--predictions", str(Path(rd) / "predictions.jsonl"), "--out",
+                       str(self.root / "s.json")]) == 0
+        t1 = json.loads((self.root / "s.json").read_text())["groups"][0]["tier1"]
+        (row,) = self.calibrate([rd])["rows"]
+        self.assertAlmostEqual(row["before"]["brier"], t1["brier"], delta=1e-15)
+
+    def test_results_path(self):
+        rd = self.llm_run()
+        res = self.root / "results" / "stage1" / "calibrated.json"
+        table = CAL.run([rd], self.val, str(self.root / "cal"), results=str(res))
+        self.assertEqual(json.loads(res.read_text())["rows"], table["rows"])
+        self.assertFalse((self.root / "cal" / "calibrated.json").exists())
+        self.assertEqual(sorted(p.name for p in res.parent.iterdir()), ["calibrated.json"])
+
+    def test_results_cli_flag(self):
+        rd = self.llm_run()
+        res = self.root / "r" / "calibrated.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(CAL.main(["--val", self.val, "--run", rd, "--out", str(self.root / "c"),
+                                       "--results", str(res)]), 0)
+        self.assertTrue(res.is_file())
+
     def test_min_option_mass_items_stay_half(self):
         rd = self.llm_run()
         table = self.calibrate([rd])
@@ -287,7 +320,7 @@ class Calibration(Base):
     def test_calibrated_output_cannot_be_calibrated_again(self):
         table = self.calibrate([self.llm_run()])
         cdir = str(self.root / "cal" / table["rows"][0]["calibrated"]["dir"])
-        self.refused([cdir], out="cal2", contains="already calibrated")
+        self.refused([cdir], out="cal2", contains="not a raw run")
 
     def test_deterministic(self):
         rd = self.llm_run()
@@ -524,8 +557,11 @@ class Guards(Base):
         self.refused([self.llm_run(calibration={"method": "metrics.crossfit_temperature on val"})],
                      contains="config.calibration says")
 
-    def test_missing_calibration_field_is_raw(self):
-        (row,) = self.calibrate([self.llm_run(calibration=None)])["rows"]
+    def test_missing_calibration_field_refused(self):
+        self.refused([self.llm_run(calibration=None)], contains="config.calibration is missing")
+
+    def test_classical_dict_calibration_none_is_raw(self):
+        (row,) = self.calibrate([self.llm_run(calibration={"method": "none (raw model probabilities)"})])["rows"]
         self.assertGreater(row["T_all"], 1.0)
 
     def test_tier2_prediction_refused(self):
@@ -568,6 +604,24 @@ class Guards(Base):
         self.assertIn("exists", str(cm.exception))
         self.assertEqual([p.name for p in (self.root / "cal").iterdir()], ["keep.txt"])
 
+    def test_existing_results_refused(self):
+        rd = self.llm_run()
+        res = self.root / "results" / "calibrated.json"
+        res.parent.mkdir()
+        res.write_text("keep")
+        with self.assertRaises(CAL.Refused) as cm:
+            CAL.run([rd], self.val, str(self.root / "cal"), results=str(res))
+        self.assertIn("choose another --results", str(cm.exception))
+        self.assertEqual(res.read_text(), "keep")
+        self.assertFalse((self.root / "cal").exists())
+
+    def test_results_failure_leaves_nothing(self):
+        rd = self.llm_run()
+        res = self.root / "results" / "calibrated.json"
+        with mock.patch.object(CAL.os, "replace", side_effect=OSError("disk full")):
+            self.refused([rd], contains="nothing kept")
+        self.assertFalse(res.exists())
+
     def test_no_runs_refused(self):
         self.refused([], contains="no run directories")
 
@@ -591,6 +645,7 @@ class Guards(Base):
     def test_degenerate_fold_refused(self):
         preds = [llm_pred(r, 0.5, "flat", "prompting-zeroshot", 0) for r in self.recs]
         rd = make_run(self.root, "flat", self.val, preds)
+        self.refused([rd], contains="run flat (")
         self.refused([rd], contains="calibration refused")
 
     def test_one_bad_run_refuses_all(self):
@@ -613,8 +668,8 @@ class Guards(Base):
         rd = self.llm_run()
         real = CAL.calibrate_run
 
-        def shifted(run, val_by_id):
-            cal = real(run, val_by_id)
+        def shifted(run, val_by_id, ds):
+            cal = real(run, val_by_id, ds)
             cal["after"] = dict(cal["after"], brier=cal["after"]["brier"] + 1e-6)
             return cal
         with mock.patch.object(CAL, "calibrate_run", shifted):
@@ -624,11 +679,40 @@ class Guards(Base):
         rd = self.llm_run()
         real = H.evaluate
 
-        def short(ds, preds, *a, **k):
-            summary, items = real(ds, preds[:-1], *a, **k)
-            return summary, items
+        def short(ds, preds, *a, **k):  # short only on the calibrated (mapped) predictions
+            if preds[0]["technique"].endswith("-temperature"):
+                preds = preds[:-1]
+            return real(ds, preds, *a, **k)
         with mock.patch.object(H, "evaluate", short):
             self.refused([rd], contains="expected 120")
+
+    def test_harness_source_rows_checked(self):
+        rd = self.llm_run()
+        real = H.evaluate
+
+        def short(ds, preds, *a, **k):  # short only on the source predictions
+            if not preds[0]["technique"].endswith("-temperature"):
+                preds = preds[:-1]
+            return real(ds, preds, *a, **k)
+        with mock.patch.object(H, "evaluate", short):
+            self.refused([rd], contains="did not score every prediction")
+
+    def test_harness_source_kind_checked(self):
+        rd = self.llm_run()
+        real = H.evaluate
+
+        def ladder(ds, preds, *a, **k):
+            summary, items = real(ds, preds, *a, **k)
+            if not preds[0]["technique"].endswith("-temperature"):
+                items[0] = dict(items[0], kind="ladder")
+            return summary, items
+        with mock.patch.object(H, "evaluate", ladder):
+            self.refused([rd], contains="as tier 1")
+
+    def test_harness_refusal_of_source_names_run(self):
+        rd = self.llm_run()
+        forge(rd, edit_preds=lambda ps: ps[0].update(p_confirm=-1.0))
+        self.refused([rd], contains="run llm-a (")
 
     def test_val_changed_while_read_refused(self):
         rd = self.llm_run()
@@ -704,7 +788,7 @@ class ClassicalConsistency(unittest.TestCase):
     def test_classical_temperature_run_refused(self):
         with self.assertRaises(CAL.Refused) as cm:
             CAL.run([self.runs[C_MOD.TECH_TEMP]["dir"]], self.val, str(self.root / "cal"))
-        self.assertIn("already calibrated", str(cm.exception))
+        self.assertIn("not a raw run", str(cm.exception))
         self.assertFalse((self.root / "cal").exists())
 
 
