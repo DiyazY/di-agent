@@ -412,7 +412,10 @@ def review_task(rec: dict) -> dict:
                 gate_require=_prop_require(rec["from"], rec["to"]))
 
 
-def explain_tasks(snap: dict, anchor: dict, seed: int) -> list:
+def explain_tasks(snap: dict, anchor: dict, seed: int, anchor_fields: tuple = ANCHOR_FIELDS) -> list:
+    """The Explain questions of one review moment, anchored to ``anchor``, whose
+    ``anchor_fields`` (those present) each question copies. ``realset/tier2_real.py``
+    passes a longer tuple for a real anchor's cluster keys."""
     out = []
     for name, fn in TEMPLATES.items():
         q = fn(snap, anchor, seed)
@@ -421,7 +424,7 @@ def explain_tasks(snap: dict, anchor: dict, seed: int) -> list:
         q["template"] = name
         if _answer_in_question(q):
             raise TaskError(f"{anchor['snapshot_id']}/{name}: the question gives its answer away: {q['question']}")
-        task = {k: anchor[k] for k in ANCHOR_FIELDS if k in anchor}
+        task = {k: anchor[k] for k in anchor_fields if k in anchor}
         task.update(id=f"{anchor['snapshot_id']}/explain/{name}", anchor_id=anchor["id"], tier=2, task="explain",
                     registry=q["registry"], template=name, question=q["question"], answer_type=q["answer_type"],
                     explain_truth=q["truth"], explain_tolerance=q["tolerance"], gate_require=q["require"])

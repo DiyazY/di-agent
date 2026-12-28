@@ -16,7 +16,8 @@ runs on the node while they are collected.
 | `collect.sh` | `preflight`, `run` (one session, on the node), `validate`, `export` (label and assemble), `export-args` (dry run: what `export` passes to `labelgen export-live`), `stage-list` (node files and SHA-256 hashes) |
 | `validate.py` | the session-validity gate (stdlib only; runs on the node at teardown); `--journal-files` lists the journal generations export passes on |
 | `agent-realset.yaml` | the agent's spec for collection: rules, the abstaining capture backend as tier 1 (no model), relief off |
-| `test_realset.py` | unit tests |
+| `tier2_real.py` | the real tier-2 task builder (D-20): one task file from the frozen `candidates.jsonl` and snapshots, run inside the freeze (*Freeze procedure*, step 2) |
+| `test_realset.py`, `test_tier2_real.py` | unit tests (`test_tier2_real.py` on synthetic real-shaped fixtures only) |
 
 ```sh
 ladder-study/.venv/bin/python -m unittest discover ladder-study/realset
@@ -189,24 +190,37 @@ exact map (with explanations) at the review's cycle, for tier-2 replay.
    cd ladder-study/data/real
    shasum -a 256 candidates.jsonl
    find snapshots -type f -name '*.json' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256   # snapshot set
-   shasum -a 256 <real tier-2 task file>   # D-20; TBD: the builder does not exist yet (see below)
    ```
 
-   **The real tier-2 task file (D-20) — builder TBD.** No tool builds it yet:
-   `gen/tier2_tasks.py` refuses real data (`gen/split.py` rejects any path component
-   starting with `real` and any record with `source: real`), reads `tier1/`, not
-   `candidates.jsonl`, and writes a train/val/test split. Before the freeze (A-12) a builder
-   must produce **one** real tier-2 task file from the frozen `candidates.jsonl` and
-   snapshots. That builder and the harness check against the pin are delivered by P-07.
-   Until then `<real tier-2 task file>` and its command are placeholders.
+   then build the real tier-2 task file (D-20) from the repository root and hash it:
+
+   ```sh
+   ladder-study/.venv/bin/python ladder-study/realset/tier2_real.py \
+       --candidates ladder-study/data/real/candidates.jsonl \
+       --out ladder-study/data/real-tier2.jsonl
+   shasum -a 256 ladder-study/data/real-tier2.jsonl
+   ```
+
+   `realset/tier2_real.py` writes **one** file: a review task per tier-1 item of
+   `candidates.jsonl` (`id = <frozen id>/review`, `gen/tier2_tasks.review_task` of it) and the
+   Explain questions of every review moment that holds one (`<snapshot_id>/explain/<template>`,
+   `gen/tier2_tasks.explain_tasks`, pick seed 0). Tier-0-settled records get no task; there is no
+   split, cap, ratio or answer-balance dropping (the balance table is reported, not enforced);
+   the module docstring lists every selection rule. Same inputs give a byte-identical file. It
+   refuses an input not named `candidates.jsonl`, a candidates file, snapshot directory or output
+   without a path component starting with `real`, a record that is not real, an unlabelled
+   record, an output inside the input directory and an existing output. Next to the file it
+   writes `real-tier2.jsonl.report.json` (also printed): `command` (the exact command, to record
+   below), `candidates_sha256` and `snapshots_sha256` (which must equal the two hashes above),
+   `tier2_tasks_sha256` (equal to the `shasum` line), the builder's source hashes and the counts.
 
 3. Record in `ladder-study/STUDY.lock` (Task 0.4 creates it; add the block if absent):
 
    ```
    real_set_candidates_sha256: <hash of candidates.jsonl>
    real_set_snapshots_sha256: <hash of the snapshot set>
-   real_set_tier2_tasks_sha256: <hash of the real tier-2 task file>   # TBD until P-07
-   real_set_tier2_tasks_command: <builder command with every argument it took>   # TBD until P-07
+   real_set_tier2_tasks_sha256: <hash of ladder-study/data/real-tier2.jsonl>
+   real_set_tier2_tasks_command: <the report's "command">
    real_set_frozen: <YYYY-MM-DD>
    real_set_sessions: <n>  real_set_tier1_items: <n>  real_set_positive_share: <x>
    real_set_stop_criterion: met | not met (6-week cap)

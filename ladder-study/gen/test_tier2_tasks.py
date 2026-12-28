@@ -4,6 +4,7 @@ eval/testdata/labelgen (training families only). Standard library only."""
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -281,6 +282,24 @@ class TestTier2Tasks(unittest.TestCase):
                 n += len(lines)
             self.assertEqual(n, len(self.tasks))
             self.assertTrue(os.path.isfile(os.path.join(tmp, "tier2", "tier2.json")))
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_simulated_output_unchanged(self):
+        # The files main() writes for the fixture, byte for byte, as origin/main d0a89a5 wrote
+        # them before explain_tasks took anchor_fields (realset/tier2_real.py reuses it). A
+        # deliberate template change updates these; realset/tier2_real.py's pinned real file
+        # depends on the same code.
+        want = {"train": "654a28a1c2fede4c21702142183f878b8028705ff1c4beb2760e42d75ff8fba1",
+                "val": "63c5c220aa4a3050634e621e2bddd5209794c08da01fd3d9367d9b7bccf7c957",
+                "test": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+        tmp = tempfile.mkdtemp()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(T.main(["--in", FIXTURE, "--out", tmp]), 0)
+            for sp, digest in want.items():
+                with open(os.path.join(tmp, "tier2", f"{sp}.jsonl"), "rb") as f:
+                    self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest, sp)
         finally:
             shutil.rmtree(tmp)
 
