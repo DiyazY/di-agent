@@ -69,7 +69,8 @@ the episode read, both fixed before any training; the module docstring is the fu
   exactly, other numbers within the record's tolerance, booleans never; an equal value in another field does not
   count, and a template without an entry is never shown, so it refuses `answer_unreachable`), the first tool in
   `-schemas` order whose response shows it is added (arguments: the same schema rule over the `gate_require`
-  elements, then `{}` for a tool with no required parameter), within the budget, else `answer_unreachable`;
+  elements, then `{}` for a tool with no required parameter); none: `answer_unreachable`; one that brings the calls
+  to the budget: `over_budget`;
   (b) `gate_require` empty (`subject_count`) -- the answer cites the first property or relationship with a number the
   gate accepts that the selected calls' responses show, in call order, else `no_citable_element`. In the fixture:
   `neighbour_max_r` adds `get_candidates` on the first end; `subject_count` calls `get_state {}` (its
@@ -79,7 +80,9 @@ the episode read, both fixed before any training; the module docstring is the fu
   "citations"}`, value = `explain_truth`. Each element cited with the number this episode's tool response showed (a
   relationship: the first of effective, established, ema_weight, confidence, n_observations it carries).
 - Refusals, counted by reason in the manifest (`data.refused`, `data.refused_by_kind`) and logged, never trained on:
-  `unreachable` (no candidate call shows an element), `over_budget` (more calls than 6, Explain 10),
+  `unreachable` (no candidate call shows an element), `over_budget` (as many calls as the budget or more: 6,
+  Explain 10 -- at the budget `tier2_llm.run_episode` sends the answer turn after an extra "No more tool calls" user
+  message and without tools, a context the template does not build, so the gold stays strictly under the budget),
   `answer_unreachable`, `no_citable_element`, `unknown_element`, `episode_mismatch`, `gate_failed`, `not_correct`.
   Every built trajectory is scored by `score_item` with the gate (redacted, transcript required, as `rl_reward`
   scores) before use. On the labelgen fixture's train split all 52 records are emitted (none refused).
@@ -88,7 +91,9 @@ the episode read, both fixed before any training; the module docstring is the fu
   `labelgen-darwin` there carries no VCS stamp and is refused); after the build the binary
   and its schemas are re-verified (`rollout.verify_labelgen`). The manifest's `data` records the decision, `template`,
   `rule`, `labelgen` (path, sha256, build revision, pin problems), `gate_pinned`, `snapshots`, `registries`, `records`,
-  `built`, `built_by_kind`, `refused`, `refused_by_kind` and `calls_per_trajectory`.
+  `built`, `built_by_kind`, `refused`, `refused_by_kind`, `calls_per_trajectory`, and the snapshots' provenance:
+  `snapshots_used` (how many the built trajectories referenced) and `snapshots_sha256` (sha256 of the sorted
+  `<file name>\t<file sha256>\n` lines of those files).
 - Training: `loop.encode_turns`, one example per assistant turn (the tool-call turn and the answer); tool messages are
   only ever context. Thinking off, as DPO, GRPO and the `answer` distillation variant run tier 2.
 

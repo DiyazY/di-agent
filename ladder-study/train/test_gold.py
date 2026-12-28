@@ -13,6 +13,7 @@ are the train split of the labelgen fixture (``eval/testdata/labelgen``) as
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -181,9 +182,11 @@ class TestRefusals(Base):
         self.assertRefused(dict(nm, explain_truth="no<->such"), "answer_unreachable")
         pv = tasks("property_value")[0]
         self.assertRefused(dict(pv, explain_truth=pv["explain_truth"] + 12345.0), "answer_unreachable")
-        with mock.patch.object(P, "EXPLAIN_MAX_CALLS", 2):  # the two ends fit; the call that shows the answer does not
-            e = self.assertRefused(nm, "answer_unreachable")
-        self.assertIn("budget", str(e))
+        with mock.patch.object(P, "EXPLAIN_MAX_CALLS", 3):  # the ends fit; with the answer's call: at the budget
+            e = self.assertRefused(nm, "over_budget")
+        self.assertIn("the call that shows the answer", str(e))
+        with mock.patch.object(P, "EXPLAIN_MAX_CALLS", 4):  # three calls, under the budget: built
+            self.assertEqual(len(self.build(nm).calls), 3)
 
     def test_only_the_truth_field_qualifies(self):
         sc = tasks("subject_count")[0]
@@ -228,16 +231,20 @@ class TestRefusals(Base):
         self.assertRefused(dict(self.review, gate_require=[{"kind": "event", "id": "e1"}]), "unknown_element")
 
     def test_over_budget(self):
+        """The gold stays strictly under the budget: at it, run_episode would send the answer turn after an extra
+        NO_MORE_CALLS user message and without tools, a context the template does not build."""
         state = json.loads(tool_lines(self.bin, self.review["snapshot_id"], [{"tool": "get_state", "args": "{}"}])[0])
         ids = [p["id"] for p in state["properties"]][:P.REASON_MAX_CALLS + 1]
         self.assertEqual(len(ids), P.REASON_MAX_CALLS + 1)
-        rec = dict(self.review, gate_require=[{"kind": "property", "id": i} for i in ids])
-        self.assertRefused(rec, "over_budget")
-        ok = dict(self.review, gate_require=rec["gate_require"][:P.REASON_MAX_CALLS])  # at the budget: selected
+        req = [{"kind": "property", "id": i} for i in ids]
+        for n in (P.REASON_MAX_CALLS + 1, P.REASON_MAX_CALLS):  # past the budget, and exactly at it
+            with self.subTest(calls=n):
+                self.assertRefused(dict(self.review, gate_require=req[:n]), "over_budget")
+        ok = dict(self.review, gate_require=req[:P.REASON_MAX_CALLS - 1])  # one under the budget: selected
         prompt = RO.tier2_prompt(ok, EXPLAIN, self.bin, SNAPSHOTS)
         probe = gold.Probe(self.bin, prompt)
         try:
-            self.assertEqual(len(gold.select_calls(ok, prompt, probe)), P.REASON_MAX_CALLS)
+            self.assertEqual(len(gold.select_calls(ok, prompt, probe)), P.REASON_MAX_CALLS - 1)
         finally:
             probe.close()
 
@@ -279,8 +286,28 @@ class TestRefusals(Base):
         self.assertEqual((rep["records"], rep["built"], rep["refused"]), (4, 3, {"unreachable": 1}))
         self.assertEqual(rep["refused_by_kind"], {"review:unreachable": 1})
         self.assertNotIn("explain_value_not_in_responses", rep)
+        # provenance of the snapshots the built trajectories used (the refused record's is the review's own)
+        sids = sorted({self.review["snapshot_id"], self.explain["snapshot_id"], sc["snapshot_id"]})
+        lines = sorted(f"{sid}.json\t{hashlib.sha256(Path(SNAPSHOTS, sid + '.json').read_bytes()).hexdigest()}\n"
+                       for sid in sids)
+        self.assertEqual(rep["snapshots_used"], len(sids))
+        self.assertEqual(rep["snapshots_sha256"], hashlib.sha256("".join(lines).encode()).hexdigest())
+        other = next(t for t in tasks("review") if t["snapshot_id"] not in sids)
+        _, rep2 = gold.build([self.review, other], EXPLAIN, self.bin, SNAPSHOTS, self.gate, log=lambda s: None)
+        self.assertEqual(rep2["snapshots_used"], len(set(sids) | {other["snapshot_id"]}))
+        self.assertNotEqual(rep2["snapshots_sha256"], rep["snapshots_sha256"])
         self.assertEqual((rep["template"], rep["rule"]), (gold.TEMPLATE, gold.RULE))
         self.assertIn("D-19(i)", rep["decision"])
+
+    def test_snapshot_contents_change_the_digest(self):
+        with tempfile.TemporaryDirectory() as td:
+            name = self.review["snapshot_id"] + ".json"
+            Path(td, name).write_bytes(Path(SNAPSHOTS, name).read_bytes())
+            a = gold.snapshots_digest(td, [self.review["snapshot_id"]])
+            Path(td, name).write_bytes(Path(SNAPSHOTS, name).read_bytes() + b"\n")
+            b = gold.snapshots_digest(td, [self.review["snapshot_id"]])
+        self.assertEqual((a["snapshots_used"], b["snapshots_used"]), (1, 1))
+        self.assertNotEqual(a["snapshots_sha256"], b["snapshots_sha256"])
 
 
 REAL_DECISION = gold.gold_review_decision
@@ -376,6 +403,9 @@ class TestTier2SftRun(Tier2SftFixture):
         self.assertIn("vcs_revision", d["labelgen"])
         self.assertFalse(d["gate_pinned"])
         self.assertEqual((d["records"], d["built"], d["refused"]), (5, 4, {"unreachable": 1}))
+        built_sids = {r["snapshot_id"] for r in self.recs[:4]}
+        self.assertEqual(d["snapshots_used"], len(built_sids))
+        self.assertEqual(d["snapshots_sha256"], gold.snapshots_digest(SNAPSHOTS, built_sids)["snapshots_sha256"])
         self.assertEqual(d["registries"], {"explain": sorted(D.registry_tool_names("explain")),
                                            "review": sorted(D.registry_tool_names("review"))})
         # the targets are the assistant turns only: tool messages are context

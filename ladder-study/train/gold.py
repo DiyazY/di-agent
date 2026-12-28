@@ -84,8 +84,8 @@ the gold answer is grounded in what the episode read:
       object names its label and both ends) -- compared as a string exactly, an integer truth
       an integer exactly, any other number within ``max(explain_tolerance, 1e-12)``, a
       boolean never. An equal value in any other field does not count, and a template without
-      an entry is never shown (no any-leaf fallback). No such call, or one past the budget:
-      refused ``answer_unreachable``. (Review answers are decisions, not values.)
+      an entry is never shown (no any-leaf fallback). No such call: refused ``answer_unreachable``; one that
+      brings the calls to the budget: ``over_budget``. (Review answers are decisions, not values.)
   (b) ``gate_require`` empty (``subject_count``): the answer cites the first element the
       selected calls' responses show, in call order, objects depth first in document order --
       a property (``id`` / ``property`` naming it and a numeric ``value``) or a relationship
@@ -93,8 +93,11 @@ the gold answer is grounded in what the episode read:
       ``EDGE_NUMBERS``), cited as above. None: refused ``no_citable_element``.
 
 **Refusals** (counted by reason, never emitted): an element no candidate call shows
-(``unreachable``); more calls than the episode's budget (``prompts.REASON_MAX_CALLS`` 6,
-Explain ``EXPLAIN_MAX_CALLS`` 10: ``over_budget``); an element kind other than property or
+(``unreachable``); as many calls as the episode's budget or more (``prompts.REASON_MAX_CALLS``
+6, Explain ``EXPLAIN_MAX_CALLS`` 10: ``over_budget``, the extension's answer call included -- at
+the budget ``tier2_llm.run_episode`` sends the answer turn after an extra "No more tool calls"
+user message and without tools, a context the template does not build, so the gold stays
+strictly under the budget); an element kind other than property or
 edge (``unknown_element``); an episode whose tool messages differ from the probe
 (``episode_mismatch``, also a loop that does not end with the scripted answer); and every built episode is scored by ``eval/harness.score_item``
 with the gate (redacted, transcript required -- ``rollout.score_tier2``, as the RL reward
@@ -108,6 +111,7 @@ release only (``rollout.require_pinned``; tests opt out with an injected
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -373,8 +377,9 @@ def select_calls(rec: dict, prompt: RO.Tier2Prompt, probe: Callable[[str, str], 
             raise GoldRefused(rec["id"], "unreachable",
                               f"no {prompt.registry!r} tool call shows the {el['kind']} {el['id']!r}")
         calls.append(chosen)
-    if len(calls) > prompt.max_calls:
-        raise GoldRefused(rec["id"], "over_budget", f"{len(calls)} calls; the episode's budget is {prompt.max_calls}")
+    if len(calls) >= prompt.max_calls:  # strictly under: at the budget the loop adds NO_MORE_CALLS
+        raise GoldRefused(rec["id"], "over_budget", f"{len(calls)} calls; the gold stays under the budget of "
+                          f"{prompt.max_calls}")
     if rec.get("task", "review") == "explain":
         calls += answer_call(rec, prompt, probe, calls)
     return calls
@@ -406,9 +411,9 @@ def answer_call(rec: dict, prompt: RO.Tier2Prompt, probe: Callable[[str, str], s
         for args in value_args(tool, rec):
             c = (tool["function"]["name"], args_text(args))
             if c not in calls and truth_shown(rec, probe(*c)):
-                if len(calls) + 1 > prompt.max_calls:
-                    raise GoldRefused(rec["id"], "answer_unreachable",
-                                      f"the call that shows the answer would pass the budget of {prompt.max_calls}")
+                if len(calls) + 1 >= prompt.max_calls:  # strictly under the budget, as above
+                    raise GoldRefused(rec["id"], "over_budget", f"with the call that shows the answer, {len(calls) + 1} "
+                                      f"calls; the gold stays under the budget of {prompt.max_calls}")
                 return [c]
     raise GoldRefused(rec["id"], "answer_unreachable", f"no {prompt.registry!r} tool call shows the answer's value")
 
@@ -511,6 +516,19 @@ def build_one(rec: dict, explain_prompt: Optional[str], labelgen: str, snapshots
 
 # --- a train file ---------------------------------------------------------------------------
 
+def snapshots_digest(snapshots: str, snapshot_ids) -> dict:
+    """Provenance of the snapshots the built trajectories used: their count and the sha256 of
+    the sorted lines ``<file name>\t<file sha256>\n``."""
+    lines = []
+    for sid in sorted(set(snapshot_ids)):
+        name = f"{sid}.json"
+        lines.append(f"{name}\t{hashlib.sha256(Path(snapshots, name).read_bytes()).hexdigest()}\n")
+    return {"snapshots_used": len(lines),
+            "snapshots_sha256": hashlib.sha256("".join(sorted(lines)).encode()).hexdigest(),
+            "snapshots_digest": "sha256 of the sorted '<file name>\\t<file sha256>\\n' lines of the snapshots the "
+                                "built trajectories used"}
+
+
 def build(records: list, explain_prompt: Optional[str], labelgen: str, snapshots: str, gate,
           log: Callable[[str], None] = lambda s: print(s, file=sys.stderr)) -> tuple[list, dict]:
     """(gold conversations, report) of the tier-2 records; a refused record is counted by
@@ -518,6 +536,7 @@ def build(records: list, explain_prompt: Optional[str], labelgen: str, snapshots
     logged, never emitted. Raises when nothing is built."""
     convs, refused, by_kind, built = [], Counter(), Counter(), Counter()
     calls_hist = Counter()
+    used: set = set()
     for rec in records:
         kind = rec.get("template") or rec.get("task", "review")
         try:
@@ -530,12 +549,14 @@ def build(records: list, explain_prompt: Optional[str], labelgen: str, snapshots
         convs.append(g.conversation)
         built[kind] += 1
         calls_hist[len(g.calls)] += 1
+        used.add(rec["snapshot_id"])
     if not convs:
         raise ValueError(f"no tier-2 gold trajectory built from {len(records)} records (refused: {dict(refused)})")
     rep = {"decision": "D-19(i): " + D19I, "template": TEMPLATE, "rule": RULE, "records": len(records),
            "built": len(convs), "built_by_kind": dict(sorted(built.items())), "refused": dict(sorted(refused.items())),
            "refused_by_kind": dict(sorted(by_kind.items())),
            "calls_per_trajectory": {str(k): v for k, v in sorted(calls_hist.items())},
+           **snapshots_digest(snapshots, used),
            "verified": "every built trajectory: eval/harness.score_item with the gate (redacted, transcript "
                        "required) -> gate passed and correct"}
     return convs, rep
