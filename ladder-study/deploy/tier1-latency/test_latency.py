@@ -5,10 +5,11 @@
         ladder-study/.venv-train/bin/python -m unittest discover -s ladder-study/deploy/tier1-latency -p 'test_latency.py'
 
 Unit tests need only the main stack (numpy, scikit-learn); the LLM-arm tests need torch/transformers (``.venv-train``)
-and skip otherwise. The llama.cpp integration test needs ``LLAMA_CPP_DIR`` and ``LLAMA_CPP_PYTHON`` (the converter
-venv) and the cached Qwen3-0.6B tokenizer, and skips cleanly without them. It builds the smallest Qwen3 checkpoint
-the converter takes (random weights, the cached Qwen3-0.6B tokenizer): the train tests' ``tiny_lm`` fixture has a
-word-level tokenizer, which ``convert_hf_to_gguf.py`` cannot convert (it needs a known BPE pre-tokenizer).
+and skip otherwise. The llama.cpp integration tests need ``LLAMA_CPP_DIR`` and ``LLAMA_CPP_PYTHON`` (the converter
+venv) and the cached Qwen3-0.6B snapshot, and skip cleanly without them; they open a localhost port. They build the
+smallest Qwen3 checkpoint the converter takes (random weights; the train tests' ``tiny_lm`` fixture has a word-level
+tokenizer, which ``convert_hf_to_gguf.py`` cannot convert), saved by this interpreter's transformers (as a fine-tuned
+student would be) and converted with ``--tokenizer-from`` the pinned Qwen3-0.6B snapshot.
 """
 
 from __future__ import annotations
@@ -18,11 +19,16 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
+import pickle
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -30,17 +36,18 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import latency as LT  # noqa: E402  (puts train/, eval/, track/, pilot/ on sys.path)
+import latency as LT  # noqa: E402  (puts train/, eval/, track/ on sys.path)
 import build_gguf as BG  # noqa: E402
 import test_classical as TC  # noqa: E402  (train/: the toy tier-1 records)
 import tiny_lm  # noqa: E402  (train/)
 
-C, H = LT.C, LT.H
+C, H = LT._C(), LT.H
 TRAIN_STACK = tiny_lm.TRAIN_STACK
 LLAMA_CPP_DIR = os.environ.get("LLAMA_CPP_DIR")
 LLAMA_CPP_PYTHON = os.environ.get("LLAMA_CPP_PYTHON")
 QWEN_REPO, QWEN_REV = "Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca"
 PINNED_VERSION = "version: 1.2.0-dev (build 13761, commit e87e6459b)\nbuilt with test"
+LOCK_COMMIT = "e87e6459b5c1c7cb0e4262b47b70b84c98eb032c"
 
 
 def rendered_records(n: int, scenarios: list[str], seed: int) -> list[dict]:
@@ -75,6 +82,35 @@ def run_main(argv) -> tuple[int, str]:
     return rc, err.getvalue()
 
 
+def make_record(gguf: Path, tokdir: Path, **over) -> dict:
+    rec = {"quant_type": "Q8_0", "llama_cpp_head": LOCK_COMMIT, "tokenizer_pinned": True,
+           "outputs": {"q8_0": {"sha256": LT.file_sha256(gguf)}}, "tokenizer_files": LT.tokenizer_files(tokdir)}
+    rec.update(over)
+    return rec
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+class SlowModel:
+    """A fitted scikit-learn model whose ``predict_proba`` takes at least ``delay`` seconds (pickled into a run dir)."""
+
+    def __init__(self, inner, delay: float):
+        self.inner, self.delay = inner, delay
+
+    def predict_proba(self, x):
+        time.sleep(self.delay)
+        return self.inner.predict_proba(x)
+
+
+SlowModel.__module__ = "test_latency"  # the child unpickles it by this name (its sys.path holds this directory)
+
+
 class Tmp(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -86,11 +122,12 @@ class Tmp(unittest.TestCase):
 
 # --- pure helpers -------------------------------------------------------------------------
 
-class Helpers(unittest.TestCase):
-    def test_warmup_exclusion_and_statistics(self):
-        rows = [{"index": i, "latency_ns": ns} for i, ns in enumerate([9e9, 8e9, 7e9, 1e6, 2e6, 3e6, 4e6, 10e6])]
-        warm, timed = LT.split_warmup(rows, 3)
-        self.assertEqual([r["index"] for r in warm], [0, 1, 2])
+class Helpers(Tmp):
+    def test_statistics_and_measured_rows(self):
+        rows = [{"index": i, "latency_ns": ns, "warmup": i < 3}
+                for i, ns in enumerate([9e9, 8e9, 7e9, 1e6, 2e6, 3e6, 4e6, 10e6])]
+        timed = LT.measured_rows(rows)
+        self.assertEqual([r["index"] for r in timed], [3, 4, 5, 6, 7])
         s = LT.stats_ms([r["latency_ns"] for r in timed])
         self.assertEqual(s["n"], 5)
         self.assertAlmostEqual(s["median_ms"], 3.0)
@@ -101,12 +138,19 @@ class Helpers(unittest.TestCase):
         self.assertAlmostEqual(s["p90_ms"], 7.6)  # 4 + 0.6 * (10 - 4)
         with self.assertRaises(LT.Refused):
             LT.stats_ms([])
-        with self.assertRaises(LT.Refused):
-            LT.split_warmup(rows, -1)
 
     def test_rss_units(self):
         self.assertEqual(LT.maxrss_bytes(123456, "Darwin"), 123456)
         self.assertEqual(LT.maxrss_bytes(123456, "Linux"), 123456 * 1024)
+
+    def test_primary_peak_is_wait4_not_rusage_children(self):
+        class RU:
+            ru_maxrss = 10 ** 12  # an earlier, bigger child
+        with mock.patch.object(LT.resource, "getrusage", return_value=RU()):
+            m = LT.memory_record(5_000_000, None)
+        self.assertEqual(m["peak_rss_bytes"], 5_000_000)
+        self.assertEqual(m["source"], "wait4_ru_maxrss")
+        self.assertEqual(LT.memory_record(5_000_000, 7_000_000)["peak_rss_bytes"], 7_000_000)
 
     def test_vmhwm_parse(self):
         status = "Name:\tllama-server\nVmPeak:\t  900000 kB\nVmHWM:\t  654321 kB\nVmRSS:\t  600000 kB\n"
@@ -129,17 +173,16 @@ class Helpers(unittest.TestCase):
         with self.assertRaises(LT.Refused):
             LT.tegra_peak(["nothing"])
 
-    def test_ctx_sizing_and_refusal(self):
-        self.assertEqual(LT.ctx_for([100, 700, 300], None), (768, 700))  # 701 + 64 = 765 -> 768
-        self.assertEqual(LT.ctx_for([100], 2048), (2048, 100))
-        self.assertEqual(LT.ctx_for([700], 701), (701, 700))
+    def test_ctx_check(self):
+        self.assertEqual(LT.check_ctx([100, 700, 300], 4096), 700)
+        self.assertEqual(LT.check_ctx([700], 701), 700)
         with self.assertRaisesRegex(LT.Refused, "does not fit"):
-            LT.ctx_for([700], 700)
+            LT.check_ctx([700], 700)
 
     def test_pinned_commit(self):
         lock = LT.read_flat_lock()
         self.assertEqual(lock["tag"], "b13761")
-        self.assertEqual(lock["commit"], "e87e6459b5c1c7cb0e4262b47b70b84c98eb032c")
+        self.assertEqual(lock["commit"], LOCK_COMMIT)
         self.assertTrue(LT.check_pinned(PINNED_VERSION, lock, False))
         other = "version: 1.0 (build 9999, commit deadbeef1)"
         with self.assertRaisesRegex(LT.Refused, "not LLAMA_CPP.lock"):
@@ -147,6 +190,39 @@ class Helpers(unittest.TestCase):
         self.assertFalse(LT.check_pinned(other, lock, True))
         with self.assertRaises(LT.Refused):
             LT.check_pinned("no commit here", lock, False)
+
+    def test_server_argv_disables_the_ram_cache_and_uses_one_slot(self):
+        argv = LT.server_argv("srv", "m.gguf", 1234, 4096, 4, 0)
+        self.assertEqual(argv[argv.index("--cache-ram") + 1], "0")
+        self.assertEqual(argv[argv.index("--parallel") + 1], "1")
+        self.assertEqual(argv[argv.index("-c") + 1], "4096")
+
+    def test_build_record_checks(self):
+        gguf, tokdir = self.root / "m.gguf", self.root / "tok"
+        gguf.write_bytes(b"gguf")
+        tokdir.mkdir()
+        (tokdir / "tokenizer.json").write_text("{}")
+        (tokdir / "tokenizer_config.json").write_text("{}")
+        lock = LT.read_flat_lock()
+        sha = LT.file_sha256(gguf)
+        self.assertEqual(LT.check_build_record(make_record(gguf, tokdir), sha, str(tokdir), lock), [])
+        cases = {
+            "quant type": make_record(gguf, tokdir, quant_type="F16"),
+            "not the build record's Q8_0": make_record(gguf, tokdir, outputs={"q8_0": {"sha256": "0" * 64}}),
+            "llama.cpp commit": make_record(gguf, tokdir, llama_cpp_head="1" * 40),
+            "--tokenizer files differ": make_record(gguf, tokdir, tokenizer_files={"tokenizer.json": "0" * 64}),
+        }
+        for text, rec in cases.items():
+            probs = LT.check_build_record(rec, sha, str(tokdir), lock)
+            self.assertTrue(any(text in p for p in probs), (text, probs))
+        (tokdir / "chat_template.jinja").write_text("x")  # a tokenizer file the build did not use
+        self.assertTrue(LT.check_build_record(make_record(gguf, self.root / "missing"), sha, str(tokdir), lock))
+
+    def test_nproc_uses_the_affinity_mask_where_available(self):
+        if hasattr(os, "sched_getaffinity"):
+            self.assertEqual(LT.nproc(), len(os.sched_getaffinity(0)))
+        with mock.patch.object(LT.os, "sched_getaffinity", create=True, return_value={0, 1}):
+            self.assertEqual(LT.nproc(), 2)
 
 
 # --- item guards ----------------------------------------------------------------------------
@@ -211,30 +287,86 @@ class ItemGuards(Tmp):
         LT.load_items(self.val, "classical", False)  # the classical arm does not read the rendering
         self.refused(self.val, "rendering", arm="llm")
 
+    # warm-up file
+    def test_warmup_file_required_distinct_and_long_enough(self):
+        items = LT.load_items(self.val, "classical", False)
+        with self.assertRaisesRegex(LT.Refused, "--warmup-file is required"):
+            LT.load_warmup(None, 3, "classical", items)
+        with self.assertRaisesRegex(LT.Refused, "is the measured items file"):
+            LT.load_warmup(self.val, 3, "classical", items)
+        with self.assertRaisesRegex(LT.Refused, "holds 140 item"):
+            LT.load_warmup(self.train, 141, "classical", items)
+        with self.assertRaisesRegex(LT.Refused, ">= 0"):
+            LT.load_warmup(self.train, -1, "classical", items)
+        w = LT.load_warmup(self.train, 3, "classical", items)
+        self.assertEqual(w["ids"], [r["id"] for r in TC.read_lines(self.train)[:3]])
+
+    def test_warmup_file_passes_the_item_guards(self):
+        items = LT.load_items(self.val, "classical", False)
+        p = self.root / "split" / "test" / "tier1" / "train.jsonl"
+        TC.write_jsonl(p, TC.read_lines(self.train))
+        with self.assertRaisesRegex(LT.Refused, "test, held-out or real path"):
+            LT.load_warmup(str(p), 3, "classical", items)
+
+    def test_warmup_ids_shared_with_items_refused(self):
+        items = LT.load_items(self.val, "classical", False)
+        recs = TC.read_lines(self.train)
+        recs[0] = dict(TC.read_lines(self.val)[7])
+        TC.write_jsonl(Path(self.train), recs)
+        with self.assertRaisesRegex(LT.Refused, "are measured items"):
+            LT.load_warmup(self.train, 3, "classical", items)
+
+    # --real-set-run
+    def candidates(self) -> Path:
+        cand = self.root / "real" / "candidates.jsonl"
+        TC.write_jsonl(cand, TC.read_lines(self.val))
+        return cand
+
     def test_real_set_run_refused_while_not_frozen(self):
         """STUDY.lock's freeze fields are empty today: --real-set-run refuses (no real data is opened here: the
         candidates file is a synthetic copy of the toy val file)."""
-        cand = self.root / "real" / "candidates.jsonl"
-        TC.write_jsonl(cand, TC.read_lines(self.val))
+        cand = self.candidates()
         rc, err = run_main(["classical", "--run-dir", str(self.root / "nope"), "--items", str(cand),
-                            "--out", str(self.root / "o"), "--real-set-run"])
+                            "--warmup-file", self.train, "--out", str(self.root / "o"), "--real-set-run"])
         self.assertEqual(rc, 2)
         self.assertIn("not frozen", err)
         self.assertFalse((self.root / "o").exists())
 
-    def test_real_set_run_refuses_a_file_not_matching_the_frozen_hash(self):
-        cand = self.root / "real" / "candidates.jsonl"
-        TC.write_jsonl(cand, TC.read_lines(self.val))
-        filled = {"real_set_candidates_sha256": "0" * 64, "real_set_frozen": "2027-01-01"}
+    def test_freeze_fields_checked_before_the_file_is_opened(self):
+        cand = self.candidates()
+        cand.chmod(0)  # unreadable: opening it would raise PermissionError, not the freeze refusal
+        try:
+            self.refused(cand, "not frozen", real=True)
+        finally:
+            cand.chmod(0o600)
+
+    def test_sha_field_filled_frozen_field_empty(self):
         import config
+        cand = self.candidates()
+        sha = hashlib.sha256(cand.read_bytes()).hexdigest()
+        filled = {"real_set_candidates_sha256": sha, "real_set_frozen": ""}
+        with mock.patch.object(config, "read_lock", return_value=filled), \
+                mock.patch.object(H, "_frozen_candidates_hash", return_value=sha):
+            self.refused(cand, r"not frozen \(STUDY.lock \['real_set_frozen'\] empty", real=True)
+
+    def test_frozen_field_empty_even_when_the_bytes_verify(self):
+        import config
+        cand = self.candidates()
+        filled = {"real_set_candidates_sha256": "", "real_set_frozen": ""}
+        with mock.patch.object(config, "read_lock", return_value=filled), \
+                mock.patch.object(H, "_verify_frozen_bytes", return_value=None):
+            self.refused(cand, "not frozen", real=True)
+
+    def test_real_set_run_refuses_a_file_not_matching_the_frozen_hash(self):
+        import config
+        cand = self.candidates()
+        filled = {"real_set_candidates_sha256": "0" * 64, "real_set_frozen": "2027-01-01"}
         with mock.patch.object(config, "read_lock", return_value=filled), \
                 mock.patch.object(H, "_frozen_candidates_hash", return_value="0" * 64):
             self.refused(cand, "frozen hash", real=True)
 
     def test_without_real_set_run_a_real_path_is_refused(self):
-        cand = self.root / "real" / "candidates.jsonl"
-        TC.write_jsonl(cand, TC.read_lines(self.val))
-        self.refused(cand, "real")
+        self.refused(self.candidates(), "real")
 
 
 # --- classical arm -----------------------------------------------------------------------------
@@ -253,9 +385,9 @@ class ClassicalArm(Tmp):
     def tearDownClass(cls):
         cls._ctd.cleanup()
 
-    def latency(self, out, run_dir=None, items=None, extra=()):
+    def latency(self, out, run_dir=None, items=None, extra=(), warmup_file=None):
         return run_main(["classical", "--run-dir", str(run_dir or self.run_dir), "--items", str(items or self.val),
-                         "--out", str(out), *extra])
+                         "--warmup-file", str(warmup_file or self.train), "--out", str(out), *extra])
 
     def test_end_to_end_with_baseline_child(self):
         out = self.root / "o1"
@@ -263,27 +395,31 @@ class ClassicalArm(Tmp):
         self.assertEqual(rc, 0, err)
         s = json.loads((out / "summary.json").read_text())
         n = len(TC.read_lines(self.val))
-        self.assertEqual(s["latency"]["n"], n - 3)
-        self.assertEqual(len(s["warmup"]["ids"]), 3)
+        self.assertEqual(s["latency"]["n"], n)  # every measured item counts
+        self.assertEqual(s["warmup"]["ids"], [r["id"] for r in TC.read_lines(self.train)[:3]])
         self.assertEqual(s["items"]["ids"], [r["id"] for r in TC.read_lines(self.val)])
+        self.assertTrue(s["confirmatory"], s["confirmatory_reasons"])
         rows = TC.read_lines(out / "latency.jsonl")
-        self.assertEqual(len(rows), n)
+        self.assertEqual(len(rows), n + 3)
         self.assertEqual([r["warmup"] for r in rows[:4]], [True, True, True, False])
-        self.assertTrue(all(r["latency_ns"] > 0 for r in rows))
+        self.assertEqual([r["item_id"] for r in rows[3:]], s["items"]["ids"])
+        self.assertTrue(all(r["p_causal_computed"] for r in rows))
         mem = s["memory"]
-        self.assertEqual(mem["primary"], "vmhwm" if sys.platform.startswith("linux") else "ru_maxrss")
-        self.assertGreater(mem["peak_rss_bytes"], 10 * 2**20)
-        self.assertGreater(mem["baseline"]["peak_rss_bytes"], 10 * 2**20)
-        self.assertEqual(mem["model_increment_bytes"], mem["peak_rss_bytes"] - mem["baseline"]["peak_rss_bytes"])
+        self.assertEqual(mem["primary"], "decision_path_peak_rss")
+        child, base = mem["processes"]["classical"], mem["processes"]["classical_baseline"]
+        self.assertEqual(child["source"], "vmhwm" if sys.platform.startswith("linux") else "wait4_ru_maxrss")
+        self.assertEqual(mem["primary_bytes"], child["peak_rss_bytes"])
+        self.assertEqual(mem["decision_path_peak_rss_bytes"], child["peak_rss_bytes"])
+        self.assertGreater(base["peak_rss_bytes"], 10 * 2**20)
+        self.assertEqual(mem["increment_bytes"], child["peak_rss_bytes"] - base["peak_rss_bytes"])
         self.assertTrue(s["arm_config"]["temperature_applied"])
-        # predictions: the saved model's own scoring (score_saved) on the same items
         preds = TC.read_lines(out / "predictions.jsonl")
         ref = C.score_saved(self.run_dir, TC.read_lines(self.val))
         for p, q, o in zip(preds, ref["p_temperature"], ref["orientation"]):
             self.assertAlmostEqual(p["p_causal"], float(q), places=12)
             self.assertEqual(p.get("orientation"), o)
         m = json.loads((out / "manifest.json").read_text())
-        self.assertEqual(m["datasets"][0]["sha256"], s["items"]["sha256"])
+        self.assertEqual({d["sha256"] for d in m["datasets"]}, {s["items"]["sha256"], s["warmup"]["sha256"]})
         self.assertEqual(m["harness_summary"]["sha256"], LT.file_sha256(out / "harness_summary.json"))
 
     def test_predictions_deterministic(self):
@@ -292,10 +428,30 @@ class ClassicalArm(Tmp):
         self.assertEqual(self.latency(b, extra=("--warmup", "5"))[0], 0)
         self.assertEqual((a / "predictions.jsonl").read_bytes(), (b / "predictions.jsonl").read_bytes())
 
-    def test_raw_run(self):
+    def test_raw_run_and_warmup_zero_not_confirmatory(self):
         out = self.root / "raw"
-        self.assertEqual(self.latency(out, run_dir=self.raw_dir)[0], 0)
-        self.assertFalse(json.loads((out / "summary.json").read_text())["arm_config"]["temperature_applied"])
+        self.assertEqual(self.latency(out, run_dir=self.raw_dir, extra=("--warmup", "0"))[0], 0)
+        s = json.loads((out / "summary.json").read_text())
+        self.assertFalse(s["arm_config"]["temperature_applied"])
+        self.assertFalse(s["confirmatory"])
+        self.assertIn("--warmup 0: no warm-up", s["confirmatory_reasons"])
+
+    def test_the_span_contains_the_model_call(self):
+        """A model whose predict_proba sleeps 5 ms: every measured latency is at least 5 ms."""
+        rd = self.root / "slow"
+        shutil.copytree(self.run_dir, rd)
+        f = next((rd / "model").glob("causal-*"))
+        obj = pickle.loads(f.read_bytes())
+        obj["model"] = SlowModel(obj["model"], 0.005)
+        f.write_bytes(pickle.dumps(obj, protocol=5))
+        man = json.loads((rd / "manifest.json").read_text())
+        man["config"]["artifacts"]["model"]["sha256"] = LT.file_sha256(f)
+        (rd / "manifest.json").write_text(json.dumps(man))
+        out = self.root / "slow-out"
+        rc, err = self.latency(out, run_dir=rd)
+        self.assertEqual(rc, 0, err)
+        s = json.loads((out / "summary.json").read_text())
+        self.assertGreaterEqual(s["latency"]["min_ms"], 5.0)
 
     def test_existing_out_refused(self):
         out = self.root / "exists"
@@ -307,26 +463,31 @@ class ClassicalArm(Tmp):
         self.assertEqual([p.name for p in out.iterdir()], ["keep.txt"])
 
     def test_saved_model_sha_mismatch_refused(self):
-        import shutil
         rd = self.root / "tampered"
         shutil.copytree(self.run_dir, rd)
         f = next((rd / "model").glob("causal-*"))
-        obj = __import__("pickle").loads(f.read_bytes())
+        obj = pickle.loads(f.read_bytes())
         obj["model"].coef_ = obj["model"].coef_ * 2
-        f.write_bytes(__import__("pickle").dumps(obj, protocol=5))
+        f.write_bytes(pickle.dumps(obj, protocol=5))
         rc, err = self.latency(self.root / "o", run_dir=rd)
         self.assertEqual(rc, 2)
         self.assertIn("does not match the sha256", err)
         self.assertFalse((self.root / "o").exists())
 
-    def test_too_few_items_for_warmup(self):
-        rc, err = self.latency(self.root / "o", extra=("--warmup", "1000"))
-        self.assertEqual(rc, 2)
-        self.assertIn("nothing left to time", err)
+    def test_baseline_child_imports_lightgbm_for_an_lgbm_run(self):
+        pl = {"items": self.val, "items_sha256": LT.file_sha256(self.val), "ids": [], "warmup": self.train,
+              "warmup_sha256": LT.file_sha256(self.train), "warmup_ids": [], "real_set_run": False,
+              "model_kind": "lgbm", "run_dir": None}
+        with mock.patch.object(C, "import_lightgbm") as imp:
+            LT.child_main("classical-baseline", pl)
+        imp.assert_called_once()
+        with mock.patch.object(C, "import_lightgbm") as imp:
+            LT.child_main("classical-baseline", {**pl, "model_kind": "lr"})
+        imp.assert_not_called()
 
-    def test_real_set_run_writes_no_predictions(self):
-        """With the freeze fields mocked as filled and the frozen hash equal to the synthetic file's, the real-set
-        run measures and writes latency and memory only."""
+    def test_real_set_run_writes_nothing_but_its_outputs(self):
+        """Freeze fields mocked as filled, frozen hash = the synthetic file's: latency and memory only, no
+        prediction anywhere, no temporary file (TMPDIR of parent and children is watched)."""
         cand = self.root / "real" / "candidates.jsonl"
         recs = TC.read_lines(self.val)
         recs[0]["tier0"] = {"settled": True, "action": "confirm"}  # a tier-0 record is skipped, not timed
@@ -335,15 +496,21 @@ class ClassicalArm(Tmp):
         import config
         filled = {"real_set_candidates_sha256": sha, "real_set_frozen": "2027-01-01"}
         out = self.root / "real-out"
+        watched = self.root / "tmpdir"
+        watched.mkdir()
         with mock.patch.object(config, "read_lock", return_value=filled), \
-                mock.patch.object(H, "_frozen_candidates_hash", return_value=sha):
+                mock.patch.object(H, "_frozen_candidates_hash", return_value=sha), \
+                mock.patch.object(tempfile, "tempdir", str(watched)), \
+                mock.patch.dict(os.environ, {"TMPDIR": str(watched)}):
             rc, err = self.latency(out, items=cand, extra=("--real-set-run",))
         self.assertEqual(rc, 0, err)
         self.assertEqual(sorted(p.name for p in out.iterdir()), ["latency.jsonl", "manifest.json", "summary.json"])
+        self.assertEqual(list(watched.iterdir()), [])
         s = json.loads((out / "summary.json").read_text())
         self.assertEqual(s["items"]["n_skipped_not_tier1"], 1)
-        self.assertEqual(s["items"]["n"], len(recs) - 1)
+        self.assertEqual(s["latency"]["n"], len(recs) - 1)
         self.assertTrue(s["real_set_run"])
+        self.assertNotIn("p_causal", (out / "latency.jsonl").read_text())
 
 
 # --- LLM arm (no server) ---------------------------------------------------------------------
@@ -365,14 +532,17 @@ CANNED = {  # the shape of a b13761 /completion answer (n_probs 10, post_samplin
 
 
 class FakeConn:
-    def __init__(self, evaluated=None):
-        self.bodies, self.evaluated = [], evaluated
+    def __init__(self, evaluated=None, tokens=None):
+        self.bodies, self.evaluated, self.tokens = [], evaluated, tokens
 
     def completion(self, body):
         self.bodies.append(body)
         r = copy.deepcopy(CANNED)
         r["tokens_evaluated"] = self.evaluated if self.evaluated is not None else self.n
         return r
+
+    def tokenize(self, text):
+        return self.tokens(text)
 
 
 @unittest.skipUnless(TRAIN_STACK, tiny_lm.SKIP_REASON)
@@ -383,7 +553,8 @@ class ServerPostUnit(Tmp):
         import tier1_llm as T1
         self.P, self.T1 = P, T1
         self.recs = rendered_records(4, ["toy-a"], seed=3)
-        self.tok = tiny_lm.tokenizer_for([r["rendering"] for r in self.recs] + [P.LOGPROBS_SYSTEM] +
+        self.shot_text = "shot-question shot-answer"
+        self.tok = tiny_lm.tokenizer_for([r["rendering"] for r in self.recs] + [P.LOGPROBS_SYSTEM, self.shot_text] +
                                          [P.letter_prompt("x", P.ACTION_QUESTION, P.ACTION_OPTIONS)])
 
     def post_for(self, conn, cache=True):
@@ -409,22 +580,34 @@ class ServerPostUnit(Tmp):
             self.assertAlmostEqual(a["probs"][k], raw[i] / mass, places=15)
         # A: "A" + " A"; B: "B" + "B."; C: "c" (upper-cased); "(C)" keeps its "(" (not in the trim set); "D" is
         # not an option of a 3-option question
-        import math
         self.assertAlmostEqual(mass, sum(math.exp(x) for x in (-0.4, -1.9, -2.0, -3.3, -5.5)), places=12)
         b = conn.bodies[0]
         self.assertEqual({k: b[k] for k in ("n_predict", "n_probs", "temperature", "cache_prompt")},
                          {"n_predict": 1, "n_probs": 10, "temperature": 0, "cache_prompt": True})
-        self.assertIsInstance(b["prompt"], str)
-        self.assertIn("<think>", b["prompt"])  # enable_thinking=False renders an empty think block
         self.assertEqual(sp.calls[0]["timings"]["prompt_ms"], 1.5)
+        self.assertGreater(sp.calls[0]["client_render_ns"], 0)
+
+    def test_the_prompt_is_the_pilot_rendering_with_system_prompt_and_shots(self):
+        import rollout as RO
+        conn = FakeConn()
+        sp = self.post_for(conn)
+        shots = [(self.shot_text, "A")]
+        be = LT.llm_backend(sp.post, "gguf:x", shots)
+        rec = self.recs[0]
+        be.ask(rec["rendering"], self.P.ACTION_QUESTION, self.P.ACTION_OPTIONS)
+        messages = [{"role": "system", "content": self.P.LOGPROBS_SYSTEM},
+                    {"role": "user", "content": self.shot_text}, {"role": "assistant", "content": "A"},
+                    {"role": "user", "content": self.P.letter_prompt(rec["rendering"], self.P.ACTION_QUESTION,
+                                                                     self.P.ACTION_OPTIONS)}]
+        want = self.tok.decode(RO.context_ids(self.tok, messages), skip_special_tokens=False)
+        self.assertEqual(conn.bodies[0]["prompt"], want)
+        self.assertIn("<think>", conn.bodies[0]["prompt"])  # enable_thinking=False renders an empty think block
 
     def test_undirected_makes_two_calls_and_cache_off(self):
         conn = FakeConn()
         sp = self.post_for(conn, cache=False)
         be = LT.llm_backend(sp.post, "gguf:x", None)
-        rec = next(r for r in self.recs if r["undirected"]) if any(r["undirected"] for r in self.recs) else None
-        if rec is None:
-            rec = dict(self.recs[0], undirected=True, label_reverse="spurious")
+        rec = dict(self.recs[0], undirected=True, label_reverse="spurious")
         d = be.decide(rec)
         self.assertEqual(len(conn.bodies), 2)
         self.assertFalse(conn.bodies[0]["cache_prompt"])
@@ -437,17 +620,75 @@ class ServerPostUnit(Tmp):
         with self.assertRaisesRegex(LT.Refused, "did not see the rendered prompt"):
             be.ask(self.recs[0]["rendering"], self.P.ACTION_QUESTION, self.P.ACTION_OPTIONS)
 
+    def test_decode_encode_round_trip_refused(self):
+        sp = LT.ServerPost(self.tok, None, True)
+        be = LT.llm_backend(sp.post, "gguf:x", None)
+        real = sp.tok
+
+        class Lossy:
+            def __getattr__(self, k):
+                return getattr(real, k)
+
+            def __call__(self, text, add_special_tokens=False):
+                return {"input_ids": list(real(text, add_special_tokens=add_special_tokens)["input_ids"])[:-1]}
+        sp.tok = Lossy()
+        with self.assertRaisesRegex(LT.Refused, "does not survive decode -> encode"):
+            LT.llm_prompts(be, sp, self.recs[:1])
+
+    def test_server_tokenisation_mismatch_refused(self):
+        sp = LT.ServerPost(self.tok, None, True)
+        be = LT.llm_backend(sp.post, "gguf:x", None)
+        prompts = LT.llm_prompts(be, sp, self.recs[:2])
+        same = FakeConn(tokens=lambda text: list(self.tok(text, add_special_tokens=False)["input_ids"]))
+        self.assertEqual(LT.check_server_tokens(same, prompts), len(prompts))
+        swapped = FakeConn(tokens=lambda text: list(reversed(self.tok(text, add_special_tokens=False)["input_ids"])))
+        with self.assertRaisesRegex(LT.Refused, "llama-server tokenises it"):
+            LT.check_server_tokens(swapped, prompts)
+
+    def test_llm_decide_returns_p_causal(self):
+        conn = FakeConn()
+        sp = self.post_for(conn)
+        be = LT.llm_backend(sp.post, "gguf:x", None)
+        pred, pc = LT.llm_decide(be, self.recs[0], "gguf:x", "gguf-zeroshot")
+        self.assertEqual(pc, H._prob(pred, bool(self.recs[0]["undirected"])))
+
+
+class ClassicalDecideUnit(unittest.TestCase):
+    def test_classical_decide_returns_p_causal(self):
+        class M_:
+            def p(self, rs):
+                return [0.7]
+        saved = {"model": M_(), "orienter": M_(), "technique": C.TECH_RAW, "model_id": "m", "seed": 0, "T_all": 1.0}
+        rec = {"id": "x/y", "undirected": False, "from": "a", "to": "b"}
+        pred, pc = LT.classical_decide(saved, rec)
+        self.assertEqual(pred["p_causal"], 0.7)
+        self.assertEqual(pc, H._prob(pred, False))
+
 
 @unittest.skipUnless(TRAIN_STACK, tiny_lm.SKIP_REASON)
 class LlmGuards(Tmp):
     def setUp(self):
         super().setUp()
         self.train, self.val = toy_split(self.root, n_val=8, n_val_scen=2)
+        self.gguf = self.root / "m.gguf"
+        self.tokdir = self.root / "tok"
+        self.tokdir.mkdir()
+        (self.tokdir / "tokenizer.json").write_text("{}")
 
-    def llm(self, binary, out="o", items=None, extra=()):
-        return run_main(["llm", "--gguf", str(self.root / "missing.gguf"), "--tokenizer", str(self.root),
-                         "--llama-server", binary, "--items", str(items or self.val), "--out", str(self.root / out),
-                         *extra])
+    def record(self, **over) -> str:
+        if not self.gguf.exists():
+            self.gguf.write_bytes(b"gguf")
+        p = self.root / "build.json"
+        p.write_text(json.dumps(make_record(self.gguf, self.tokdir, **over)))
+        return str(p)
+
+    def llm(self, binary, out="o", items=None, extra=(), record=True, warmup=None):
+        argv = ["llm", "--gguf", str(self.gguf), "--tokenizer", str(self.tokdir), "--llama-server", binary,
+                "--items", str(items or self.val), "--warmup-file", str(warmup or self.train),
+                "--out", str(self.root / out), *extra]
+        if record:
+            argv += ["--build-record", self.record() if record is True else record]
+        return run_main(argv)
 
     def test_unpinned_commit_refused(self):
         rc, err = self.llm(fake_binary(self.root, "version: 1.0 (build 9999, commit deadbeef1)"))
@@ -456,27 +697,40 @@ class LlmGuards(Tmp):
 
     def test_allow_unpinned_gets_past_the_pin(self):
         rc, err = self.llm(fake_binary(self.root, "version: 1.0 (build 9999, commit deadbeef1)"),
-                           extra=("--allow-unpinned",))
+                           extra=("--allow-unpinned",), record=False)
         self.assertEqual(rc, 2)
-        self.assertIn("missing.gguf is not a file", err)
+        self.assertIn("missing", err.lower())
+
+    def test_build_record_required(self):
+        self.gguf.write_bytes(b"gguf")
+        rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), record=False)
+        self.assertEqual(rc, 2)
+        self.assertIn("--build-record", err)
+
+    def test_build_record_mismatch_refused_unless_allow_unpinned(self):
+        bad = self.record(quant_type="F16")
+        rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), record=bad)
+        self.assertEqual(rc, 2)
+        self.assertIn("quant type 'F16' is not Q8_0", err)
+        tok = tiny_lm.tokenizer_for(["x"])
+        with mock.patch.object(LT, "load_tokenizer", return_value=tok), \
+                mock.patch.object(LT, "llm_prompts", side_effect=LT.Refused("reached the prompts")):
+            rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), record=bad, extra=("--allow-unpinned",))
+        self.assertIn("reached the prompts", err)
 
     def test_val_shots_refused(self):
-        (self.root / "missing.gguf").write_bytes(b"x")
-        rc, err = self.llm(fake_binary(self.root, PINNED_VERSION),
-                           extra=("--shots", "4", "--shots-train", self.val))
+        rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), extra=("--shots", "4", "--shots-train", self.val))
         self.assertEqual(rc, 2)
         self.assertIn("not <split>/tier1/train.jsonl", err)
 
     def test_shot_among_the_items_refused(self):
-        (self.root / "missing.gguf").write_bytes(b"x")
-        rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), items=self.train,
+        rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), items=self.train, warmup=self.val,
                            extra=("--shots", "4", "--shots-train", self.train))
         self.assertEqual(rc, 2)
         self.assertIn("val item ids", err)
 
     def test_given_ctx_too_small_refused(self):
-        (self.root / "missing.gguf").write_bytes(b"x")
-        tok = tiny_lm.tokenizer_for([r["rendering"] for r in TC.read_lines(self.val)])
+        tok = tiny_lm.tokenizer_for([r["rendering"] for r in TC.read_lines(self.val) + TC.read_lines(self.train)])
         with mock.patch.object(LT, "load_tokenizer", return_value=tok):
             rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), extra=("--ctx", "16"))
         self.assertEqual(rc, 2)
@@ -515,6 +769,50 @@ class BuildGuards(Tmp):
             with mock.patch.object(BG, "CONVERTER_DEPS", ("numpy", "surely_not_a_module_p03")):
                 BG.check_python(sys.executable)
 
+    def test_pip_freeze_failure_refused(self):
+        py = self.root / "py"
+        py.write_text(f'#!/bin/sh\nif [ "$1" = "-c" ]; then exec "{sys.executable}" "$@"; fi\nexit 3\n')
+        py.chmod(0o755)
+        with mock.patch.object(BG, "CONVERTER_DEPS", ("json",)):
+            with self.assertRaisesRegex(BG.Refused, "pip freeze` failed"):
+                BG.check_python(str(py))
+
+    def test_quantize_version_must_name_the_pin(self):
+        lock = BG.read_lock()
+        self.assertTrue(BG.quantize_version("version: 1.2.0-dev (build 13761, commit e87e6459b)\nx", lock))
+        with self.assertRaisesRegex(BG.Refused, "not LLAMA_CPP.lock's commit"):
+            BG.quantize_version("version: 1.0 (build 1, commit 0123abcd)\n", lock)
+        with self.assertRaisesRegex(BG.Refused, "no version line"):
+            BG.quantize_version("nothing\n", lock)
+
+    def test_tokenizer_from_staging(self):
+        ck, src = self.ckpt(), self.root / "snap"
+        (ck / "model.safetensors").write_bytes(b"weights")
+        (ck / "tokenizer_config.json").write_text('{"extra_special_tokens": []}')
+        (ck / "chat_template.jinja").write_text("finetune template")
+        src.mkdir()
+        (src / "tokenizer.json").write_text('{"t": 1}')
+        (src / "tokenizer_config.json").write_text('{"ok": true}')
+        (src / "model.safetensors").write_bytes(b"other weights")  # not a tokenizer file: never copied
+        stage = self.root / "stage"
+        stage.mkdir()
+        staged = BG.stage_checkpoint(ck, src, stage)
+        self.assertEqual(sorted(p.name for p in staged.iterdir()),
+                         ["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"])
+        self.assertEqual((staged / "model.safetensors").read_bytes(), b"weights")
+        self.assertTrue((staged / "model.safetensors").is_symlink())
+        self.assertEqual((staged / "tokenizer_config.json").read_text(), '{"ok": true}')
+        self.assertEqual(BG.tokenizer_files(staged), BG.tokenizer_files(src))
+        with self.assertRaisesRegex(BG.Refused, "holds none of"):
+            BG.stage_checkpoint(ck, self.root / "lc-missing", stage)
+
+    def test_pinned_snapshot_rule(self):
+        revs = BG.student_revisions()
+        self.assertIn(QWEN_REV, revs)
+        self.assertTrue(BG.is_pinned_snapshot(Path("/c/models--Qwen--Qwen3-0.6B/snapshots") / QWEN_REV, revs))
+        self.assertFalse(BG.is_pinned_snapshot(Path("/c/snapshots") / ("0" * 40), revs))
+        self.assertFalse(BG.is_pinned_snapshot(Path("/c/other") / QWEN_REV, revs))
+
     @unittest.skipUnless(LLAMA_CPP_DIR, "LLAMA_CPP_DIR not set")
     def test_pinned_checkout_accepted(self):
         self.assertEqual(BG.check_checkout(Path(LLAMA_CPP_DIR), BG.read_lock()), BG.read_lock()["commit"])
@@ -522,41 +820,50 @@ class BuildGuards(Tmp):
 
 # --- llama.cpp integration ---------------------------------------------------------------------------
 
-def qwen_tokenizer_cached() -> bool:
+def qwen_snapshot() -> Path | None:
     if not TRAIN_STACK:
-        return False
+        return None
     try:
-        from transformers import AutoTokenizer
-        AutoTokenizer.from_pretrained(QWEN_REPO, revision=QWEN_REV, local_files_only=True)
-        return True
+        from huggingface_hub import try_to_load_from_cache
+        p = try_to_load_from_cache(QWEN_REPO, "tokenizer.json", revision=QWEN_REV)
     except Exception:  # noqa: BLE001
-        return False
+        return None
+    return Path(p).parent if isinstance(p, str) else None
 
 
-INTEGRATION = bool(LLAMA_CPP_DIR and LLAMA_CPP_PYTHON) and qwen_tokenizer_cached()
+SNAPSHOT = qwen_snapshot()
+INTEGRATION = bool(LLAMA_CPP_DIR and LLAMA_CPP_PYTHON) and SNAPSHOT is not None
 INTEGRATION_SKIP = ("needs LLAMA_CPP_DIR (llama.cpp at LLAMA_CPP.lock, built), LLAMA_CPP_PYTHON (the converter venv), "
-                    "torch/transformers and the cached Qwen3-0.6B tokenizer")
+                    "torch/transformers and the cached Qwen3-0.6B snapshot")
+LETTERS_BOOST = (("A", 14.0), ("B", 13.5), ("C", 13.0), (" A", 12.0), (" B", 11.5), (" C", 11.0))
 
 
-def tiny_qwen3_checkpoint(path: Path) -> None:
-    """The smallest Qwen3 checkpoint the converter takes: random weights, the cached Qwen3-0.6B tokenizer."""
+def tiny_qwen3_checkpoint(path: Path, peaked: bool = False) -> None:
+    """The smallest Qwen3 checkpoint the converter takes: random weights, saved by this interpreter's transformers
+    (its tokenizer_config.json is the one the converter venv cannot read; builds use --tokenizer-from the snapshot).
+    ``peaked``: untied output whose letter tokens get logits of about 11-14 after the generation prompt, so the
+    top 10 holds the option letters (for the f16 equivalence test)."""
     import torch
     from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
-    tok = AutoTokenizer.from_pretrained(QWEN_REPO, revision=QWEN_REV, local_files_only=True)
+    import rollout as RO
+    tok = AutoTokenizer.from_pretrained(str(SNAPSHOT), local_files_only=True)
     torch.manual_seed(0)
     cfg = Qwen3Config(vocab_size=len(tok), hidden_size=64, intermediate_size=128, num_hidden_layers=2,
                       num_attention_heads=4, num_key_value_heads=2, head_dim=16, max_position_embeddings=4096,
-                      eos_token_id=tok.eos_token_id, bos_token_id=None, tie_word_embeddings=True)
-    Qwen3ForCausalLM(cfg).save_pretrained(path)
-    # the tokenizer files exactly as cached from the Hub (tok.save_pretrained under transformers 5 writes a
-    # tokenizer_config.json the converter venv's transformers 4.x cannot read)
-    from huggingface_hub import try_to_load_from_cache
-    import shutil
-    for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
-        src = try_to_load_from_cache(QWEN_REPO, name, revision=QWEN_REV)
-        if not isinstance(src, str):
-            raise unittest.SkipTest(f"cached Qwen3-0.6B tokenizer file {name} not found")
-        shutil.copyfile(src, path / name)
+                      eos_token_id=tok.eos_token_id, bos_token_id=None, tie_word_embeddings=not peaked)
+    model = Qwen3ForCausalLM(cfg)
+    if peaked:
+        last = RO.context_ids(tok, [{"role": "user", "content": "x"}])[-1]  # the generation prompt's last token
+        with torch.no_grad():
+            model.model.embed_tokens.weight[last] = 0
+            model.model.embed_tokens.weight[last, 0] = 10.0
+            for text, logit in LETTERS_BOOST:
+                ids = tok(text, add_special_tokens=False)["input_ids"]
+                assert len(ids) == 1, text
+                model.lm_head.weight[ids[0]] = 0
+                model.lm_head.weight[ids[0], 0] = logit / 8.0  # RMS-normalised dim 0 is about sqrt(64) = 8
+    model.save_pretrained(path)
+    tok.save_pretrained(path)
 
 
 @unittest.skipUnless(INTEGRATION, INTEGRATION_SKIP)
@@ -567,8 +874,10 @@ class LlamaCppIntegration(unittest.TestCase):
         cls.root = Path(cls._td.name)
         cls.ckpt = cls.root / "ckpt"
         tiny_qwen3_checkpoint(cls.ckpt)
-        cls.build = BG.build(str(cls.ckpt), LLAMA_CPP_DIR, LLAMA_CPP_PYTHON, str(cls.root / "gguf"))
+        cls.build = BG.build(str(cls.ckpt), LLAMA_CPP_DIR, LLAMA_CPP_PYTHON, str(cls.root / "gguf"),
+                             tokenizer_from=str(SNAPSHOT))
         cls.gguf = cls.root / "gguf" / "model-Q8_0.gguf"
+        cls.record = cls.root / "gguf" / "build.json"
         cls.server = str(Path(LLAMA_CPP_DIR) / "build" / "bin" / "llama-server")
         cls.train, cls.val = toy_split(cls.root, n_val=6, n_val_scen=2)
 
@@ -576,17 +885,31 @@ class LlamaCppIntegration(unittest.TestCase):
     def tearDownClass(cls):
         cls._td.cleanup()
 
+    def argv(self, out, extra=()):
+        return ["llm", "--gguf", str(self.gguf), "--build-record", str(self.record), "--tokenizer", str(SNAPSHOT),
+                "--llama-server", self.server, "--items", self.val, "--warmup-file", self.train,
+                "--out", str(self.root / out), "--threads", "2", *extra]
+
     def llm(self, out, extra=()):
-        return run_main(["llm", "--gguf", str(self.gguf), "--tokenizer", str(self.ckpt), "--llama-server",
-                         self.server, "--items", self.val, "--out", str(self.root / out), "--threads", "2", *extra])
+        return run_main(self.argv(out, extra))
 
     def test_build_record(self):
-        b = json.loads((self.root / "gguf" / "build.json").read_text())
+        b = json.loads(self.record.read_text())
         self.assertEqual(b["llama_cpp_head"], LT.read_flat_lock()["commit"])
+        self.assertEqual(b["quant_type"], "Q8_0")
         self.assertEqual(b["outputs"]["q8_0"]["sha256"], LT.file_sha256(self.gguf))
         self.assertIn("model.safetensors", b["checkpoint_sha256"])
         self.assertEqual(b["commands"]["quantize"]["argv"][-1], "Q8_0")
+        self.assertIn("commit e87e6459b", b["llama_quantize"]["version"])
         self.assertRegex(b["converter_python"]["pip_freeze_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(b["tokenizer_from"], str(SNAPSHOT))
+        self.assertTrue(b["tokenizer_pinned"])
+        self.assertEqual(b["tokenizer_files"], LT.tokenizer_files(SNAPSHOT))
+
+    def test_the_train_venv_tokenizer_files_do_not_convert(self):
+        """Why --tokenizer-from exists: the checkpoint as saved here does not convert."""
+        with self.assertRaisesRegex(BG.Refused, "convert_hf_to_gguf.py exited"):
+            BG.build(str(self.ckpt), LLAMA_CPP_DIR, LLAMA_CPP_PYTHON, str(self.root / "gguf-own"))
 
     def test_end_to_end_twice_deterministic(self):
         rc, err = self.llm("r1")
@@ -596,22 +919,37 @@ class LlamaCppIntegration(unittest.TestCase):
         o1, o2 = self.root / "r1", self.root / "r2"
         self.assertEqual((o1 / "predictions.jsonl").read_bytes(), (o2 / "predictions.jsonl").read_bytes())
         s = json.loads((o1 / "summary.json").read_text())
-        self.assertEqual(s["latency"]["n"], 3)
-        self.assertTrue(s["confirmatory"])
-        self.assertTrue(s["arm_config"]["cache_prompt"])
-        self.assertEqual(s["arm_config"]["gguf_sha256"], LT.file_sha256(self.gguf))
-        self.assertTrue(s["arm_config"]["props_build_info"].startswith("b13761-e87e6459b"))
-        self.assertIn("-np", s["arm_config"]["server_argv"])
+        self.assertEqual(s["latency"]["n"], 6)
+        self.assertTrue(s["confirmatory"], s["confirmatory_reasons"])
+        ac = s["arm_config"]
+        self.assertTrue(ac["cache_prompt"])
+        self.assertEqual(ac["gguf_sha256"], LT.file_sha256(self.gguf))
+        self.assertEqual(ac["build_record"]["problems"], [])
+        self.assertTrue(ac["props"]["build_info"].startswith("b13761-e87e6459b"))
+        self.assertEqual(ac["props"]["total_slots"], 1)
+        argv = ac["server_argv"]
+        self.assertEqual(argv[argv.index("--cache-ram") + 1], "0")
+        self.assertEqual(argv[argv.index("--parallel") + 1], "1")
+        self.assertEqual(ac["ctx"], 4096)
+        self.assertGreater(ac["prompts_tokenize_checked"], 6)
         mem = s["memory"]
-        self.assertEqual(mem["exit_code"], 0)  # the server was stopped by SIGTERM and exited cleanly
-        self.assertGreater(mem["peak_rss_bytes"], 5 * 2**20)
+        srv, cli, base = (mem["processes"][k] for k in ("server", "client", "client_baseline"))
+        self.assertEqual(srv["exit_code"], 0)  # the server was stopped by SIGTERM and exited cleanly
+        self.assertEqual(mem["primary"], "decision_path_peak_rss")
+        self.assertEqual(mem["decision_path_peak_rss_bytes"], srv["peak_rss_bytes"] + cli["peak_rss_bytes"])
+        self.assertEqual(mem["increment_bytes"],
+                         srv["peak_rss_bytes"] + cli["peak_rss_bytes"] - base["peak_rss_bytes"])
+        self.assertFalse(cli["torch_loaded"])
+        self.assertFalse(base["torch_loaded"])
         rows = TC.read_lines(o1 / "latency.jsonl")
-        self.assertEqual(len(rows), 6)
-        for r, rec in zip(rows, TC.read_lines(self.val)):
+        self.assertEqual(len(rows), 9)
+        measured = [r for r in rows if not r["warmup"]]
+        for r, rec in zip(measured, TC.read_lines(self.val)):
             self.assertEqual(r["item_id"], rec["id"])
             self.assertEqual(r["n_calls"], 2 if rec["undirected"] else 1)
-            self.assertTrue(all(c["timings"]["prompt_ms"] >= 0 for c in r["server"]))
-        # predictions validate through the harness CLI and are bound to the manifest
+            self.assertEqual(len(r["server"]), r["n_calls"])
+            server_ms = sum(c["timings"]["prompt_ms"] + c["timings"]["predicted_ms"] for c in r["server"])
+            self.assertGreaterEqual(r["latency_ms"], server_ms)  # the server calls are inside the span
         m = json.loads((o1 / "manifest.json").read_text())
         hs = json.loads((o1 / "harness_summary.json").read_text())
         self.assertEqual(hs["groups"][0]["n"], 6)
@@ -624,8 +962,104 @@ class LlamaCppIntegration(unittest.TestCase):
         s = json.loads((self.root / "r4" / "summary.json").read_text())
         self.assertEqual(len(s["arm_config"]["shot_ids"]), 4)
         self.assertFalse(s["arm_config"]["cache_prompt"])
+        self.assertFalse(s["confirmatory"])
+        self.assertIn("--cache-prompt off", s["confirmatory_reasons"])
         rows = TC.read_lines(self.root / "r4" / "latency.jsonl")
         self.assertTrue(all(c["timings"]["cache_n"] == 0 for r in rows for c in r["server"]))
+
+    def test_tokenizer_not_the_builds_refused(self):
+        tok = self.root / "tok-other"
+        shutil.copytree(SNAPSHOT, tok, ignore=shutil.ignore_patterns("*.safetensors"))
+        (tok / "chat_template.jinja").write_text("{{ messages }}")
+        argv = self.argv("rt")
+        argv[argv.index("--tokenizer") + 1] = str(tok)
+        rc, err = run_main(argv)
+        self.assertEqual(rc, 2)
+        self.assertIn("--tokenizer files differ", err)
+
+    def test_server_killed_when_the_run_fails(self):
+        started = []
+        real_server, real_child = LT.Server, LT.run_child
+
+        class Spy(real_server):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                started.append(self.proc.pid)
+
+        def child(kind, payload):
+            if kind == "llm":
+                raise LT.Refused("injected failure after the server is healthy")
+            return real_child(kind, payload)
+        with mock.patch.object(LT, "Server", Spy), mock.patch.object(LT, "run_child", child):
+            rc, err = self.llm("rf")
+        self.assertEqual(rc, 2)
+        self.assertIn("injected failure", err)
+        self.assertEqual(len(started), 1)
+        self.assertFalse(pid_alive(started[0]))
+
+    def test_terminated_harness_leaves_no_server(self):
+        env = dict(os.environ, HF_HUB_OFFLINE="1")
+        h = subprocess.Popen([sys.executable, str(HERE / "latency.py"), *self.argv("rk")], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def servers():
+            out = subprocess.run(["pgrep", "-f", str(self.gguf)], capture_output=True, text=True).stdout.split()
+            return [int(p) for p in out if int(p) != h.pid]
+        deadline, seen = time.monotonic() + 120, []
+        while time.monotonic() < deadline and not seen and h.poll() is None:
+            seen = servers()
+            time.sleep(0.05)
+        self.assertTrue(seen, "the harness never started llama-server")
+        h.send_signal(signal.SIGTERM)
+        self.assertEqual(h.wait(60), 128 + signal.SIGTERM)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(pid_alive(p) for p in seen):
+            time.sleep(0.1)
+        self.assertFalse(any(pid_alive(p) for p in seen), f"llama-server {seen} outlived the harness")
+
+
+@unittest.skipUnless(INTEGRATION, INTEGRATION_SKIP)
+class F16Equivalence(unittest.TestCase):
+    """The llama-server path and ``prompting.LocalModel`` (HF, fp32) give the same letter probabilities on the same
+    checkpoint (f16 GGUF, so only f16 rounding separates them) and the same items. Tolerance: 2e-3 absolute on
+    every normalised letter probability and on the option mass."""
+    TOL = 2e-3
+
+    def test_letter_probabilities_agree(self):
+        import prompting as PR
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = root / "ckpt"
+            tiny_qwen3_checkpoint(ckpt, peaked=True)
+            BG.build(str(ckpt), LLAMA_CPP_DIR, LLAMA_CPP_PYTHON, str(root / "gguf"), tokenizer_from=str(SNAPSHOT),
+                     outtype="f16")
+            gguf = root / "gguf" / "model-f16.gguf"
+            tok = AutoTokenizer.from_pretrained(str(SNAPSHOT), local_files_only=True)
+            model = AutoModelForCausalLM.from_pretrained(str(ckpt), dtype="float32")
+            recs = rendered_records(6, ["toy-eq"], seed=5)
+            port = LT.free_port()
+            srv = LT.Server(LT.server_argv(str(Path(LLAMA_CPP_DIR) / "build" / "bin" / "llama-server"), str(gguf),
+                                           port, 4096, 2, 0), port, root / "server.log")
+            try:
+                srv.wait_healthy()
+                conn = LT.ServerConn(port)
+                server_be = LT.llm_backend(LT.ServerPost(tok, conn, True).post, "m", None)
+                local_be = LT.llm_backend(PR.LocalModel(model, tok).post, "m", None)
+                n_letter_mass = 0
+                for r in recs:
+                    a, b = server_be.decide(r), local_be.decide(r)
+                    self.assertAlmostEqual(a["option_mass"], b["option_mass"], delta=self.TOL)
+                    n_letter_mass += b["option_mass"] > 0.5
+                    for k in b["actions"]:
+                        self.assertAlmostEqual(a["actions"][k], b["actions"][k], delta=self.TOL, msg=(r["id"], k))
+                    if "orientation" in b:
+                        for k in b["orientation"]:
+                            self.assertAlmostEqual(a["orientation"][k], b["orientation"][k], delta=self.TOL)
+                conn.close()
+                self.assertEqual(n_letter_mass, len(recs))  # the letters are in the top 10: a non-trivial comparison
+            finally:
+                srv.kill()
 
 
 if __name__ == "__main__":
