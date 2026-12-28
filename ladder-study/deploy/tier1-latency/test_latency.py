@@ -547,7 +547,15 @@ def tiny_qwen3_checkpoint(path: Path) -> None:
                       num_attention_heads=4, num_key_value_heads=2, head_dim=16, max_position_embeddings=4096,
                       eos_token_id=tok.eos_token_id, bos_token_id=None, tie_word_embeddings=True)
     Qwen3ForCausalLM(cfg).save_pretrained(path)
-    tok.save_pretrained(path)
+    # the tokenizer files exactly as cached from the Hub (tok.save_pretrained under transformers 5 writes a
+    # tokenizer_config.json the converter venv's transformers 4.x cannot read)
+    from huggingface_hub import try_to_load_from_cache
+    import shutil
+    for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
+        src = try_to_load_from_cache(QWEN_REPO, name, revision=QWEN_REV)
+        if not isinstance(src, str):
+            raise unittest.SkipTest(f"cached Qwen3-0.6B tokenizer file {name} not found")
+        shutil.copyfile(src, path / name)
 
 
 @unittest.skipUnless(INTEGRATION, INTEGRATION_SKIP)
