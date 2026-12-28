@@ -44,11 +44,17 @@ What this runner does
   ``LGBM_FIXED``), each point scored by 5-fold scenario-grouped CV (``GroupKFold`` on ``scenario``) over
   the WHOLE train file (no calibration hold-out: calibration is on val), selected by mean log-loss (ties:
   first grid point). The final model is refit on all of train. Grid, per-fold scores, each fold's held-out
-  scenarios and the choice go to the manifest config. Seeds: LR is deterministic; LightGBM gets
-  ``random_state=seed``, ``deterministic=True``, ``force_col_wise=True``, one thread.
+  scenarios and the choice go to the manifest config.
+* **Seeds (lead decision, review round 3): the classical arms do not depend on the seed.** LR (lbfgs) and
+  LightGBM (``subsample`` and ``colsample_bytree`` 1.0, no bagging or feature subsampling, ``deterministic=True``,
+  ``force_col_wise=True``, one thread) are deterministic given the data, and the CV folds are unshuffled
+  ``GroupKFold``. Task 1.1 therefore needs ONE run per model; seed replicates are identical copies and
+  meaningless as replicates (a test pins this). ``--seed`` is kept only as a recorded parameter (the
+  prediction's ``seed``, LightGBM's ``random_state``, the run id), and every manifest config says so in
+  ``seed_dependence`` (``SEED_DEPENDENCE``). The grids are unchanged.
 * **Orientation** (lead decision, review round 1). Each arm has an orienter of its own kind: the LR arm a
   LogisticRegression, the LightGBM arm an LGBMClassifier, with the same grid and the same 5-fold
-  scenario-grouped CV rule (log-loss), seeded by ``--seed``. Training subset and features are the pilot
+  scenario-grouped CV rule (log-loss); like the arms it does not depend on the seed. Training subset and features are the pilot
   orienter's: train's undirected items causal in exactly one order, target "``from`` is the source"
   (``label == causal``), features ``pilot/classical.py::orient_feats(r, "evidence")`` (each end's value
   and observation count, direction). It names the source end of each undirected val item (p >= 0.5:
@@ -154,6 +160,10 @@ LGBM_GRID = [{"num_leaves": nl, "learning_rate": lr, "n_estimators": 200}
              for nl in (7, 15) for lr in (0.03, 0.1)]
 LGBM_FIXED = {"min_child_samples": 20, "reg_lambda": 1.0, "subsample": 1.0, "colsample_bytree": 1.0,
               "deterministic": True, "force_col_wise": True, "n_jobs": 1, "verbose": -1}
+
+SEED_DEPENDENCE = ("none: LR (lbfgs) and LightGBM (no bagging or feature subsampling) are deterministic given "
+                   "data; Task 1.1 needs one run per model, seed replicates are meaningless; --seed is a recorded "
+                   "parameter only")
 
 TECH_RAW = "classical-raw"
 TECH_TEMP = "classical-temperature"
@@ -335,10 +345,14 @@ def vector_sha256(p) -> str:
 def score_saved(run_dir: str | os.PathLike, records: list[dict]) -> dict:
     """For P-07: reload a raw or temperature run's saved model and orienter (hashes checked against the
     manifest) and score ``records``: raw p, p rescaled by T_all, and orientations. Feeding it the val
-    records must reproduce ``config.val_p_raw_sha256``. It reads no file but the run's own; guarding
-    test or real inputs is the caller's (the analysis run's) job."""
+    records must reproduce ``config.val_p_raw_sha256`` bit for bit on the same host and build; elsewhere
+    compare with a tolerance against the raw run's saved ``p_causal`` (README). Platt runs are refused. It
+    reads no file but the run's own; guarding test or real inputs is the caller's (the analysis run's) job."""
     rd = Path(run_dir)
     cfg = json.loads((rd / "manifest.json").read_text(encoding="utf-8"))["config"]
+    if cfg.get("technique") not in (TECH_RAW, TECH_TEMP):
+        raise Refused(f"{rd} is a {cfg.get('technique')!r} run; score_saved scores only {TECH_RAW!r} and "
+                      f"{TECH_TEMP!r} runs (an exploratory Platt run is never used for test or real scoring)")
     art = cfg["artifacts"]
     loaded = {}
     for role in ("model", "orienter"):
@@ -470,6 +484,7 @@ def _arm(kind: str, seed: int, train: list[dict], val: list[dict], exploratory_p
                               "training_subset": "train's undirected items causal in exactly one order "
                                                  "(pilot Orienter's); target label == causal (from is source)",
                               "n_train_items": len(osub), "seed": seed,
+                              "seed_dependence": SEED_DEPENDENCE,
                               "n_val_undirected": int(sum(bool(r["undirected"]) for r in val))},
                  "val_p_raw_sha256": vector_sha256(p_raw)}
     variants = [(TECH_RAW, p_raw, {"method": "none (raw model probabilities)", **calib}, model),
@@ -529,7 +544,7 @@ def _run(train_path, val_path, out_dir, seed, models, exploratory_platt, repo_di
         "n_train": len(train), "n_val": len(val), "n_train_scenarios": len({r["scenario"] for r in train}),
         "n_val_scenarios": len({r["scenario"] for r in val}),
         "train_pos_rate": float(np.mean(targets(train, CAUSAL))), "val_pos_rate": float(np.mean(y_val)),
-        "versions": versions(models)}
+        "versions": versions(models), "seed_dependence": SEED_DEPENDENCE}
     plans = []
     for kind in models:
         started = _now()

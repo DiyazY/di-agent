@@ -270,10 +270,17 @@ cd ladder-study
     every grid point's per-fold log-loss, each fold's held-out scenarios and the choice.
 - **Orientation (lead decision, round 1).** Each arm has its own orienter: LR for the LR arm, `LGBMClassifier` for
   the LightGBM arm.
-  - It uses the same grid and CV rule as the arm, seeded by `--seed`.
+  - It uses the same grid and CV rule as the arm.
   - It is trained on the pilot orienter's subset (train's undirected items causal in exactly one order), with the
     pilot's `orient_feats(r, "evidence")`.
   - The config records its estimator, grid, CV and choice. `n_wrong_orientation` is in the index next to macro-F1.
+- **Seeds (lead decision, round 3).** The classical arms do not depend on the seed.
+  - LR (lbfgs) and LightGBM (no bagging or feature subsampling, `deterministic`, one thread) are deterministic given
+    the data, and `GroupKFold` is unshuffled.
+  - **Task 1.1 needs ONE run per model**; seed replicates are identical copies and meaningless as replicates.
+  - `--seed` is kept only as a recorded parameter: the prediction's `seed`, LightGBM's `random_state` and the run id.
+  - Every manifest config carries `seed_dependence`, and a test pins the invariance (seed 0 and seed 1 give
+    identical predictions). The grids are unchanged.
 - **Runs.** One directory per run, `<model_id>-<variant>-seed<seed>/`, holding `predictions.jsonl`, `summary.json`,
   `manifest.json` and `model/`. The variants are:
   - `classical-raw`: uncalibrated.
@@ -289,6 +296,13 @@ cd ladder-study
     T_all, and the orientations.
   - On the val records, the raw p must hash to the config's `val_p_raw_sha256` (sha256 of the little-endian float64
     vector). That shows the reloaded model is the one T_all was fitted for. It is tested.
+  - That hash is bit-exact only on the same host and build. P-07 checks `val_p_raw_sha256` when it runs on the same
+    host or build. Otherwise (another host, BLAS or OpenMP build), a last-ulp difference in LR's dot product or
+    LightGBM's tree sums would fail the hash even though the model is the same. P-07 then falls back to a tolerance
+    check: `np.allclose(p_raw, saved, rtol=0, atol=1e-12)` against the raw run's saved val predictions (the
+    `p_causal` of `<model_id>-raw-seed<seed>/predictions.jsonl`; `json.dumps` round-trips float64 exactly).
+  - `score_saved` refuses a `classical-platt-exploratory` run: exploratory output is never used for test or real
+    scoring.
 - **All or nothing.**
   - Every model, the CV, the calibration, an in-memory harness evaluation (`H.evaluate`, scored count = val count)
     and the manifests are computed before the first directory is made.

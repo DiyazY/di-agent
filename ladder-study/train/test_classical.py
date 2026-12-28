@@ -371,6 +371,50 @@ class EndToEnd(ToySplit):
         self.assertEqual((self.root / "out" / "classical-lr-seed0.json").read_bytes(), first)
         self.assertEqual(json.loads((self.root / "out" / "classical-lr-seed1.json").read_text())["seed"], 1)
 
+    def _p_and_orient(self, index):
+        out = {}
+        for r in index["runs"]:
+            ps = read_lines(Path(r["dir"]) / "predictions.jsonl")
+            out[r["technique"]] = [(p["item_id"], p["p_causal"], p.get("orientation")) for p in ps]
+        return out
+
+    def _check_seed_invariant(self, models):
+        a, b = self._run(models, out="s0", seed=0), self._run(models, out="s1", seed=1)
+        self.assertEqual(self._p_and_orient(a), self._p_and_orient(b))  # seed replicates are identical copies
+        m = json.loads((Path(a["runs"][0]["dir"]) / "manifest.json").read_text())
+        self.assertEqual(m["config"]["seed_dependence"], C.SEED_DEPENDENCE)
+        self.assertTrue(C.SEED_DEPENDENCE.startswith("none"))
+
+    def test_seed_invariant(self):
+        self._check_seed_invariant(["lr"])
+
+    @unittest.skipUnless(HAVE_LGBM, SKIP_MSG)
+    def test_seed_invariant_lgbm(self):
+        self._check_seed_invariant(["lgbm"])
+
+    def test_score_saved_refuses_platt_run(self):
+        index = self._run(["lr"], exploratory_platt=True)
+        rd = next(r["dir"] for r in index["runs"] if r["technique"] == C.TECH_PLATT)
+        with self.assertRaises(C.Refused) as cm:
+            C.score_saved(rd, read_lines(self.val))
+        self.assertIn("exploratory", str(cm.exception))
+
+    def test_write_failure_into_existing_out_keeps_only_foreign_files(self):
+        out = self.root / "out"
+        out.mkdir()
+        (out / "keep.txt").write_text("not ours")
+        orig = C.run_harness
+        n = []
+
+        def flaky(*a, **k):
+            n.append(1)
+            if len(n) == 2:
+                raise C.Refused("injected")
+            return orig(*a, **k)
+        with mock.patch.object(C, "run_harness", flaky), self.assertRaises(C.Refused):
+            self._run(["lr"])
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["keep.txt"])
+
     def test_existing_index_refused(self):
         out = self.root / "out"
         out.mkdir()
