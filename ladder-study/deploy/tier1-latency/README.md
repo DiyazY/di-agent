@@ -65,7 +65,7 @@ two command logs. `--outtype f16` (tests only) stops before quantising; `latency
 # classical: a raw or temperature run directory written by train/classical.py
 python ladder-study/deploy/tier1-latency/latency.py classical --run-dir <run dir> \
     --items <split>/tier1/val.jsonl --warmup-file <split>/tier1/train.jsonl --out <out>
-# LLM: RPi4 (CPU) defaults; on the Jetson add --ngl 99 --tegrastats /usr/bin/tegrastats
+# LLM: RPi4 (CPU) defaults; on the Jetson add --ngl 99 --tegrastats /usr/bin/tegrastats (classical: --tegrastats)
 HF_HUB_OFFLINE=1 python ladder-study/deploy/tier1-latency/latency.py llm --gguf <dir>/model-Q8_0.gguf \
     --build-record <dir>/build.json --tokenizer <the snapshot dir the build used> \
     --llama-server <llama.cpp>/build/bin/llama-server \
@@ -87,8 +87,10 @@ refused until `STUDY.lock`'s `real_set_*` freeze fields are filled.
 `--cache-prompt on`, `--warmup >= 1`, the default `--ctx`, and `--ngl 0` (or `--ngl > 0` with `--tegrastats`);
 otherwise `confirmatory_reasons` lists what is missing. Memory: the primary figure is the decision path's summed peak
 RSS (classical: the timed child; LLM: llama-server + the client child), with each arm's increment over a baseline
-child that imports the same modules and loads no model; on the Jetson (`--ngl > 0`) the primary figure is the
-`tegrastats` RAM peak minus its pre-run sample.
+child that imports the same modules and loads no model. With `--tegrastats` (the Jetson, where CUDA memory is not in
+RSS) the primary figure of **both** arms is the `tegrastats` RAM peak minus its pre-run sample, so the classical run
+on the Jetson needs `--tegrastats` too; the RSS figures stay as secondary fields. llama-server and tegrastats run in
+their own process group and, on Linux, with `PR_SET_PDEATHSIG=SIGKILL`, so not even a SIGKILLed harness orphans them.
 
 Out of scope: the `prompting-constrained` tier-1 variant (P-03 measures the confirmatory text variants, zero-shot and
 4-shot) and energy (D-06: no power meter).
