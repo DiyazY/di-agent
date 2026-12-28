@@ -218,6 +218,31 @@ class Helpers(Tmp):
         (tokdir / "chat_template.jinja").write_text("x")  # a tokenizer file the build did not use
         self.assertTrue(LT.check_build_record(make_record(gguf, self.root / "missing"), sha, str(tokdir), lock))
 
+    def test_llm_confirmatory_reasons(self):
+        import argparse
+        ok = argparse.Namespace(cache_prompt="on", ctx=None, ngl=0, tegrastats=None)
+        good = {"tokenizer_pinned": True}
+        self.assertEqual(LT.llm_reasons(ok, True, [], good), [])
+        self.assertEqual(LT.llm_reasons(argparse.Namespace(cache_prompt="on", ctx=4096, ngl=0, tegrastats=None),
+                                        True, [], good), [])
+        self.assertEqual(LT.llm_reasons(argparse.Namespace(cache_prompt="on", ctx=None, ngl=99, tegrastats="t"),
+                                        True, [], good), [])
+        cases = [
+            (ok, False, [], good, "not at LLAMA_CPP.lock's commit"),
+            (ok, True, ["record problem"], good, "record problem"),
+            (ok, True, [], {"tokenizer_pinned": False}, "tokenizer_pinned false"),
+            (argparse.Namespace(cache_prompt="off", ctx=None, ngl=0, tegrastats=None), True, [], good,
+             "--cache-prompt off"),
+            (argparse.Namespace(cache_prompt="on", ctx=2048, ngl=0, tegrastats=None), True, [], good,
+             "--ctx 2048 is not the default"),
+            (argparse.Namespace(cache_prompt="on", ctx=None, ngl=99, tegrastats=None), True, [], good,
+             "--ngl > 0 without --tegrastats"),
+        ]
+        for a, pinned, problems, rec, text in cases:
+            r = LT.llm_reasons(a, pinned, problems, rec)
+            self.assertEqual(len(r), 1, (text, r))
+            self.assertIn(text, r[0])
+
     def test_nproc_uses_the_affinity_mask_where_available(self):
         if hasattr(os, "sched_getaffinity"):
             self.assertEqual(LT.nproc(), len(os.sched_getaffinity(0)))
@@ -501,6 +526,8 @@ class ClassicalArm(Tmp):
         with mock.patch.object(config, "read_lock", return_value=filled), \
                 mock.patch.object(H, "_frozen_candidates_hash", return_value=sha), \
                 mock.patch.object(tempfile, "tempdir", str(watched)), \
+                mock.patch.object(tempfile, "mkdtemp", side_effect=AssertionError("a real-set run made a temp dir")), \
+                mock.patch.object(tempfile, "mkstemp", side_effect=AssertionError("a real-set run made a temp file")), \
                 mock.patch.dict(os.environ, {"TMPDIR": str(watched)}):
             rc, err = self.latency(out, items=cand, extra=("--real-set-run",))
         self.assertEqual(rc, 0, err)
@@ -966,6 +993,27 @@ class LlamaCppIntegration(unittest.TestCase):
         self.assertIn("--cache-prompt off", s["confirmatory_reasons"])
         rows = TC.read_lines(self.root / "r4" / "latency.jsonl")
         self.assertTrue(all(c["timings"]["cache_n"] == 0 for r in rows for c in r["server"]))
+
+    def test_gpu_layers_ctx_and_tegrastats(self):
+        """--ngl 99 (Metal here) with a non-default --ctx and no tegrastats: not confirmatory, both reasons; with a
+        fake tegrastats (canned RAM lines), the primary memory figure is its peak minus its first sample."""
+        rc, err = self.llm("rg", extra=("--ngl", "99", "--ctx", "2048"))
+        self.assertEqual(rc, 0, err)
+        s = json.loads((self.root / "rg" / "summary.json").read_text())
+        self.assertFalse(s["confirmatory"])
+        self.assertTrue(any("--ctx 2048" in r for r in s["confirmatory_reasons"]))
+        self.assertTrue(any("without --tegrastats" in r for r in s["confirmatory_reasons"]))
+        self.assertEqual(s["memory"]["primary"], "decision_path_peak_rss")
+        fake = self.root / "tegrastats"
+        fake.write_text("#!/bin/sh\necho 'RAM 2000/7620MB (lfb 1x4MB) CPU [1%@100]'\n"
+                        "while true; do echo 'RAM 2600/7620MB (lfb 1x4MB) CPU [9%@100]'; sleep 0.1; done\n")
+        fake.chmod(0o755)
+        rc, err = self.llm("rt2", extra=("--ngl", "99", "--tegrastats", str(fake)))
+        self.assertEqual(rc, 0, err)
+        s = json.loads((self.root / "rt2" / "summary.json").read_text())
+        self.assertTrue(s["confirmatory"], s["confirmatory_reasons"])
+        self.assertEqual(s["memory"]["primary"], "tegrastats_peak_minus_baseline")
+        self.assertEqual(s["memory"]["primary_bytes"], 600 * 2**20)
 
     def test_tokenizer_not_the_builds_refused(self):
         tok = self.root / "tok-other"

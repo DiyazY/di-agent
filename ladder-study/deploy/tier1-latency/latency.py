@@ -926,14 +926,29 @@ def binary_version(binary: str) -> str:
     return (p.stdout + p.stderr).strip()
 
 
+def llm_reasons(a, pinned: bool, problems: list[str], record: dict) -> list[str]:
+    """Why an LLM run is not confirmatory (empty: it is); module docstring 'Confirmatory'."""
+    reasons = []
+    if not pinned:
+        reasons.append("llama-server is not at LLAMA_CPP.lock's commit (--allow-unpinned)")
+    reasons += problems
+    if record.get("tokenizer_pinned") is not True:
+        reasons.append("the build's tokenizer files are not a pinned Hub snapshot (tokenizer_pinned false)")
+    if a.cache_prompt != "on":
+        reasons.append("--cache-prompt off")
+    ctx = DEFAULT_CTX if a.ctx is None else a.ctx
+    if ctx != DEFAULT_CTX:
+        reasons.append(f"--ctx {ctx} is not the default {DEFAULT_CTX}")
+    if a.ngl > 0 and not a.tegrastats:
+        reasons.append("--ngl > 0 without --tegrastats: GPU memory is not measured")
+    return reasons
+
+
 def measure_llm(a, items: dict, warm: dict, tmp: Path | None) -> dict:
     import prompting as PR  # noqa: PLC0415
-    reasons = []
     lock = read_flat_lock()
     version = binary_version(a.llama_server)
     pinned = check_pinned(version, lock, a.allow_unpinned)
-    if not pinned:
-        reasons.append("llama-server is not at LLAMA_CPP.lock's commit (--allow-unpinned)")
     if not Path(a.gguf).is_file():
         raise Refused(f"--gguf {a.gguf} is not a file")
     if not a.build_record or not Path(a.build_record).is_file():
@@ -944,9 +959,7 @@ def measure_llm(a, items: dict, warm: dict, tmp: Path | None) -> dict:
     if problems and not a.allow_unpinned:
         raise Refused("the GGUF/tokenizer are not the build record's: " + "; ".join(problems) +
                       " (--allow-unpinned runs it with confirmatory: false)")
-    reasons += problems
-    if record.get("tokenizer_pinned") is not True:
-        reasons.append("the build's tokenizer files are not a pinned Hub snapshot (tokenizer_pinned false)")
+    reasons = llm_reasons(a, pinned, problems, record)
     shots = shot_ids = None
     if a.shots == 4:
         if not a.shots_train:
@@ -957,13 +970,7 @@ def measure_llm(a, items: dict, warm: dict, tmp: Path | None) -> dict:
         except PR.Refused as e:
             raise Refused(str(e)) from e
     cache = a.cache_prompt == "on"
-    if not cache:
-        reasons.append("--cache-prompt off")
     ctx = DEFAULT_CTX if a.ctx is None else a.ctx
-    if ctx != DEFAULT_CTX:
-        reasons.append(f"--ctx {ctx} is not the default {DEFAULT_CTX}")
-    if a.ngl > 0 and not a.tegrastats:
-        reasons.append("--ngl > 0 without --tegrastats: GPU memory is not measured")
     tok = load_tokenizer(a.tokenizer)
     model_id = f"gguf:{Path(a.gguf).name}"
     technique = f"gguf-{'4shot' if a.shots == 4 else 'zeroshot'}"
