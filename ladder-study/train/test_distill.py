@@ -275,10 +275,13 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
 
     def test_answer_target_is_exactly_the_letter(self):
         rows = [tr1(R[0], "action", "A) Record it: the source drives the target.", True),
-                tr1(R[2], "orientation", " b.\n", True)]
-        convs = {c.item_id: c for c in D.build(self.dcfg(rows, variant="answer"))[0]}
+                tr1(R[2], "orientation", "b.\n", True),
+                tr1(R[1], "action", " B", True)]   # leading whitespace: the first token has no letter
+        convs, rep, _ = D.build(self.dcfg(rows, variant="answer"))
+        convs = {c.item_id: c for c in convs}
         self.assertEqual(convs[R[0]["id"] + "#action"].messages[-1], {"role": "assistant", "content": "A"})
         self.assertEqual(convs[R[2]["id"] + "#orientation"].messages[-1], {"role": "assistant", "content": "B"})
+        self.assertEqual((rep["unreadable"], rep["kept"]), (1, 2))
 
     def test_reasoning_variant_keeps_the_full_completion(self):
         rows = [tr1(R[0], "action", self.PROSE, True, variant="reasoning")]
@@ -286,10 +289,13 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
         self.assertEqual((c.messages[-1]["content"], rep["unreadable"]), (self.PROSE, 0))
 
     def test_strict_letter_is_the_decider_rule(self):
-        for text, want in (("A", "A"), ("b", "B"), ("C)", "C"), ("B.", "B"), (" A\n", "A"), ("(B)", None),
+        for text, want in (("A", "A"), ("b", "B"), ("C)", "C"), ("B.", "B"), (" A\n", None), ("\nA", None), ("(B)", None),
                            ("A,", None), ("D", None), ("Answer: A", None), ("", None)):
             with self.subTest(text=text):
                 self.assertEqual(D.strict_letter(text, 3), want)
+        for tok, want in (("A", "A"), (" A", "A"), ("\n", None), ("A,", None), ("A.", "A"), ("<|im_end|>", None)):
+            with self.subTest(token=tok):
+                self.assertEqual(D.token_letter(tok, 3), want)
 
     def test_first_token_disagreeing_with_decision_correct_refuses_the_file(self):
         # the first word "B" is the decider's letter, whatever the prose after it says

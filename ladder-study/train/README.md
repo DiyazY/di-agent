@@ -5,7 +5,7 @@ The Stage-1 training code (plan Tasks 1.4–1.8). The framework-free modules hol
 
 | Module | Holds | Plan |
 |---|---|---|
-| `reward.py` | `rl_reward(pred, rec, gate)`: the pre-registered RL reward of a tier-2 review or Explain episode (decided by the dataset record; transcript always required), scored by `eval/harness.py::score_item` with the redacted gate (gate fail −1; pass: +1 correct, −1 wrong, −0.3 undecided; Explain +1 / −1). Refuses any other item kind. Never returns the gate's violations. `rl_reward_tier1(pred, rec)`: the tier-1 reward of one decider answer under decision D-18 (no decision letter readable by `distill.strict_letter` −1; readable: `metrics.UTILITY_VALUE` of `rollout.tier1_outcome`, +1 correct, −1 wrong, −0.3 the action question's defer); tier-1, non-tier-0-settled records only; a prediction claiming another tier refused, and `rl_reward` refuses tier-1 records | "RL reward" (Stage 1 design), D-18 |
+| `reward.py` | `rl_reward(pred, rec, gate)`: the pre-registered RL reward of a tier-2 review or Explain episode (decided by the dataset record; transcript always required), scored by `eval/harness.py::score_item` with the redacted gate (gate fail −1; pass: +1 correct, −1 wrong, −0.3 undecided; Explain +1 / −1). Refuses any other item kind. Never returns the gate's violations. `rl_reward_tier1(pred, rec)`: the tier-1 reward of one decider answer under decision D-18 (no decision letter −1, read as the evaluation decider reads it: `tier1_llm.letter_probs` on the first generated token, `pred["first_token"]`, which GRPO passes; a text-only prediction falls back to `distill.strict_letter`, the first word, none when the text starts with whitespace, the closest reading available without tokens; readable: `metrics.UTILITY_VALUE` of `rollout.tier1_outcome`, +1 correct, −1 wrong, −0.3 the action question's defer); tier-1, non-tier-0-settled records only; a prediction claiming another tier refused, and `rl_reward` refuses tier-1 records | "RL reward" (Stage 1 design), D-18 |
 | `budget.py` | `GpuBudget` / `GpuBudget.from_config` (wall time × GPUs against the cap, less a DPO/RL warm start; `pre_charge` adds GPU-hours the arm spent before the run, a DPO arm's sampling) and `run_steps`, which stops before a step would pass the cap and charges a step that raises | "Matched budget"; Task 1.4 |
 | `config.py` | `load_config` / `make_config`: technique, tier, pinned student (resolved from `STUDY.lock`, exact `org/repo@<40-hex>`), seed, lr, batch, LoRA r/alpha, steps, cap, warm start (`warm_start_gpu_hours` > 0 and `warm_start_adapter`, the SFT run directory, both required for DPO/GRPO and refused for SFT/distill), sample-dump cadence, for DPO only `preference_samples` (same path rules as the teacher traces; `load_config(..., sampling=True)`, the sampler's reading, requires that it not exist yet) and `dpo_beta` (default 0.1), for GRPO only `grpo_group_size`, `grpo_temperature`, `grpo_kl_coef`, `max_new_tokens` (defaults `GRPO_DEFAULTS`: 8, 1.0, 0.04, 1024), `device` (`auto` \| `cuda` \| `mps` \| `cpu`, default `auto`; see "Device" below), and for distillation only `distill_variant` (`answer` \| `reasoning`) and `teacher_traces` (not under or named after a held-out directory -- val, validation, test, dev, heldout, case-insensitive -- and not a train file); unknown or duplicate keys refused; training data must be existing `tier<tier>/train.jsonl` files of the config's own tier (val/validation/test/dev/heldout directories in any case, track's held-out paths, `real*` and repeated paths refused). `seed_everything` (also seeds MPS when available). `resolve_device`, `device_class` | Tasks 1.5–1.8 |
 | `manifest.py` | `build_manifest` / `write_run_manifest`: the run manifest via `track/track.py`, held-out guard first; refuses a budget that is not the config's and records cap, warm start, run cap and `overran` under `budget`; hashes the teacher traces (distillation) or the preference samples (DPO) with the training data; `teacher_version_id` required for distillation and refused otherwise | run tracking |
@@ -56,16 +56,20 @@ Choices the plan does not fix, made here or flagged:
 - Tier-1 distillation has no labelgen gate. Decision D-18 (2026-12-28): "tier 1 uses the frozen +1/−1/−0.3 reward with the gate step read as 'a parseable decision letter' (unparseable → −1); stated as the reading of the frozen reward, not a change. Same reading for tier-1 DPO pairs (Task 1.7) and tier-1 distillation rejection (Task 1.6)."
   So a tier-1 trace is kept only when its letter is readable and `decision_correct` (cross-checked against the gold
   letter); an unreadable trace is counted `unreadable` before `wrong`, as tier 2 counts `gate_failed` first.
-  Readable means: the `answer` arm, by `distill.strict_letter` (the evaluation decider's first-word reading); the
+  Readable means: the `answer` arm, by `distill.strict_letter` (the first word through `letter_probs`, none when the
+  completion starts with whitespace: teacher traces are text only, so this is the closest available reading of the
+  decider's first-token letter); the
   `reasoning` arm, by `tier1_llm.parse_letter` (the reader its correctness cross-check already used).
 - Tier-1 `answer` distillation trains exactly the decision letter the evaluation decider reads (the completion's first
   word through `tier1_llm.letter_probs`); a trace without such a letter is dropped (`unreadable`), never
   guessed. Tier-2 `answer` drops every reasoning field but keeps the assistant contents (tool calls and the cited
   answer the gate checked): free-text reasoning inside a tier-2 answer (its `analysis`) cannot be stripped
   mechanically.
-- The tier-1 `reasoning` variant trains with thinking on, while the tier-1 evaluation decider runs thinking off
-  (`reasoning_effort` "none", one-token letters). Open train/eval question flagged for the user (D-19); not
-  resolved in code.
+- The tier-1 `reasoning` variant trains with thinking on, while the standard tier-1 evaluation decider runs
+  thinking off (`reasoning_effort` "none", one-token letters). Settled by decision D-19(ii) (2026-12-28): the
+  reasoning-distilled tier-1 model is evaluated with thinking on, the letter read after the reasoning ends
+  (`tier1_llm.parse_letter` on the post-`</think>` text), reported as its own condition. No evaluation code for that
+  condition is in `train/`.
 - Orientation gold for an undirected candidate causal in neither order is `C` (unclear). Side effect: a teacher that
   always answers "unclear" passes the rejection rule on every non-causal undirected pair (and only on those).
 
@@ -81,11 +85,14 @@ DPO (Task 1.7), choices the plan does not fix:
   A gate-failed sample is rejected whatever its outcome, undecided included (the gate decides first, as in the RL
   reward).
 - Tier 1 (decision D-18: the gate step is "a parseable decision letter"): chosen = a readable letter
-  (`distill.strict_letter`) that is correct; rejected = no readable letter (empty or prose completions, whatever the
-  file's outcome, which the decider's reading makes `undecided`) or wrong; a readable undecided sample (the action
+  (`distill.token_letter` of the sample's `first_token`) that is correct; rejected = no readable letter (empty or
+  prose completions, a whitespace or stop first token; their outcome is `undecided`) or wrong; a readable undecided sample (the action
   question's C, defer) is dropped -- mirroring tier 2's gate-failed-or-wrong / gate-passed-undecided. Counts still add
   up: samples = chosen + rejected + dropped.undecided. A tier-1 sample's outcome is cross-checked one way: `correct`
-  iff the decider's first-token letter is the gold letter; wrong vs undecided is taken from the file.
+  is refused unless it equals `rollout.tier1_outcome` on its `first_token` (correct, wrong and undecided all
+  recomputed; nothing is trusted from the file). One rendering on both sides (edge whitespace is not identity, but
+  "\nA" has first token "\n" and no letter while "A" is correct) is dropped from both sides as `ambiguous`; a
+  tier-2 episode on both sides still refuses the file.
 - Pairs per item: min(#distinct chosen, #distinct rejected), each distinct completion in at most one pair, chosen by a
   shuffle seeded with (seed, item key); identical completions count once per side; one completion on both sides
   refuses the file. Identity is what the template renders: tier-1 text stripped at the edges; tier-2 tools plus turns
@@ -124,8 +131,10 @@ Sampling (`sample.py`), choices the plan does not fix (unregistered; recorded in
 - K = 4 samples per prompt, temperature 1.0 (no top-k / top-p; the checkpoint's `generation_config` is used for its
   stop tokens only), at most 16 new tokens per turn at tier 1 and 1024 at tier 2; thinking off. HF generation, one
   sequence at a time (no vLLM): correct, slow on the real students.
-- Tier-1 outcome: correct iff the decider's first-word letter (`distill.strict_letter`) is the gold letter; no
-  readable letter or the action question's C (defer) is undecided; another letter is wrong (the orientation
+- Tier-1 outcome: correct iff the decider's letter is the gold letter, read as the evaluation decider reads it --
+  `tier1_llm.letter_probs` on the FIRST GENERATED TOKEN (`rollout.tier1_letter` with `Turn.first_token`, the token
+  decoded alone, stop tokens kept; each row records it as `first_token`); no readable letter or the action
+  question's C (defer) is undecided; another letter is wrong (the orientation
   question's C, unclear, is wrong where it is not the gold letter).
 - `dpo.py`'s tier-2 schema holds every episode as the loop ran it, walked as the loop runs: each assistant
   `tool_calls` is a non-empty list of well-formed calls, answered in order by one tool turn each with the call's id;
@@ -134,7 +143,9 @@ Sampling (`sample.py`), choices the plan does not fix (unregistered; recorded in
   Answer now with the JSON object." user turn follows, then one answer or tool calls answered by the error (the
   episode ends). An empty final answer is kept (no answer: the gate fails it). Tier-1 completions may be empty (never
   correct). The one draw the schema cannot hold, `<think>` in content, fails the sampling at that first draw (the
-  message names the count; the attempt is failed and charged; thinking in samples is open decision D-19(ii));
+  message names the count; the attempt is failed and charged: DPO samples are drawn thinking off, and D-19(ii),
+  decided 2026-12-28, puts thinking on only for evaluating the reasoning-distilled tier-1 model, letter read by
+  `tier1_llm.parse_letter` after `</think>`, reported as its own condition);
   `allow_drops` is a test-only injected override.
 - The gate must be the pinned release (see GRPO); `--snapshots` and `--explain-prompt` go through
   `config.check_input_path` (the held-out path refusal of the data paths); `--max-new-tokens` < 1 is refused.

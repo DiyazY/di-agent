@@ -19,7 +19,8 @@ load, which must agree), never copied from the manifest.
 Draws: for every train item -- tier 1: each decider question of each trainable record
 (``rollout.tier1_units``); tier 2: each review and Explain task -- ``K`` samples
 (``--samples-per-prompt``), each seeded from (seed, item, question, draw). Tier 1 is one
-turn, scored as the decider reads it (``rollout.tier1_outcome``; no gate, ``gate_passed``
+turn, scored as the decider reads it (``rollout.tier1_outcome`` on the first generated token,
+recorded as ``first_token``; no gate, ``gate_passed``
 null; an unreadable completion is ``undecided`` there, and DPO rejects it under D-18's
 gate-step reading, see ``train/dpo.py``). Tier 2 is one tool-loop episode
 against its own ``labelgen tools`` process (``rollout.run_tier2``), scored by
@@ -199,7 +200,9 @@ def draw(cfg: TrainConfig, *, samples_per_prompt: int = SAMPLES_PER_PROMPT, temp
                     raise D.SampleError(f"draw {counts['drawn']} ({key}, sample {k}): {distill.THINK_TAG} in content; "
                                         f"{counts['dropped']['think_tag']} such draw(s) of {counts['drawn']} drawn. A "
                                         "sampling that drops draws does not finish (the dropped set would bias the "
-                                        "pairs); thinking in DPO samples is open decision D-19(ii)")
+                                        "pairs); DPO samples are drawn thinking off -- D-19(ii) (2026-12-28) puts thinking "
+                                        "on only for evaluating the reasoning-distilled tier-1 model, letter read by "
+                                        "tier1_llm.parse_letter after </think>, reported as its own condition")
                 if row is not None:
                     row.update(source_adapter_sha256=adapter_hash, seed=cfg.seed)
                     rows.append(row)
@@ -242,7 +245,8 @@ def _tier1_row(policy, tokenizer, rec, question, k, seed, counts) -> Optional[di
         counts["dropped"]["think_tag"] += 1
         return None
     return {"item_id": rec["id"], "tier": 1, "question": question, "sample": k, "completion": text,
-            "gate_passed": None, "outcome": RO.tier1_outcome(rec, question, text)}
+            "first_token": turn.first_token, "gate_passed": None,
+            "outcome": RO.tier1_outcome(rec, question, text, turn.first_token)}
 
 
 def _tier2_row(policy, tokenizer, prompt, k, seed, labelgen, snapshots, gate, cfg, counts) -> Optional[dict]:

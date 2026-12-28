@@ -230,5 +230,73 @@ class TestRlRewardTier1(unittest.TestCase):
             self.r(self.t2, "action", "A", tier=1)
 
 
+QWEN = ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca")  # STUDY.lock student_0_6b
+
+
+def qwen_tokenizer():
+    """The pinned student's tokenizer from the local HF cache, or None (never downloaded)."""
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    try:
+        from transformers import AutoTokenizer
+        return AutoTokenizer.from_pretrained(QWEN[0], revision=QWEN[1], local_files_only=True)
+    except Exception:  # transformers missing (main venv) or the snapshot not cached
+        return None
+
+
+class TestTier1FirstTokenReading(unittest.TestCase):
+    """The evaluation decider reads the first generated token (tier1_llm.letter_probs on
+    that token's text); a rollout's reward must read the same thing."""
+
+    def setUp(self):
+        from test_sft import t1
+        self.causal = t1(1, "causal")  # action gold A
+
+    def test_first_token_overrides_the_word_reading(self):
+        rec = self.causal
+        r = lambda text, first: R.rl_reward_tier1(
+            {"item_id": rec["id"], "question": "action", "completion": text, "first_token": first}, rec)
+        self.assertEqual(r("A,", "A"), 1.0)          # one word "A," (no letter), first token "A"
+        self.assertEqual(r(" A", " A"), 1.0)         # letter_probs trims the space of the token " A"
+        self.assertEqual(r("\nA", "\n"), -1.0)      # first token "\n": no letter at evaluation
+        self.assertEqual(r("A", "<|im_end|>"), -1.0)  # a stop token has no letter
+        self.assertEqual(r("C", "C"), -0.3)
+        with self.assertRaises(R.RewardError):
+            r("A", 3)
+
+    def test_reward_is_letter_probs_of_the_first_generated_token_qwen(self):
+        tok = qwen_tokenizer()
+        if tok is None:
+            self.skipTest(f"{QWEN[0]}@{QWEN[1][:7]} tokenizer not in the local HF cache, or transformers missing")
+        import rollout as RO
+        import tier1_llm
+
+        class Fixed:  # a policy that generates exactly ``text`` then the stop token
+            def __init__(self, text):
+                self.text = text
+
+            def generate(self, ctx, seed):
+                return list(tok(self.text, add_special_tokens=False)["input_ids"]) + [tok.eos_token_id], self.text
+
+        value = {"A": 1.0, "B": -1.0, "C": -0.3, None: -1.0}  # gold A; no letter fails the gate step
+        firsts = {}
+        for text in ("A", " A", "\nA", "A,", "A.", "  A", "B", "C"):
+            with self.subTest(text=text):
+                turn = RO.tier1_turn(Fixed(text), tok, self.causal, "action", 0)
+                first = tok.decode([tok(text, add_special_tokens=False)["input_ids"][0]])
+                self.assertEqual(turn.first_token, first)
+                raw, mass = tier1_llm.letter_probs([{"token": first, "logprob": 0.0}], 3)
+                at_eval = "ABC"[raw.index(max(raw))] if mass > 0 else None
+                got = R.rl_reward_tier1({"item_id": self.causal["id"], "question": "action",
+                                         "completion": turn.text, "first_token": turn.first_token}, self.causal)
+                self.assertEqual(got, value[at_eval])
+                firsts[text] = at_eval
+        # the Qwen3 tokenizer splits these as recorded on 2026-12-28; the readings that follow
+        self.assertEqual(firsts, {"A": "A", " A": "A", "\nA": None, "A,": "A", "A.": "A", "  A": None, "B": "B",
+                                  "C": "C"})
+        empty = RO.tier1_turn(Fixed(""), tok, self.causal, "action", 0)  # only the stop token
+        self.assertEqual(R.rl_reward_tier1({"item_id": self.causal["id"], "question": "action", "completion": "",
+                                            "first_token": empty.first_token}, self.causal), -1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

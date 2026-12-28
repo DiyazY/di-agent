@@ -52,8 +52,10 @@ with ``--explain-prompt`` + the value addendum, user = the question). Reasoning 
 only in ``reasoning`` fields; a ``<think>`` tag in any content is refused.
 
 * ``answer``, tier 1: the target is exactly the decision letter as the evaluation
-  decider reads it (``strict_letter``: the completion's first word through
-  ``tier1_llm.letter_probs``); a trace whose letter cannot be read that way fails D-18's
+  decider reads it, as closely as a text-only trace allows (``strict_letter``: the
+  completion's first word through ``tier1_llm.letter_probs``, none when the completion
+  starts with whitespace; the decider reads the first generated token, which a trace
+  does not carry); a trace whose letter cannot be read that way fails D-18's
   gate step and is dropped and counted as ``unreadable``, never guessed. Thinking off.
 * ``answer``, tier 2: every reasoning field is dropped, thinking off; the assistant
   contents (tool calls and the cited JSON answer the gate checked) stay as the teacher
@@ -166,17 +168,28 @@ def n_options(question: str) -> int:
     return len(P.ACTION_OPTIONS) if question == "action" else 3
 
 
-def strict_letter(completion: str, n_opts: int) -> str | None:
-    """The decision letter as the evaluation decider reads it, or None. The decider
-    reads the first answer token (``tier1_llm.letter_probs``: trimmed of " ).:\n\t",
-    upper-cased, a single option letter); here the first whitespace-delimited word of
-    the completion goes through that same function. No search further into the text:
-    "the answer is A" has no strict letter."""
-    words = completion.split()
-    if not words:
-        return None
-    raw, mass = letter_probs([{"token": words[0], "logprob": 0.0}], n_opts)
+def token_letter(token: str, n_opts: int) -> str | None:
+    """The decision letter the evaluation decider reads from one generated token's text,
+    or None: exactly ``tier1_llm.letter_probs`` on that token (trimmed of " ).:\n\t",
+    upper-cased, a single option letter). Where the generated tokens exist (GRPO, the
+    preference sampler) this is the reading: the first generated token's decoded text."""
+    raw, mass = letter_probs([{"token": token, "logprob": 0.0}], n_opts)
     return P.LETTERS[raw.index(max(raw))] if mass > 0 else None
+
+
+def strict_letter(completion: str, n_opts: int) -> str | None:
+    """The decision letter of a text-only completion (teacher traces), or None: the
+    closest reading of the decider's available without the generated tokens. The decider
+    reads the first generated token (``token_letter``); here the completion's first
+    whitespace-delimited word goes through that same function, and a completion that
+    starts with whitespace has no letter (its first token would be the whitespace, which
+    ``letter_probs`` trims to nothing). No search further into the text: "the answer is
+    A" has no strict letter. It can still differ from the token reading where a word is
+    several tokens ("A," is one word, two tokens "A" ","), so token-bearing sources use
+    ``token_letter``."""
+    if not completion or completion[0].isspace():
+        return None
+    return token_letter(completion.split()[0], n_opts)
 
 
 def readable_letter(t: dict) -> str | None:

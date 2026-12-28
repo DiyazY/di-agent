@@ -20,6 +20,9 @@ Preference samples JSONL, one sample per line, exactly these keys:
 ``sample``                integer >= 0: which draw of this (item, question) it is; repeats refused
 ``completion``            tier 1: the sampled answer text (thinking off, as the decider runs;
                           may be empty: the decider reads no letter, so never ``correct``)
+``first_token``           tier 1: the first generated token decoded alone, special tokens kept
+                          (``rollout.first_token_text``): what the evaluation decider reads its
+                          letter from (``tier1_llm.letter_probs``); tier 2: absent
 ``messages``              tier 2: the sampled episode after the system and user message --
                           ``{"role": "assistant", "content", "tool_calls"?}`` and tool results
                           ``{"role": "tool", "content", "tool_call_id"}`` as the tool loop
@@ -52,25 +55,30 @@ Preference samples JSONL, one sample per line, exactly these keys:
 The whole file is refused on an unknown or missing key, another tier, an item not in the
 config's train files (tier 1: also an item tier 0 settles), another adapter or seed, a
 repeated (item, question, sample), a ``<think>`` tag, tier-2 tools other than the
-record's registry's or differing between samples of one item, a tier-1 outcome that contradicts
-the decider's reading (``distill.strict_letter``: ``correct`` iff that letter is the
-gold letter), an Explain ``undecided``, or one completion that is both chosen and rejected.
+record's registry's or differing between samples of one item, a tier-1 ``outcome`` other
+than the decider's reading of the sample (``rollout.tier1_outcome`` on its ``first_token``:
+correct, wrong and undecided all recomputed, so the selection never trusts the file's
+label), an Explain ``undecided``, or a tier-2 episode that is both chosen and rejected.
 
 Selection (per sample). Tier 2: chosen = gate passed and correct; rejected = gate failed
 (whatever the outcome) or wrong; a gate-passed undecided sample is neither and is
 dropped. Tier 1 follows decision D-18 (2026-12-28): "tier 1 uses the frozen +1/−1/−0.3
 reward with the gate step read as 'a parseable decision letter' (unparseable → −1) [...]
 Same reading for tier-1 DPO pairs (Task 1.7) and tier-1 distillation rejection (Task
-1.6)." So, mirroring tier 2: chosen = a readable letter (``distill.strict_letter``, the
-evaluation decider's reading) that is correct; rejected = no readable letter (whatever
-the ``outcome``, which the decider's reading makes ``undecided``: an empty or prose
-completion) or wrong; a readable undecided sample (the action question's ``C``, defer)
+1.6)." So, mirroring tier 2: chosen = a readable letter (``distill.token_letter`` of the
+``first_token``, the evaluation decider's reading) that is correct; rejected = no readable
+letter (an empty or prose completion, a stop or whitespace first token; its ``outcome`` is
+``undecided``) or wrong; a readable undecided sample (the action question's ``C``, defer)
 is neither and is dropped. Within an (item, question), samples with the same completion
 count once per side (the rest are ``duplicate``); a completion's identity is what the
 template renders of it (``_content``: tier 1 the text stripped at the edges; tier 2 the
 tools and the turns without tool-call ids, assistant contents stripped at the edges), so
-one episode under other call ids is one completion, and one completion on both sides
-refuses the file before any model work. ``dpo_step`` still refuses a pair whose sides
+one episode under other call ids is one completion. A tier-2 episode on both sides
+refuses the file before any model work. At tier 1 one rendering can honestly land on
+both sides, because the letter is read from the first token and the identity strips the
+edges ("A" readable and correct, "\nA" with first token "\n" unreadable): such a
+completion is dropped from both sides (``ambiguous``; it would make a pair of identical
+sequences), never trained on. ``dpo_step`` still refuses a pair whose sides
 encode to the same tokens (a template may collapse more than this identity does); that
 check runs inside the budget clock. Pairing: each side's distinct completions in
 canonical order, shuffled by ``random.Random("dpo-pairs:<seed>:<item key>")``, zipped:
@@ -143,7 +151,7 @@ import sft  # noqa: E402
 import prompts as P  # noqa: E402
 from config import ConfigError, TrainConfig, check_input_path, load_config, read_lock  # noqa: E402
 
-SAMPLE_KEYS_1 = {"item_id", "tier", "question", "sample", "completion", "gate_passed", "outcome",
+SAMPLE_KEYS_1 = {"item_id", "tier", "question", "sample", "completion", "first_token", "gate_passed", "outcome",
                  "source_adapter_sha256", "seed"}
 SAMPLE_KEYS_2 = {"item_id", "tier", "sample", "messages", "tools", "gate_passed", "outcome",
                  "source_adapter_sha256", "seed"}
@@ -543,11 +551,14 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
             raise SampleError(f"{where}: completion must be text")
         if distill.THINK_TAG in c:
             raise SampleError(f"{where}: {distill.THINK_TAG} in the completion (the decider runs thinking off)")
-        gold = sft.action_letter(rec) if s["question"] == "action" else sft.orientation_letter(rec)
-        got = distill.strict_letter(c, distill.n_options(s["question"]))
-        if (got == gold) != (s["outcome"] == CORRECT):
-            raise SampleError(f"{where}: outcome {s['outcome']!r} but the decider reads {got!r} and the gold "
-                              f"letter is {gold!r}")
+        if not isinstance(s["first_token"], str):
+            raise SampleError(f"{where}: first_token must be the first generated token's text")
+        import rollout as RO  # noqa: E402  (rollout imports this module)
+        want = RO.tier1_outcome(rec, s["question"], c, s["first_token"])
+        if s["outcome"] != want:
+            raise SampleError(f"{where}: outcome {s['outcome']!r}, but the decider reads "
+                              f"{RO.tier1_letter(s['question'], c, s['first_token'])!r} from the first token "
+                              f"{s['first_token']!r}: {want!r}")
         return
     if not isinstance(s["gate_passed"], bool):
         raise SampleError(f"{where}: gate_passed must be true or false")
@@ -561,9 +572,9 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
 
 
 def readable(s: dict) -> bool:
-    """D-18's tier-1 gate step: the completion has a decision letter as the evaluation
-    decider reads it (``distill.strict_letter``)."""
-    return distill.strict_letter(s["completion"], distill.n_options(s["question"])) is not None
+    """D-18's tier-1 gate step: the sample has a decision letter as the evaluation decider
+    reads it, from its first generated token (``distill.token_letter``)."""
+    return distill.token_letter(s["first_token"], distill.n_options(s["question"])) is not None
 
 
 def side(s: dict, tier: int) -> str | None:
@@ -626,6 +637,9 @@ def select_pairs(samples: list[dict], records: dict[str, dict], cfg: TrainConfig
     rep = {"samples": len(samples), "chosen": 0, "rejected": 0, "items": len(groups), "items_with_pair": 0,
            "pairs": 0, "dropped": {"undecided": 0, "duplicate": 0, "unpaired": 0},
            "items_without_pair": {"no_chosen": 0, "no_rejected": 0}}
+    if cfg.tier == 1:
+        rep["dropped"]["ambiguous"] = 0
+    seen_n: dict = {}
     for s in samples:
         g = groups[_item_key(s)]
         which = side(s, cfg.tier)
@@ -635,12 +649,20 @@ def select_pairs(samples: list[dict], records: dict[str, dict], cfg: TrainConfig
         rep[which] += 1
         c = _content(s)
         other = REJECTED if which == CHOSEN else CHOSEN
-        if c in g[other]:
+        if cfg.tier == 2 and c in g[other]:
             raise SampleError(f"{_item_key(s)}: one completion is both chosen and rejected")
-        if c in g[which]:
-            rep["dropped"]["duplicate"] += 1
-        else:
+        n = seen_n.setdefault((_item_key(s), which, c), 0)
+        seen_n[(_item_key(s), which, c)] = n + 1
+        if c not in g[which]:
             g[which][c] = s
+    for (key, which, c), n in seen_n.items():
+        g = groups[key]
+        other = REJECTED if which == CHOSEN else CHOSEN
+        if c in g[other] or (key, other, c) in seen_n:  # tier 1 only (tier 2 refused above)
+            rep["dropped"]["ambiguous"] += n  # module docstring: one rendering on both sides
+            g[which].pop(c, None)
+        else:
+            rep["dropped"]["duplicate"] += n - 1
     pairs = []
     for key in sorted(groups):
         g = groups[key]

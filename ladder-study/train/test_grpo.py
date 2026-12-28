@@ -380,7 +380,7 @@ class TestTier1Run(Tier1Fixture):
             t = orig_turn(policy, tokenizer, rec, question, seed)
             text = texts[len(seen) % len(texts)]
             ids = tuple(tokenizer(text, add_special_tokens=False)["input_ids"]) + (tokenizer.eos_token_id,)
-            return RO.Turn(t.context_ids, ids, text)
+            return RO.Turn(t.context_ids, ids, text, first_token=RO.first_token_text(tokenizer, ids))
 
         RW.rl_reward_tier1, RO.tier1_turn = spy, scripted
         try:
@@ -388,6 +388,8 @@ class TestTier1Run(Tier1Fixture):
         finally:
             RW.rl_reward_tier1, RO.tier1_turn = real, orig_turn
         self.assertEqual(len(seen), 2 * 2 * 3)
+        self.assertTrue(all(isinstance(p["first_token"], str) for p, _ in seen))  # the decider's token reading
+        self.assertEqual({p["first_token"] for p, _ in seen if p["completion"] == ""}, {"<|im_end|>"})
         for pred, r in seen:
             self.assertEqual(r, real(pred, next(x for x in SFT_RECORDS if pred["item_id"].startswith(x["id"] + "#"))))
         self.assertIn(-1.0, [r for p, r in seen if p["completion"] in ("", "maybe")])

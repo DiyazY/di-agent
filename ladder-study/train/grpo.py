@@ -91,8 +91,8 @@ from config import ConfigError, TrainConfig, check_input_path, load_config  # no
 ADV_EPS = 1e-4  # not fixed by the plan: the std guard of TRL's GRPO
 GRPO_LOG = "grpo_log.jsonl"
 REWARD = "train/reward.py::rl_reward (gate fail -1; pass: +1 correct, -1 wrong, -0.3 undecided; Explain +1/-1)"
-REWARD_TIER1 = ("D-18 tier-1 reading: train/reward.py::rl_reward_tier1 (no decision letter readable by "
-                "distill.strict_letter -1; readable: +1 correct, -1 wrong, -0.3 the action question's defer)")
+REWARD_TIER1 = ("D-18 tier-1 reading: train/reward.py::rl_reward_tier1 (no decision letter in the first generated "
+                "token as tier1_llm.letter_probs reads it -1; readable: +1 correct, -1 wrong, -0.3 the action question's defer)")
 ADVANTAGE = f"(r - group mean) / (group population std + {ADV_EPS}); equal rewards -> 0"
 LOSS = "mean over completions of mean over generated tokens of -A*ratio + kl_coef*k3 KL; one update per batch of " \
        "rollouts (no clip)"
@@ -239,7 +239,8 @@ def draw(policy, tokenizer, p, cfg: TrainConfig, env: Env, seed: int) -> tuple[t
     """One completion of prompt ``p``: (its turns, its text after the prompt, its reward)."""
     if cfg.tier == 1:
         turn = RO.tier1_turn(policy, tokenizer, p.rec, p.question, seed)
-        r = RW.rl_reward_tier1({"item_id": p.item_id, "question": p.question, "completion": turn.text}, p.rec)
+        r = RW.rl_reward_tier1({"item_id": p.item_id, "question": p.question, "completion": turn.text,
+                                "first_token": turn.first_token}, p.rec)
         return (turn,), turn.text, r
     e = RO.run_tier2(policy, tokenizer, p, env.labelgen, seed)
     return tuple(e.turns), e.completion_text(), RW.rl_reward(e.prediction(env.model_id, cfg.seed), p.rec, env.gate,

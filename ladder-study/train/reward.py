@@ -34,9 +34,14 @@ Tier 1 (``rl_reward_tier1``), decision D-18 (2026-12-28): "tier 1 uses the froze
 (unparseable → −1); stated as the reading of the frozen reward, not a change. Same
 reading for tier-1 DPO pairs (Task 1.7) and tier-1 distillation rejection (Task 1.6)."
 One completion to one decider question (``sft.decide_messages``: ``action`` or
-``orientation``) is read as the evaluation decider reads it -- ``distill.strict_letter``,
-the completion's first word through ``tier1_llm.letter_probs`` (the reader
-``rollout.tier1_outcome`` uses; no other parser exists here):
+``orientation``) is read as the evaluation decider reads it (``rollout.tier1_letter``, the
+reader ``rollout.tier1_outcome`` uses; no other parser exists here). The evaluation decider
+(``tier1_llm.LogprobsBackend``) reads the FIRST GENERATED TOKEN through
+``tier1_llm.letter_probs``; a prediction from a rollout carries that token's decoded text
+(``first_token``, as GRPO passes it), and the letter is ``distill.token_letter`` of it. A
+text-only prediction (no ``first_token``) is read by ``distill.strict_letter``, the first
+whitespace word, none when the text starts with whitespace -- the closest reading
+available without the tokens (a word of several tokens, "A,", can still read otherwise):
 
 * no such letter (empty completion, prose, a letter outside the question's options) →
   −1, the gate step failed;
@@ -109,10 +114,10 @@ def rl_reward(pred: dict, rec: dict, gate: Callable, snapshots: Optional[str] = 
 
 def rl_reward_tier1(pred: dict, rec: dict) -> float:
     """The D-18 reward of one tier-1 decider answer (module docstring): ``pred`` has
-    ``item_id``, ``question`` and ``completion`` (the generated text), ``rec`` is its
-    tier-1 dataset record. Raises ``RewardError`` for anything else."""
-    import distill  # noqa: E402  (train/; imported here: rollout imports this module)
-    import rollout as RO  # noqa: E402
+    ``item_id``, ``question``, ``completion`` (the generated text) and, from a rollout,
+    ``first_token`` (the first generated token decoded alone); ``rec`` is its tier-1
+    dataset record. Raises ``RewardError`` for anything else."""
+    import rollout as RO  # noqa: E402  (train/; imported here: rollout imports this module)
     import sft  # noqa: E402
     item = pred.get("item_id")
     tier = rec.get("tier")
@@ -133,6 +138,9 @@ def rl_reward_tier1(pred: dict, rec: dict) -> float:
     completion = pred.get("completion")
     if not isinstance(completion, str):
         raise RewardError(f"{item}: completion must be the generated text")
-    if distill.strict_letter(completion, distill.n_options(question)) is None:
+    first = pred.get("first_token")
+    if first is not None and not isinstance(first, str):
+        raise RewardError(f"{item}: first_token must be the first generated token's text")
+    if RO.tier1_letter(question, completion, first) is None:
         return GATE_FAIL  # D-18: the gate step is a parseable decision letter
-    return M.UTILITY_VALUE[RO.tier1_outcome(rec, question, completion)]
+    return M.UTILITY_VALUE[RO.tier1_outcome(rec, question, completion, first)]
