@@ -97,6 +97,16 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
+def only_in(out: Path, real):
+    """A ``tempfile.mkstemp`` that allows only a file inside ``out`` (track.write_manifest's atomic write)."""
+    def mkstemp(*a, **k):
+        d = k.get("dir")
+        if d is None or Path(d).resolve() != out.resolve():
+            raise AssertionError(f"a real-set run made a temp file outside --out (dir={d})")
+        return real(*a, **k)
+    return mkstemp
+
+
 class SlowModel:
     """A fitted scikit-learn model whose ``predict_proba`` takes at least ``delay`` seconds (pickled into a run dir)."""
 
@@ -527,7 +537,7 @@ class ClassicalArm(Tmp):
                 mock.patch.object(H, "_frozen_candidates_hash", return_value=sha), \
                 mock.patch.object(tempfile, "tempdir", str(watched)), \
                 mock.patch.object(tempfile, "mkdtemp", side_effect=AssertionError("a real-set run made a temp dir")), \
-                mock.patch.object(tempfile, "mkstemp", side_effect=AssertionError("a real-set run made a temp file")), \
+                mock.patch.object(tempfile, "mkstemp", side_effect=only_in(out, tempfile.mkstemp)), \
                 mock.patch.dict(os.environ, {"TMPDIR": str(watched)}):
             rc, err = self.latency(out, items=cand, extra=("--real-set-run",))
         self.assertEqual(rc, 0, err)
