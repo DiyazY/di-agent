@@ -19,7 +19,7 @@ The Stage-1 training code (plan Tasks 1.4–1.8). The framework-free modules hol
 | `grpo.py` | Task 1.8, tiers 1 and 2. Tier 1 (D-18): prompts = each train record's decider questions (`rollout.tier1_units`), G completions of one decider turn each (`rollout.tier1_turn`, thinking off, `max_new_tokens` ≤ 16), reward `rl_reward_tier1`; no gate, `--labelgen`/`--snapshots`/`--explain-prompt` refused; manifest `data.reward` names the D-18 reading. Tier 2 below; everything else is shared. Warm start via `check_warm_start`, cap − warm start; per step: `batch` prompts × G episodes (`rollout.run_tier2`), reward `rl_reward` only (pinned gate required, re-verified every step), group-relative advantage (population std, `ADV_EPS` 1e-4; all-equal group → 0), reference log-probs from the frozen SFT adapter (weights kept aside, swapped in), loss (log-probs at the sampling temperature) = mean over completions of mean over generated tokens of −A·ratio + β·k3 KL, one AdamW update (μ = 1, no clip); everything inside the budget clock; `SampleDumper` every `sample_dump_every` steps; `grpo_log.jsonl` (mean reward, zero-variance groups); manifest `data`: labelgen path, sha256, build revision, registries + tools, snapshots, reward | Task 1.8 |
 | `gold.py` | D-19(i) tier-2 gold trajectories: one tier-2 task record (review or Explain) + its snapshot → one conversation as the rollouts run it (cite prompts, the registry's pinned tools, one assistant turn of tool calls chosen by the fixed rule `gold.RULE`, the `labelgen tools` server's answer lines as tool messages, the final answer citing every `gate_require` element with the gold decision); every trajectory verified by `score_item` with the gate (passed and correct) before use, else refused and counted by reason | Task 1.5, D-19(i) |
 | `mlx_sft.py` | Backlog T-03: tier-1 LoRA SFT on Apple silicon with MLX, for smoke runs and local iteration only (**not a Stage-1 arm**). The same config (`load_config`), conversations (`sft.build`; tier 2 refused here, `MLX_TIER2_REFUSAL`: tier-2 SFT runs on the torch path), encoding (`loop.encode`), batch order, budget and manifest as `sft.py`; the pinned student downloaded at its exact revision; the manifest adds `backend: "mlx"`, hardware, versions and the snapshot's file hashes. See "MLX path" below | T-03 |
-| `classical.py` | Task 1.1, confirmatory: LogisticRegression and LightGBM (`lightgbm.LGBMClassifier`, no fallback) on the `evidence` features, grid by 5-fold scenario-grouped CV on all of train (log-loss), C-02/D-16 temperature calibration on val; predictions in the harness schema, harness summary and `track` manifest per (model, variant). See "Classical baselines" below | Task 1.1 |
+| `classical.py` | Task 1.1, confirmatory: LogisticRegression and LightGBM (`lightgbm.LGBMClassifier`, no fallback) on the `evidence` features, grid by 5-fold scenario-grouped CV on all of train (log-loss), a same-family orienter, C-02/D-16 temperature calibration on val; predictions in the harness schema, harness summary, `track` manifest and saved model per (model, variant); all computed before anything is written. See "Classical baselines" below | Task 1.1 |
 | `tiny_lm.py` | test helper: a 2-layer random `Qwen3ForCausalLM` and an offline word-level tokenizer with a Qwen3-like chat template (the final assistant turn rendered with a think block); no download | tests |
 
 Training paths are checked by name only: a hard link or a copy of a val file under a train name is not caught here; data identity is checked by the harness and by the sha256 of every dataset file that `track` records in the manifest.
@@ -241,10 +241,16 @@ GRPO (Task 1.8), choices the plan does not fix (unregistered; recorded in the ma
 
 ## Classical baselines (Task 1.1, backlog P-01)
 
-`classical.py` runs on the main `.venv` (no torch); it reads `tier1/train.jsonl` and `tier1/val.jsonl` only and refuses
-test, held-out and real paths and records (`track.is_heldout_path`, the pilot's `check_record`, the harness's
-`is_real_record`), a train/val scenario overlap, and -- when LightGBM is requested -- a failed `import lightgbm`
-(`LightGBMUnavailable`, naming libomp), all before any output is written.
+`classical.py` runs on the main `.venv` (no torch). It reads `<split>/tier1/train.jsonl` and `<split>/tier1/val.jsonl`
+only. It refuses the following before anything is written:
+- test, held-out and real paths (`track.is_heldout_path`, `harness.is_real_file`);
+- a `tier0/` file, or a renamed or swapped train/val pair (each file name must equal its role, under `tier1/`);
+- records that are held-out family or real (the pilot's `check_record`, the harness's `is_real_record`);
+- records settled by tier 0 (`harness._tier0`) or that are composition candidates (`metrics.candidate_label`);
+- records that are not tier-1 reviews (a `tier` other than 1, a `task` other than `review`);
+- a train/val scenario overlap, or fewer than 5 train scenarios (also in the orientation subset);
+- a failed `import lightgbm`, when LightGBM is requested (`LightGBMUnavailable`, whose `reason` says
+  `lightgbm not installed` or `libomp missing`).
 
 ```bash
 cd ladder-study
@@ -253,21 +259,49 @@ cd ladder-study
 .venv/bin/python -m unittest discover -s train -p 'test_classical.py'   # 200-record synthetic split
 ```
 
-- Features: the 17 numeric evidence columns of `pilot/classical.py::EVIDENCE_NAMES` (imported unchanged); no metric
-  names, no ground-truth fields. Orientation of undirected items: the pilot's `Orienter("evidence")`, string form.
-- Grids: LR `C` in {0.01, 0.1, 1, 10} (lbfgs, standardised features); LightGBM `num_leaves` in {7, 15} x
-  `learning_rate` in {0.03, 0.1}, 200 trees, `min_child_samples` 20, `reg_lambda` 1, `deterministic`, one thread,
-  `random_state` = seed. Every grid point's per-fold CV log-loss and the choice are in the manifest config.
-- Runs, one directory each, `<model_id>-<variant>-seed<seed>/` (`predictions.jsonl`, `summary.json`, `manifest.json`):
-  `classical-raw` (uncalibrated), `classical-temperature` (**confirmatory**: `metrics.crossfit_temperature` on val,
-  T_0/T_1 recorded) and, with `--exploratory-platt`, `classical-platt-exploratory` (the pilot's Platt on a 20% scenario
-  slice of train). `T_all` (`fit_temperature` on all of val) is recorded for P-07, which rescales test and real
-  predictions with `metrics.apply_temperature(p, T_all)` (D-16); this runner never scores test.
-- The harness runs in-process with `--dataset <train> --dataset <val>` so that `track.bind_summary` can bind it to the
-  manifest (whose datasets are both files); it scores only the val predictions. The exact command is in the manifest
-  config (`harness_command`); `<out>/classical.json` indexes the runs.
-- LightGBM 4.7.0 on macOS needs `libomp.dylib` (`brew install libomp`); without it the LightGBM tests skip and a
-  LightGBM run is refused. Latency and memory on RPi4/Jetson are P-03.
+- **Features.** The 17 numeric evidence columns of `pilot/classical.py::EVIDENCE_NAMES`, from the pilot's
+  `evidence_num`, imported unchanged. A test checks that the matrix equals the pilot's `Featuriser("evidence")`. No
+  metric names and no ground-truth fields.
+- **Grids.**
+  - LR: `C` in {0.01, 0.1, 1, 10} (lbfgs, standardised features).
+  - LightGBM: `num_leaves` in {7, 15} x `learning_rate` in {0.03, 0.1}, 200 trees, `min_child_samples` 20,
+    `reg_lambda` 1, `deterministic`, one thread, `random_state` = seed.
+  - Selection is by 5-fold `GroupKFold` by scenario over all of train, using log-loss. The manifest config records
+    every grid point's per-fold log-loss, each fold's held-out scenarios and the choice.
+- **Orientation (lead decision, round 1).** Each arm has its own orienter: LR for the LR arm, `LGBMClassifier` for
+  the LightGBM arm.
+  - It uses the same grid and CV rule as the arm, seeded by `--seed`.
+  - It is trained on the pilot orienter's subset (train's undirected items causal in exactly one order), with the
+    pilot's `orient_feats(r, "evidence")`.
+  - The config records its estimator, grid, CV and choice. `n_wrong_orientation` is in the index next to macro-F1.
+- **Runs.** One directory per run, `<model_id>-<variant>-seed<seed>/`, holding `predictions.jsonl`, `summary.json`,
+  `manifest.json` and `model/`. The variants are:
+  - `classical-raw`: uncalibrated.
+  - `classical-temperature`, **confirmatory**: `metrics.crossfit_temperature` on val, with T_0 and T_1 recorded.
+  - `classical-platt-exploratory`, only with `--exploratory-platt`: the pilot's Platt on a 20% scenario slice of
+    train.
+  - `T_all` (`fit_temperature` on all of val) is recorded for P-07, which rescales test and real predictions with
+    `metrics.apply_temperature(p, T_all)` (D-16). This runner never scores test.
+- **Saved models, for P-07.** `model/` holds the fitted model and the orienter, with their sha256 under the config's
+  `artifacts`.
+  - LR is saved as a pickle of `{"scaler", "model"}`. LightGBM is saved as `booster_.model_to_string()` text.
+  - `classical.score_saved(run_dir, records)` checks the hashes, reloads both, and returns raw p, p rescaled by
+    T_all, and the orientations.
+  - On the val records, the raw p must hash to the config's `val_p_raw_sha256` (sha256 of the little-endian float64
+    vector). That shows the reloaded model is the one T_all was fitted for. It is tested.
+- **All or nothing.**
+  - Every model, the CV, the calibration, an in-memory harness evaluation (`H.evaluate`, scored count = val count)
+    and the manifests are computed before the first directory is made.
+  - A `ValueError` (for example a one-class calibration fold), a `TrackingError` or a harness `DataError` is a
+    refusal: exit 2, a message, no traceback, no output.
+  - A failure while writing removes what the invocation wrote.
+  - An existing run directory, or an existing index `<out>/classical-<models>-seed<seed>.json`, is refused.
+- **Harness binding (lead-accepted).** The harness runs in-process with `--dataset <train> --dataset <val>`, so that
+  `track.bind_summary` can bind it to the manifest, whose datasets are both files. It scores only the val
+  predictions; the check that the scored count equals the val count restores the "unknown item" backstop that
+  loading train removes. The exact command is in the manifest config (`harness_command`).
+- **LightGBM on macOS.** LightGBM 4.7.0 needs `libomp.dylib` (`brew install libomp`). The LightGBM tests skip with
+  the actual reason when it is missing or not installed. Latency and memory on RPi4/Jetson are P-03.
 
 ## Device (torch path; T-03 follow-up)
 
