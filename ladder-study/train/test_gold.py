@@ -47,6 +47,16 @@ def tasks(kind: str) -> list:
     return [t for t in train_tasks() if (t.get("template") or t["task"]) == kind]
 
 
+def unreachable(rec):
+    """A review record asking for a property its snapshot does not have (refused ``unreachable``)."""
+    return dict(rec, id=rec["id"] + "-unreachable",
+                gate_require=rec["gate_require"] + [{"kind": "property", "id": "no_such_metric"}])
+
+
+def msgs_tool(g):
+    return [m["content"] for m in g.conversation.messages if m["role"] == "tool"]
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.bin = labelgen_bin()
@@ -89,7 +99,7 @@ class TestTrajectory(Base):
         self.assertEqual(g.prediction["answer"], msgs[-1]["content"])
         self.assertEqual(RO.score_tier2(g.prediction, rec, G.LabelgenGate(self.bin), SNAPSHOTS), (True, "correct"))
         ans = json.loads(msgs[-1]["content"])
-        self.assertEqual(len(ans["citations"]), len(rec["gate_require"]))
+        self.assertEqual(len(ans["citations"]), len(rec["gate_require"]) or 1)  # none required: one, extension (b)
         return g, ans
 
     def test_review(self):
@@ -121,15 +131,39 @@ class TestTrajectory(Base):
         self.assertEqual(set(ans), {"answer", "value", "citations"})
         self.assertEqual(ans["value"], self.explain["explain_truth"])
         self.assertEqual(ans["citations"][0]["effective"], self.explain["explain_truth"])
-        self.assertTrue(g.value_in_responses)
+        self.assertTrue(gold.value_shown(msgs_tool(g)[0], self.explain["explain_truth"], 1e-3))
         g2, _ = self.check(tasks("property_value")[0], "explain")
         self.assertEqual([n for n, _ in g2.calls], ["get_state"])  # get_edges and get_peers show no property
+
+    def test_neighbour_max_r_reads_the_answer(self):
+        rec = tasks("neighbour_max_r")[0]
+        g, ans = self.check(rec, "review")
+        ends = [e["id"] for e in rec["gate_require"]]
+        self.assertEqual([n for n, _ in g.calls], ["get_property", "get_property", "get_candidates"])
+        self.assertEqual(json.loads(g.calls[2][1])["property"], ends[0])  # the first end's candidates show it
+        self.assertEqual(ans["value"], rec["explain_truth"])
+        self.assertTrue(gold.value_shown(msgs_tool(g)[2], rec["explain_truth"]))
+        self.assertFalse(any(gold.value_shown(t, rec["explain_truth"]) for t in msgs_tool(g)[:2]))
+
+    def test_subject_count_reads_and_cites(self):
+        for rec in tasks("subject_count"):
+            with self.subTest(rec["id"]):
+                self.assertEqual(rec["gate_require"], [])
+                g, ans = self.check(rec, "explain")
+                self.assertEqual(g.calls, (("get_state", "{}"),))
+                self.assertEqual(json.loads(msgs_tool(g)[0])["counts"]["subjects"], rec["explain_truth"])
+                self.assertEqual(ans["citations"], [gold.first_citable(msgs_tool(g))])
+                self.assertEqual(ans["citations"][0]["kind"], "property")
+
+    def test_every_fixture_record_is_emitted(self):
+        convs, rep = gold.build(train_tasks(), EXPLAIN, self.bin, SNAPSHOTS, self.gate, log=lambda s: None)
+        self.assertEqual((rep["records"], rep["built"], rep["refused"]), (52, 52, {}))
 
     def test_deterministic(self):
         def dump(g):
             c = g.conversation
             return json.dumps([c.item_id, c.messages, c.tools, c.template_kwargs], ensure_ascii=False).encode()
-        for rec in (self.review, self.explain):
+        for rec in (self.review, self.explain, tasks("neighbour_max_r")[0], tasks("subject_count")[0]):
             with self.subTest(rec["id"]):
                 self.assertEqual(dump(self.build(rec)), dump(self.build(rec)))
 
@@ -141,6 +175,33 @@ class TestRefusals(Base):
         self.assertIn("no_such_metric", str(e))
         edge = dict(self.explain, gate_require=[dict(self.explain["gate_require"][0], id="P99")])
         self.assertRefused(edge, "unreachable")
+
+    def test_answer_unreachable(self):
+        nm = tasks("neighbour_max_r")[0]
+        self.assertRefused(dict(nm, explain_truth="no<->such"), "answer_unreachable")
+        pv = tasks("property_value")[0]
+        self.assertRefused(dict(pv, explain_truth=pv["explain_truth"] + 12345.0), "answer_unreachable")
+        with mock.patch.object(P, "EXPLAIN_MAX_CALLS", 2):  # the two ends fit; the call that shows the answer does not
+            e = self.assertRefused(nm, "answer_unreachable")
+        self.assertIn("budget", str(e))
+
+    def test_no_citable_element(self):
+        with mock.patch.object(gold, "first_citable", lambda responses: None):
+            self.assertRefused(tasks("subject_count")[0], "no_citable_element")
+
+    def test_value_and_citable_readers(self):
+        r = json.dumps({"a": [{"n": 6, "f": 0.5, "b": True, "s": "x<->y"}]})
+        self.assertTrue(gold.value_shown(r, 6))
+        self.assertFalse(gold.value_shown(r, 6.0000001, 0.0))  # a float truth within its tolerance only
+        self.assertTrue(gold.value_shown(r, 0.5004, 1e-3))
+        self.assertFalse(gold.value_shown(r, 1))               # a boolean never counts as a number
+        self.assertTrue(gold.value_shown(r, "x<->y"))
+        self.assertFalse(gold.value_shown("not json", "x"))
+        resp = [json.dumps({"peers": [{"id": "p1", "trust": 0.5}]}),
+                json.dumps([{"from": "a", "to": "b", "proposition_id": "P1", "confidence": 0.2},
+                            {"id": "m", "value": 0.3}])]
+        self.assertEqual(gold.first_citable(resp), {"kind": "edge", "id": "P1", "from": "a", "to": "b", "confidence": 0.2})
+        self.assertIsNone(gold.first_citable(resp[:1]))
 
     def test_unknown_element(self):
         self.assertRefused(dict(self.review, gate_require=[{"kind": "event", "id": "e1"}]), "unknown_element")
@@ -165,10 +226,6 @@ class TestRefusals(Base):
         self.assertEqual(len(failing.calls), 1)
         with self.assertRaises(ValueError):  # nothing built: no trajectory leaves gold.build
             gold.build([self.review, self.explain], EXPLAIN, self.bin, SNAPSHOTS, failing, log=lambda s: None)
-        # the real gate fails an answer with nothing to cite (subject_count: gate_require empty)
-        sc = tasks("subject_count")[0]
-        self.assertEqual(sc["gate_require"], [])
-        self.assertRefused(sc, "gate_failed")
 
     def test_wrong_decision_is_never_emitted(self):
         def wrong(rec):
@@ -194,11 +251,13 @@ class TestRefusals(Base):
             self.assertRefused(self.review, "episode_mismatch")
 
     def test_report_counts(self):
-        recs = [self.review, self.explain, tasks("subject_count")[0]]
+        sc = tasks("subject_count")[0]
+        recs = [self.review, self.explain, sc, unreachable(self.review)]
         convs, rep = gold.build(recs, EXPLAIN, self.bin, SNAPSHOTS, self.gate, log=lambda s: None)
-        self.assertEqual([c.item_id for c in convs], [self.review["id"], self.explain["id"]])
-        self.assertEqual((rep["records"], rep["built"], rep["refused"]), (3, 2, {"gate_failed": 1}))
-        self.assertEqual(rep["refused_by_kind"], {"subject_count:gate_failed": 1})
+        self.assertEqual([c.item_id for c in convs], [self.review["id"], self.explain["id"], sc["id"]])
+        self.assertEqual((rep["records"], rep["built"], rep["refused"]), (4, 3, {"unreachable": 1}))
+        self.assertEqual(rep["refused_by_kind"], {"review:unreachable": 1})
+        self.assertNotIn("explain_value_not_in_responses", rep)
         self.assertEqual((rep["template"], rep["rule"]), (gold.TEMPLATE, gold.RULE))
         self.assertIn("D-19(i)", rep["decision"])
 
@@ -211,7 +270,7 @@ class Tier2SftFixture(Base):
         super().setUp()
         self.tmp = tempfile.TemporaryDirectory(prefix="train-gold-")
         self.root = Path(self.tmp.name)
-        self.recs = tasks("review")[:2] + [self.explain, tasks("subject_count")[0]]
+        self.recs = tasks("review")[:2] + [self.explain, tasks("subject_count")[0], unreachable(self.review)]
         self.t2_path = write_jsonl(self.root / "tier2" / "train.jsonl", self.recs)
         self.explain_path = self.root / "explain-v2.filled.md"
         self.explain_path.write_text(EXPLAIN, encoding="utf-8")
@@ -276,7 +335,7 @@ class TestTier2SftRun(Tier2SftFixture):
         with contextlib.redirect_stderr(io.StringIO()):  # the refusal log line
             data = sft.build(cfg, labelgen=self.bin, snapshots=SNAPSHOTS, explain_prompt=EXPLAIN,
                              allow_unpinned_gate=True, report=rep)
-        self.assertEqual(len(data), 3)
+        self.assertEqual(len(data), 4)
         model, tok = tiny(corpus(data))
         out = self.root / "run"
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -287,7 +346,7 @@ class TestTier2SftRun(Tier2SftFixture):
         self.assertEqual((man["technique"], man["tier"], man["status"]), ("sft", 2, "finished"))
         self.assertEqual(man["training"]["steps"], 5)
         self.assertTrue(math.isfinite(man["training"]["final_loss"]))
-        self.assertEqual(man["training"]["n_turn_examples"], 6)  # a tool-call turn and an answer per trajectory
+        self.assertEqual(man["training"]["n_turn_examples"], 8)  # a tool-call turn and an answer per trajectory
         d = man["data"]
         self.assertEqual((d["template"], d["rule"]), (gold.TEMPLATE, gold.RULE))
         self.assertIn("D-19(i)", d["decision"])
@@ -295,7 +354,7 @@ class TestTier2SftRun(Tier2SftFixture):
         self.assertEqual((d["labelgen"]["path"], d["labelgen"]["sha256"]), (lg["path"], lg["sha256"]))
         self.assertIn("vcs_revision", d["labelgen"])
         self.assertFalse(d["gate_pinned"])
-        self.assertEqual((d["records"], d["built"], d["refused"]), (4, 3, {"gate_failed": 1}))
+        self.assertEqual((d["records"], d["built"], d["refused"]), (5, 4, {"unreachable": 1}))
         self.assertEqual(d["registries"], {"explain": sorted(D.registry_tool_names("explain")),
                                            "review": sorted(D.registry_tool_names("review"))})
         # the targets are the assistant turns only: tool messages are context

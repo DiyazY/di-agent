@@ -22,8 +22,8 @@ exactly the shape the evaluation and the rollouts run an episode:
   ``pilot/tier2_llm.run_episode`` against that server by ``rollout.drive_episode``, the code
   ``rollout.run_tier2`` runs, with a scripted chat in place of a sampled policy;
 * the final answer, one JSON object (``harness.parse_answer`` reads it), citing every
-  ``gate_require`` element with the number a tool response of this episode showed for it,
-  with the gold decision:
+  ``gate_require`` element with the number a tool response of this episode showed for it
+  (none required: the extension's first citable element, below), with the gold decision:
 
   - review: ``{"analysis", "suggested_action", "from", "citations"}``. The gold action is
     the first of (confirm from ``from``; confirm from ``to``, undirected candidates only;
@@ -62,6 +62,24 @@ the gate. Responses are those of a separate probe session of the same server on 
 snapshot (the server answers each call from the snapshot alone), and the episode's own tool
 messages must equal them.
 
+**Template extension (``d19i-v2``)**, fixed with the template before any training, so that
+the gold answer is grounded in what the episode read:
+
+  (a) Explain: after the ``gate_require`` calls, if no selected call's response shows the
+      answer's truth value (``explain_truth``), the first (tool, arguments) in ``-schemas``
+      order whose response shows it is added. Arguments by the same schema rule, over the
+      ``gate_require`` elements in order, deduplicated, and then ``{}`` for a tool with no
+      required parameter (so a record with no element, ``subject_count``, still reaches the
+      parameter-free tools). A response shows the value when some leaf of its JSON equals it:
+      a string exactly; an integer truth an integer leaf exactly; any other number a number
+      within ``max(explain_tolerance, 1e-12)``; a boolean never. No such call, or one past the
+      budget: refused ``answer_unreachable``. (Review answers are decisions, not values.)
+  (b) ``gate_require`` empty (``subject_count``): the answer cites the first element the
+      selected calls' responses show, in call order, objects depth first in document order --
+      a property (``id`` / ``property`` naming it and a numeric ``value``) or a relationship
+      (``proposition_id`` / ``label``, string ``from`` and ``to``, and a number among
+      ``EDGE_NUMBERS``), cited as above. None: refused ``no_citable_element``.
+
 **Refusals** (counted by reason, never emitted): an element no candidate call shows
 (``unreachable``); more calls than the episode's budget (``prompts.REASON_MAX_CALLS`` 6,
 Explain ``EXPLAIN_MAX_CALLS`` 10: ``over_budget``); an element kind other than property or
@@ -69,9 +87,8 @@ edge (``unknown_element``); an episode whose tool messages differ from the probe
 (``episode_mismatch``, also a loop that does not end with the scripted answer); and every built episode is scored by ``eval/harness.score_item``
 with the gate (redacted, transcript required -- ``rollout.score_tier2``, as the RL reward
 scores it): a gate failure is ``gate_failed`` and a passing answer that is not correct is
-``not_correct``. A record with nothing to cite (``gate_require`` empty, the Explain
-``subject_count`` template) builds an answer with no citation, which the gate's grounded
-rule fails: it is refused as ``gate_failed``. ``sft.build`` passes the gate: the pinned
+``not_correct``; the extension adds ``answer_unreachable`` and ``no_citable_element``.
+``sft.build`` passes the gate: the pinned
 release only (``rollout.require_pinned``; tests opt out with an injected
 ``allow_unpinned_gate``, recorded as ``gate_pinned: false``), re-verified after the build
 (``rollout.verify_labelgen``).
@@ -102,14 +119,19 @@ from loop import Conversation  # noqa: E402
 D19I = ("tier-2 gold trajectories: a deterministic template per snapshot, fixed before any training — call the "
         "`labelgen tools` that return every `gate_require` element, then the final answer citing them with the "
         "gold decision.")
-TEMPLATE = "d19i-v1"
+TEMPLATE = "d19i-v2"
 RULE = ("per-element-first-shown: gate_require in order; an element an earlier selected call shows takes none; else "
         "the first tool in -schemas order, arguments by the schema rule (property param -> each property the element "
         "names; from/to params -> from, then to / the edge's ends, then reversed; no required param -> {}), whose "
-        "response object names the element with a gate-accepted number")
+        "response object names the element with a gate-accepted number; v2: (a) Explain, if no selected response "
+        "shows explain_truth, add the first tool in -schemas order (same arguments over the gate_require elements, "
+        "then {} for a tool with no required param) whose response has a leaf equal to it, within the budget, else "
+        "answer_unreachable; (b) gate_require empty: cite the first property/edge with a gate-accepted number the "
+        "selected responses show, in call order, else no_citable_element")
 EDGE_NUMBERS = ("effective", "established", "ema_weight", "confidence", "n_observations")
 ID_KEYS = {"property": ("id", "property"), "edge": ("proposition_id", "label")}
-REFUSAL_REASONS = ("unknown_element", "unreachable", "over_budget", "episode_mismatch", "gate_failed", "not_correct")
+REFUSAL_REASONS = ("unknown_element", "unreachable", "over_budget", "answer_unreachable", "no_citable_element",
+                   "episode_mismatch", "gate_failed", "not_correct")
 GOLD_MODEL_ID = "gold-" + TEMPLATE
 THINKING_OFF = dict(RO.THINKING_OFF)
 
@@ -167,6 +189,61 @@ def citation_shown(response: str, el: dict) -> Optional[dict]:
             if _is_num(o.get(k)):
                 return {"kind": "edge", "id": el["id"], "from": f, "to": t, k: o[k]}
     return None
+
+
+def first_citable(responses) -> Optional[dict]:
+    """Extension (b): the first element the responses show, in order, objects depth first in
+    document order -- a property with a numeric ``value`` or a relationship with string ends
+    and a number among ``EDGE_NUMBERS`` -- as its citation; None if there is none."""
+    for r in responses:
+        try:
+            v = json.loads(r)
+        except json.JSONDecodeError:
+            continue
+        for o in _objects(v):
+            pid = next((o[k] for k in ID_KEYS["property"] if isinstance(o.get(k), str)), None)
+            if pid is not None and _is_num(o.get("value")):
+                return {"kind": "property", "id": pid, "value": o["value"]}
+            label = next((o[k] for k in ID_KEYS["edge"] if isinstance(o.get(k), str)), None)
+            f, t = o.get("from"), o.get("to")
+            if label is not None and isinstance(f, str) and isinstance(t, str):
+                for k in EDGE_NUMBERS:
+                    if _is_num(o.get(k)):
+                        return {"kind": "edge", "id": label, "from": f, "to": t, k: o[k]}
+    return None
+
+
+def _leaves(v):
+    if isinstance(v, dict):
+        for x in v.values():
+            yield from _leaves(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from _leaves(x)
+    else:
+        yield v
+
+
+def _leaf_equals(x, value, tol: float) -> bool:
+    if isinstance(value, bool) or isinstance(x, bool):
+        return False
+    if isinstance(value, str):
+        return isinstance(x, str) and x == value
+    if isinstance(value, int):
+        return isinstance(x, int) and x == value
+    if isinstance(value, float):
+        return _is_num(x) and abs(float(x) - value) <= max(tol, 1e-12)
+    return False
+
+
+def value_shown(response: str, value, tol: float = 0.0) -> bool:
+    """Extension (a): whether some leaf of the response's JSON equals ``value`` (module
+    docstring: strings exactly, integers exactly, other numbers within ``tol``)."""
+    try:
+        v = json.loads(response)
+    except json.JSONDecodeError:
+        return False
+    return any(_leaf_equals(x, value, tol) for x in _leaves(v))
 
 
 def element_properties(el: dict) -> list:
@@ -243,7 +320,40 @@ def select_calls(rec: dict, prompt: RO.Tier2Prompt, probe: Callable[[str, str], 
         calls.append(chosen)
     if len(calls) > prompt.max_calls:
         raise GoldRefused(rec["id"], "over_budget", f"{len(calls)} calls; the episode's budget is {prompt.max_calls}")
+    if rec.get("task", "review") == "explain":
+        calls += answer_call(rec, prompt, probe, calls)
     return calls
+
+
+def value_args(tool: dict, rec: dict) -> list:
+    """Extension (a)'s arguments for ``tool``: the schema rule over the ``gate_require``
+    elements in order, deduplicated, then ``{}`` when the tool has no required parameter."""
+    out: list = []
+    for el in rec.get("gate_require") or ():
+        for a in candidate_args(tool, el):
+            if a not in out:
+                out.append(a)
+    params = (tool.get("function") or {}).get("parameters") or {}
+    if not params.get("required") and {} not in out:
+        out.append({})
+    return out
+
+
+def answer_call(rec: dict, prompt: RO.Tier2Prompt, probe: Callable[[str, str], str], calls: list) -> list:
+    """Extension (a): ``[]`` when a selected call shows the Explain truth, else the one call
+    added for it; refuses ``answer_unreachable`` when none does within the budget."""
+    value, tol = rec["explain_truth"], float(rec.get("explain_tolerance") or 0.0)
+    if any(value_shown(probe(*c), value, tol) for c in calls):
+        return []
+    for tool in prompt.tools:
+        for args in value_args(tool, rec):
+            c = (tool["function"]["name"], args_text(args))
+            if c not in calls and value_shown(probe(*c), value, tol):
+                if len(calls) + 1 > prompt.max_calls:
+                    raise GoldRefused(rec["id"], "answer_unreachable",
+                                      f"the call that shows the answer would pass the budget of {prompt.max_calls}")
+                return [c]
+    raise GoldRefused(rec["id"], "answer_unreachable", f"no {prompt.registry!r} tool call shows the answer's value")
 
 
 # --- the gold answer ------------------------------------------------------------------------
@@ -279,34 +389,6 @@ class Gold:
     conversation: Conversation
     prediction: dict           # the harness's tier-2 prediction of the episode (answer + transcript)
     calls: tuple               # (tool name, arguments text) per call, in order
-    value_in_responses: Optional[bool]  # Explain: some tool response of the episode holds the gold value
-
-
-def _leaves(v):
-    if isinstance(v, dict):
-        for x in v.values():
-            yield from _leaves(x)
-    elif isinstance(v, list):
-        for x in v:
-            yield from _leaves(x)
-    else:
-        yield v
-
-
-def value_shown(value, responses) -> bool:
-    """Whether some tool response holds ``value`` (a number within the answer tolerance, a
-    string exactly): a diagnostic for the data report, not a refusal."""
-    for r in responses:
-        try:
-            v = json.loads(r)
-        except json.JSONDecodeError:
-            continue
-        for x in _leaves(v):
-            if _is_num(value) and _is_num(x) and abs(float(x) - float(value)) <= 1e-3:
-                return True
-            if isinstance(value, str) and x == value:
-                return True
-    return False
 
 
 def build_one(rec: dict, explain_prompt: Optional[str], labelgen: str, snapshots: str, gate) -> Gold:
@@ -339,6 +421,12 @@ def build_one(rec: dict, explain_prompt: Optional[str], labelgen: str, snapshots
             if cite is None:
                 raise GoldRefused(rec["id"], "episode_mismatch", f"no tool message of the episode shows {el['id']!r}")
             cites.append(cite)
+        if not elements:  # extension (b)
+            cite = first_citable(responses)
+            if cite is None:
+                raise GoldRefused(rec["id"], "no_citable_element", "no tool response of the episode shows a property "
+                                  "or relationship with a number the gate accepts")
+            cites.append(cite)
         state["answer"] = answer_text(rec, cites)
         return {"choices": [{"message": {"role": "assistant", "content": state["answer"]}}], "usage": {}}
 
@@ -361,9 +449,7 @@ def build_one(rec: dict, explain_prompt: Optional[str], labelgen: str, snapshots
                  for i, r in enumerate(state["responses"])]
     msgs.append({"role": "assistant", "content": state["answer"]})
     conv = Conversation(rec["id"], tuple(msgs), tools=tuple(prompt.tools), template_kwargs=dict(THINKING_OFF))
-    shown = (value_shown(rec["explain_truth"], state.get("responses") or [])
-             if rec.get("task", "review") == "explain" else None)
-    return Gold(conv, pred, tuple(calls), shown)
+    return Gold(conv, pred, tuple(calls))
 
 
 # --- a train file ---------------------------------------------------------------------------
@@ -374,7 +460,7 @@ def build(records: list, explain_prompt: Optional[str], labelgen: str, snapshots
     reason (``refused``, and per task / Explain template under ``refused_by_kind``) and
     logged, never emitted. Raises when nothing is built."""
     convs, refused, by_kind, built = [], Counter(), Counter(), Counter()
-    calls_hist, not_shown = Counter(), 0
+    calls_hist = Counter()
     for rec in records:
         kind = rec.get("template") or rec.get("task", "review")
         try:
@@ -387,14 +473,12 @@ def build(records: list, explain_prompt: Optional[str], labelgen: str, snapshots
         convs.append(g.conversation)
         built[kind] += 1
         calls_hist[len(g.calls)] += 1
-        not_shown += g.value_in_responses is False
     if not convs:
         raise ValueError(f"no tier-2 gold trajectory built from {len(records)} records (refused: {dict(refused)})")
     rep = {"decision": "D-19(i): " + D19I, "template": TEMPLATE, "rule": RULE, "records": len(records),
            "built": len(convs), "built_by_kind": dict(sorted(built.items())), "refused": dict(sorted(refused.items())),
            "refused_by_kind": dict(sorted(by_kind.items())),
            "calls_per_trajectory": {str(k): v for k, v in sorted(calls_hist.items())},
-           "explain_value_not_in_responses": not_shown,
            "verified": "every built trajectory: eval/harness.score_item with the gate (redacted, transcript "
                        "required) -> gate passed and correct"}
     return convs, rep

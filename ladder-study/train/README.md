@@ -46,8 +46,8 @@ skipped with the reason otherwise) and use the train split of the `eval/testdata
 
 **Tier-2 SFT (decision D-19(i), 2026-12-28):** "tier-2 gold trajectories: a deterministic template per snapshot,
 fixed before any training — call the `labelgen tools` that return every `gate_require` element, then the final answer
-citing them with the gold decision." `gold.py` implements it (template `d19i-v1`; the module docstring is the full
-specification):
+citing them with the gold decision." `gold.py` implements it (template `d19i-v2`: the rule below plus the extension that grounds the answer in what
+the episode read, both fixed before any training; the module docstring is the full specification):
 - Shape: the evaluation's own episode -- `tier2_llm.task_prompts` (`cite`), the registry's tools from `labelgen tools
   -schemas` (names checked against STUDY.lock), one assistant turn carrying every selected call (hermes form, ids
   `call_0_<i>`, arguments as `json.dumps` text, which `rollout.parse_tool_calls` reads back), the tool messages, the
@@ -61,23 +61,29 @@ specification):
   object naming the element under the keys the gate reads with a number the gate accepts for it. In the fixture this
   gives review `get_property(from)`, `get_property(to)`; Explain property `get_state {}`; Explain relationship
   `get_edges {from, to}`; `neighbour_max_r` (registry review) `get_property` on both ends.
+- Extension (`d19i-v2`): (a) Explain -- when no selected call's response shows the truth value (a JSON leaf equal to
+  it: strings and integers exactly, other numbers within the record's tolerance, booleans never), the first tool in
+  `-schemas` order whose response shows it is added (arguments: the same schema rule over the `gate_require`
+  elements, then `{}` for a tool with no required parameter), within the budget, else `answer_unreachable`;
+  (b) `gate_require` empty (`subject_count`) -- the answer cites the first property or relationship with a number the
+  gate accepts that the selected calls' responses show, in call order, else `no_citable_element`. In the fixture:
+  `neighbour_max_r` adds `get_candidates` on the first end; `subject_count` calls `get_state {}` (its
+  `counts.subjects` is the value) and cites the first property it lists.
 - Answer: review `{"analysis", "suggested_action", "from", "citations"}`, the action the first of confirm-from-`from`,
   confirm-from-`to` (undirected), reject that the correct-outcome table scores correct; Explain `{"answer", "value",
   "citations"}`, value = `explain_truth`. Each element cited with the number this episode's tool response showed (a
   relationship: the first of effective, established, ema_weight, confidence, n_observations it carries).
 - Refusals, counted by reason in the manifest (`data.refused`, `data.refused_by_kind`) and logged, never trained on:
   `unreachable` (no candidate call shows an element), `over_budget` (more calls than 6, Explain 10),
-  `unknown_element`, `episode_mismatch`, `gate_failed`, `not_correct`. Every built trajectory is scored by
-  `score_item` with the gate (redacted, transcript required, as `rl_reward` scores) before use. An Explain
-  `subject_count` record has an empty `gate_require`: its answer cites nothing, the gate's grounded rule fails it, and
-  it is refused (`gate_failed`) -- in the labelgen fixture's train split, 12 of 52 records.
-- The gate must be the pinned release (`rollout.require_pinned`, as GRPO and the sampler); after the build the binary
+  `answer_unreachable`, `no_citable_element`, `unknown_element`, `episode_mismatch`, `gate_failed`, `not_correct`.
+  Every built trajectory is scored by `score_item` with the gate (redacted, transcript required, as `rl_reward`
+  scores) before use. On the labelgen fixture's train split all 52 records are emitted (none refused).
+- The gate must be the pinned release (`rollout.require_pinned`, as GRPO and the sampler; on the study Mac the clean
+  build of 34027fa is `/Users/vvdiya/di/projects/realset-build/labelgen-darwin-34027fa` -- the earlier
+  `labelgen-darwin` there carries no VCS stamp and is refused); after the build the binary
   and its schemas are re-verified (`rollout.verify_labelgen`). The manifest's `data` records the decision, `template`,
   `rule`, `labelgen` (path, sha256, build revision, pin problems), `gate_pinned`, `snapshots`, `registries`, `records`,
-  `built`, `built_by_kind`, `refused`, `refused_by_kind`, `calls_per_trajectory` and
-  `explain_value_not_in_responses` (Explain trajectories whose gold value no called tool showed -- `neighbour_max_r`,
-  whose value is a candidate from `get_candidates`, which the rule does not call: the rule cites what the gate
-  requires, not what the value is read from).
+  `built`, `built_by_kind`, `refused`, `refused_by_kind` and `calls_per_trajectory`.
 - Training: `loop.encode_turns`, one example per assistant turn (the tool-call turn and the answer); tool messages are
   only ever context. Thinking off, as DPO, GRPO and the `answer` distillation variant run tier 2.
 
