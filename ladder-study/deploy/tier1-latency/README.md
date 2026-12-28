@@ -73,8 +73,9 @@ HF_HUB_OFFLINE=1 python ladder-study/deploy/tier1-latency/latency.py llm --gguf 
     [--shots 4 --shots-train <split>/tier1/train.jsonl]
 ```
 
-The LLM arm needs `transformers` (the tokenizer and chat template; `ladder-study/.venv-train`; the client runs with
-torch blocked), the classical arm only the main stack. Defaults: `--warmup 3` items from `--warmup-file` (required,
+The LLM arm needs `transformers` (the tokenizer and chat template; `ladder-study/.venv-train`; the client and its
+baseline child run with torch blocked, `sys.modules["torch"] = None`, recorded as `client_torch_blocked: true`
+in the summary and manifest config and `torch_loaded: false` per process: the decision path needs only the tokenizer), the classical arm only the main stack. Defaults: `--warmup 3` items from `--warmup-file` (required,
 not the measured file; every measured item counts), `--cache-prompt on`, `--threads` = the CPUs this process may use,
 `--ngl 0`, `--ctx 4096`. llama-server runs with `--parallel 1 --cache-ram 0`: one slot, no host-RAM prompt cache, so
 `cache_prompt` is only the slot's reuse of the previous prompt's common prefix. Before the real-set freeze the items

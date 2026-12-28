@@ -118,7 +118,6 @@ class SlowModel:
         return self.inner.predict_proba(x)
 
 
-SlowModel.__module__ = "test_latency"  # the child unpickles it by this name (its sys.path holds this directory)
 
 
 class Tmp(unittest.TestCase):
@@ -477,7 +476,10 @@ class ClassicalArm(Tmp):
         shutil.copytree(self.run_dir, rd)
         f = next((rd / "model").glob("causal-*"))
         obj = pickle.loads(f.read_bytes())
-        obj["model"] = SlowModel(obj["model"], 0.005)
+        # the class as the child will import it (by the module name ``test_latency``), whatever name this file
+        # was loaded under (deploy.tier1-latency.test_latency, test_latency, __main__)
+        slow = __import__("importlib").import_module("test_latency").SlowModel
+        obj["model"] = slow(obj["model"], 0.005)
         f.write_bytes(pickle.dumps(obj, protocol=5))
         man = json.loads((rd / "manifest.json").read_text())
         man["config"]["artifacts"]["model"]["sha256"] = LT.file_sha256(f)
