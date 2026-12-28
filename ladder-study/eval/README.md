@@ -78,12 +78,14 @@ A person deliberately rewriting both the inputs and the lock can defeat this loc
 | `harness.py` | join, score, aggregate, CLI (above); the held-out and real-set guard; `grounded_reward`, the grounded-correct indicator of one tier-2 episode (the RL reward itself is `train/reward.py::rl_reward`) |
 | `metrics.py` | P(causal) and option mass, forced choice with orientation, macro-F1, ECE (15 equal-mass bins), Brier, temperature scaling (`fit_temperature`, `apply_temperature`, `scenario_folds`, `crossfit_temperature`), `ece_bias_corrected`, weighted macro-F1 / mean / Brier and `stratum_weights` (reweighting), grounded-correct, Explain tolerance, the correct-outcome table as data, utility, escalation rate, a mirror of `Reviewer.choose` and `Level.permits` |
 | `stats.py` | bootstrap engine (`bootstrap`, `paired_bootstrap`) with IID (paired), clustered (sessions → configurations) and hierarchical (seeds × scenarios, crossed) designs; one-sided percentile and basic bounds; percentile and re-centred p-values for "difference > margin", "difference < margin" and non-inferiority; seed-level paired t-interval with variance components; best-model selection inside the resample or on validation; `kendall_tau_b`; `kendall_exact_test`, the exact one-sided permutation p over all n! pairings with ties in either ranking (the H4 gate test, n ≤ `KENDALL_EXACT_MAX_N` = 20); `kendall_permutation_test`, a Monte Carlo variant for exploratory use only; `holm`; `h1_verdict` |
+| `calibrate.py` | Task 1.9: temperature-scales every tier-1 run on validation (C-02 cross-fit for the reported Brier, D-16 `T_all` for P-07), writes `calibrated.json` and calibrated val predictions (below); `apply_T_all` for P-07 |
 | `h4.py` | H4's Gate-1 statistic and verdict (below); library only, no CLI |
 | `gate.py` | `LabelgenGate(binary=None, timeout=60.0)` and `gate_check(answer, snapshot_path, binary=None, task=, candidate=, require=, transcript=, redact=)` → `GateResult(passed, violations)`, by calling `labelgen gate -snapshot <path>` with the matching flags (answer JSON on stdin, `{"passed": bool, "violations": [...]}` on stdout, exit 0 either way). Raises `GateUnavailable` when the binary or its `gate` subcommand is missing, `GateError` when the gate exits non-zero for another reason or prints something else. `FakeGate` is for tests |
 | `name_cells.py` | metric-name cells and the mixed-name-cell file, from the training split only (`--name-cells`) |
 | `audit.py`, `audit_rubric.md` | the gate-gaming audit (below): `sample`, `score`, `rubric`. The rubric is a DRAFT until approved |
 | `SCHEMA.md` | dataset, tier-2 task, tool-call, gate-answer, prediction, items-out and summary schemas |
 | `test_metrics.py` | metrics, stats, H1 verdict, gate wrapper, harness (including the real-set guard), strata and the labelgen fixture |
+| `test_calibrate.py` | `calibrate.py`: synthetic runs only; consistency with `train/classical.py` (skipped without scikit-learn) |
 | `test_h4.py`, `test_audit.py` | `h4.py`; `audit.py` |
 | `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
 | `testdata/labelgen/` | real labelgen records and snapshots for the integration tests |
@@ -163,6 +165,48 @@ It cannot check: numbers in the free text (only structured citations); whether t
 citations support the action beyond the required ends; and whether the action,
 orientation or Explain value is right — the harness scores those against the labels and
 `explain_truth`.
+
+## Calibration pass (`calibrate.py`)
+
+Task 1.9, "Temperature-scale every tier-1 model on val; report before/after ECE". One batch pass over the tier-1
+runs, after training:
+
+```sh
+python ladder-study/eval/calibrate.py --val <split>/tier1/val.jsonl \
+    --run results/stage1/classical/lr-evidence-raw-seed0 --run results/stage1/prompting/<run> ... \
+    [--runs-file runs.txt] --out results/stage1/calibration
+```
+
+- **Inputs, bound by content.** Each run directory holds `predictions.jsonl`, `manifest.json` and `summary.json`.
+  The manifest must be a finished tier-1 validation run (no analysis run, no test/held-out/real dataset); the
+  predictions' sha256 must equal its `config.predictions_sha256`; the summary's sha256 must equal its
+  `harness_summary.sha256`, and the summary must have scored those predictions on the manifest's datasets with
+  `allow_heldout: false`; the given val file's sha256 must be one of the manifest's datasets. Paths are not compared,
+  so a run directory copied from CSC binds. Every prediction is tier 1 with the manifest's model, technique and seed,
+  one per val item. Val records pass `train/classical.py`'s guards (training families, no real records, not tier-0
+  settled, not composition, tier-1 review). A test, held-out or real path is refused before it is opened.
+- **Raw runs only.** A technique naming `temperature`, `platt` or `calibrat`, or a `config.calibration` that does not
+  start with `none`, is refused: give `classical-raw`, not `classical-temperature`, so nothing is scaled twice.
+- **Per run** (one row per run; seeds are not pooled): raw P(causal) as the harness forms it, with an item below
+  `MIN_OPTION_MASS` (or undefined) at 0.5 (plan); `crossfit_temperature` → T₀, T₁ and q; `T_all = fit_temperature`.
+  Before (p) and after (q): Brier, ECE (15 equal-mass bins) and `ece_bias_corrected` (scenario clusters, 2000
+  resamples, seed 0). Items are taken in val-file order, the order `train/classical.py` fits in, so for a classical
+  raw run T₀, T₁ and `T_all` equal the ones it recorded bit for bit (tested).
+- **Calibrated predictions** (`<out>/<run_id>-calibrated/`, technique `<technique>-temperature`): q mapped back so the
+  harness re-scores it. With s = p_confirm + p_reject, `p_confirm' = q·s`, `p_reject' = (1−q)·s`; `p_defer`,
+  `option_mass`, `orientation_mass` and `orientation` are kept, so the option mass, `decision_share` and the low-mass
+  flag do not change and the harness's P(causal) is q (checked to 1e-12 before writing). A classical record gets
+  `p_causal' = q`. s = 0 is left as is. Low-mass items get q = 0.5 and are still scored wrong. Each has a harness
+  `summary.json` (val only) bound with `track.bind_summary` to its own manifest (source manifest id and sha256,
+  temperatures, folds, metrics).
+- **`calibrated.json`**: one row per run (model_id, technique, seed, source manifest id + sha256, predictions sha256,
+  T₀, T₁, `T_all`, folds, n, `n_below_min_mass`, before, after). It and the calibrated predictions are byte-identical
+  across invocations on the same inputs.
+- **Test and real predictions are never read here.** P-07 calls `apply_T_all(records, T_all)` inside its analysis run:
+  raw P(causal) (low mass → 0.5), `apply_temperature(·, T_all)`, the same mapping back.
+- **All or nothing**: everything is computed before `--out` is created; an existing `--out`, a run listed twice
+  (same directory, run id, or model/technique/seed), or a degenerate calibration fold is refused with exit 2 and
+  nothing written; a failure while writing removes `--out`.
 
 ## Record schemas
 
