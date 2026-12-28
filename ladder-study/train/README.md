@@ -19,6 +19,7 @@ The Stage-1 training code (plan Tasks 1.4–1.8). The framework-free modules hol
 | `grpo.py` | Task 1.8, tiers 1 and 2. Tier 1 (D-18): prompts = each train record's decider questions (`rollout.tier1_units`), G completions of one decider turn each (`rollout.tier1_turn`, thinking off, `max_new_tokens` ≤ 16), reward `rl_reward_tier1`; no gate, `--labelgen`/`--snapshots`/`--explain-prompt` refused; manifest `data.reward` names the D-18 reading. Tier 2 below; everything else is shared. Warm start via `check_warm_start`, cap − warm start; per step: `batch` prompts × G episodes (`rollout.run_tier2`), reward `rl_reward` only (pinned gate required, re-verified every step), group-relative advantage (population std, `ADV_EPS` 1e-4; all-equal group → 0), reference log-probs from the frozen SFT adapter (weights kept aside, swapped in), loss (log-probs at the sampling temperature) = mean over completions of mean over generated tokens of −A·ratio + β·k3 KL, one AdamW update (μ = 1, no clip); everything inside the budget clock; `SampleDumper` every `sample_dump_every` steps; `grpo_log.jsonl` (mean reward, zero-variance groups); manifest `data`: labelgen path, sha256, build revision, registries + tools, snapshots, reward | Task 1.8 |
 | `gold.py` | D-19(i) tier-2 gold trajectories: one tier-2 task record (review or Explain) + its snapshot → one conversation as the rollouts run it (cite prompts, the registry's pinned tools, one assistant turn of tool calls chosen by the fixed rule `gold.RULE`, the `labelgen tools` server's answer lines as tool messages, the final answer citing every `gate_require` element with the gold decision); every trajectory verified by `score_item` with the gate (passed and correct) before use, else refused and counted by reason | Task 1.5, D-19(i) |
 | `mlx_sft.py` | Backlog T-03: tier-1 LoRA SFT on Apple silicon with MLX, for smoke runs and local iteration only (**not a Stage-1 arm**). The same config (`load_config`), conversations (`sft.build`; tier 2 refused here, `MLX_TIER2_REFUSAL`: tier-2 SFT runs on the torch path), encoding (`loop.encode`), batch order, budget and manifest as `sft.py`; the pinned student downloaded at its exact revision; the manifest adds `backend: "mlx"`, hardware, versions and the snapshot's file hashes. See "MLX path" below | T-03 |
+| `classical.py` | Task 1.1, confirmatory: LogisticRegression and LightGBM (`lightgbm.LGBMClassifier`, no fallback) on the `evidence` features, grid by 5-fold scenario-grouped CV on all of train (log-loss), C-02/D-16 temperature calibration on val; predictions in the harness schema, harness summary and `track` manifest per (model, variant). See "Classical baselines" below | Task 1.1 |
 | `tiny_lm.py` | test helper: a 2-layer random `Qwen3ForCausalLM` and an offline word-level tokenizer with a Qwen3-like chat template (the final assistant turn rendered with a think block); no download | tests |
 
 Training paths are checked by name only: a hard link or a copy of a val file under a train name is not caught here; data identity is checked by the harness and by the sha256 of every dataset file that `track` records in the manifest.
@@ -237,6 +238,36 @@ GRPO (Task 1.8), choices the plan does not fix (unregistered; recorded in the ma
   tier-1 SFT run (a random LoRA adapter). Tier-2 GRPO warm-starts from a tier-2 SFT run on the D-19(i)
   gold trajectories (`sft.py` tier 2); its tests use a fabricated tier-2 SFT run (a random LoRA adapter on the tiny
   model) for speed.
+
+## Classical baselines (Task 1.1, backlog P-01)
+
+`classical.py` runs on the main `.venv` (no torch); it reads `tier1/train.jsonl` and `tier1/val.jsonl` only and refuses
+test, held-out and real paths and records (`track.is_heldout_path`, the pilot's `check_record`, the harness's
+`is_real_record`), a train/val scenario overlap, and -- when LightGBM is requested -- a failed `import lightgbm`
+(`LightGBMUnavailable`, naming libomp), all before any output is written.
+
+```bash
+cd ladder-study
+.venv/bin/python train/classical.py --split <split dir> --out <results/stage1/classical> [--seed 0] \
+    [--models lr,lgbm] [--exploratory-platt]
+.venv/bin/python -m unittest discover -s train -p 'test_classical.py'   # 200-record synthetic split
+```
+
+- Features: the 17 numeric evidence columns of `pilot/classical.py::EVIDENCE_NAMES` (imported unchanged); no metric
+  names, no ground-truth fields. Orientation of undirected items: the pilot's `Orienter("evidence")`, string form.
+- Grids: LR `C` in {0.01, 0.1, 1, 10} (lbfgs, standardised features); LightGBM `num_leaves` in {7, 15} x
+  `learning_rate` in {0.03, 0.1}, 200 trees, `min_child_samples` 20, `reg_lambda` 1, `deterministic`, one thread,
+  `random_state` = seed. Every grid point's per-fold CV log-loss and the choice are in the manifest config.
+- Runs, one directory each, `<model_id>-<variant>-seed<seed>/` (`predictions.jsonl`, `summary.json`, `manifest.json`):
+  `classical-raw` (uncalibrated), `classical-temperature` (**confirmatory**: `metrics.crossfit_temperature` on val,
+  T_0/T_1 recorded) and, with `--exploratory-platt`, `classical-platt-exploratory` (the pilot's Platt on a 20% scenario
+  slice of train). `T_all` (`fit_temperature` on all of val) is recorded for P-07, which rescales test and real
+  predictions with `metrics.apply_temperature(p, T_all)` (D-16); this runner never scores test.
+- The harness runs in-process with `--dataset <train> --dataset <val>` so that `track.bind_summary` can bind it to the
+  manifest (whose datasets are both files); it scores only the val predictions. The exact command is in the manifest
+  config (`harness_command`); `<out>/classical.json` indexes the runs.
+- LightGBM 4.7.0 on macOS needs `libomp.dylib` (`brew install libomp`); without it the LightGBM tests skip and a
+  LightGBM run is refused. Latency and memory on RPi4/Jetson are P-03.
 
 ## Device (torch path; T-03 follow-up)
 

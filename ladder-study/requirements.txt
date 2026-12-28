@@ -5,5 +5,9 @@ scipy==1.18.1
 # pilot (ladder-study/pilot/classical.py): logistic regression and histogram GBT. LightGBM
 # itself needs Homebrew libomp on macOS; HistGradientBoostingClassifier is the same algorithm.
 scikit-learn==1.9.1
+# Task 1.1 confirmatory runner (ladder-study/train/classical.py) uses LightGBM itself. The macOS
+# wheel dlopens libomp.dylib: `brew install libomp` (Linux wheels need libgomp). Without it
+# `import lightgbm` fails and the runner refuses the LightGBM run; it never falls back.
+lightgbm==4.7.0
 # Local-only MLflow tracking client; the full mlflow package is only needed for the UI.
 mlflow-skinny==3.18.0
