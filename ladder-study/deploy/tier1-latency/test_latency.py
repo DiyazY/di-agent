@@ -821,7 +821,7 @@ class ChildChannel(Tmp):
     def test_stdout_noise_does_not_reach_the_result(self):
         res = '{"self_peak": {"ru_maxrss_bytes": 1, "vmhwm_bytes": null}, "rows": []}'
         fake = self.fake_python("echo 'native noise on stdout'\ncat > /dev/null\n"
-                                f"eval \"printf '%s' '{res}' >&$6\"\n")
+                                f"printf '%s' '{res}' >&\"$5\"\n")  # $5: the --result-fd number
         with mock.patch.object(LT.sys, "executable", fake):
             out, mem = LT.run_child("classical-baseline", {"x": 1})
         self.assertEqual(out["rows"], [])
