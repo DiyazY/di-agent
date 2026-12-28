@@ -497,14 +497,14 @@ class ApplyTAll(unittest.TestCase):
         self._refused(once, contains="already calibrated")
 
     def test_min_option_mass_boundary(self):
-        """Raw letters summing to exactly MIN_OPTION_MASS: the naive (q*s, (1-q)*s) mapping loses an ulp and turns
-        the item low-mass; map_q keeps the harness's flags (and P(causal) = q)."""
+        """Raw letters summing to exactly MIN_OPTION_MASS: the un-nudged mapping (q*s, s - q*s) loses an ulp and
+        turns the item low-mass; map_q keeps the harness's flags (and P(causal) = q)."""
         r = {"item_id": "z", "model_id": "m", "seed": 0, "technique": "t",
-             "p_confirm": 0.04542643014268156, "p_reject": 0.40457356985731846, "p_defer": 0.05}
-        q = 0.6113917498214947
+             "p_confirm": 0.22643422175161262, "p_reject": 0.2235657782483874, "p_defer": 0.05}
+        q = 0.23904620604884697
         self.assertTrue(H._prob(r, False).valid)
         s = r["p_confirm"] + r["p_reject"]
-        self.assertFalse(H._prob(dict(r, p_confirm=q * s, p_reject=(1 - q) * s), False).valid)  # the hazard
+        self.assertFalse(H._prob(dict(r, p_confirm=q * s, p_reject=s - q * s), False).valid)  # the hazard
         o = CAL.map_q(r, q, False, {"method": "test"})
         prob = H._prob(o, False)
         self.assertTrue(prob.valid)
@@ -705,10 +705,19 @@ class Guards(Base):
         self.assertEqual(res.read_text(), "keep")
         self.assertFalse((self.root / "cal").exists())
 
+    def _fail_results_replace(self, res):
+        real = os.replace
+
+        def replace(src, dst):
+            if Path(dst) == res:
+                raise OSError("disk full")
+            return real(src, dst)
+        return mock.patch.object(CAL.os, "replace", replace)
+
     def test_results_failure_leaves_nothing(self):
         rd = self.llm_run()
         res = self.root / "results" / "calibrated.json"
-        with mock.patch.object(CAL.os, "replace", side_effect=OSError("disk full")):
+        with self._fail_results_replace(res):
             with self.assertRaises(CAL.Refused) as cm:
                 CAL.run([rd], self.val, str(self.root / "cal"), results=str(res))
         self.assertIn("nothing kept", str(cm.exception))
@@ -721,7 +730,7 @@ class Guards(Base):
         (self.root / "results").mkdir()
         (self.root / "results" / "other.txt").write_text("x")
         res = self.root / "results" / "stage1" / "calibrated.json"
-        with mock.patch.object(CAL.os, "replace", side_effect=OSError("disk full")):
+        with self._fail_results_replace(res):
             with self.assertRaises(CAL.Refused):
                 CAL.run([rd], self.val, str(self.root / "cal"), results=str(res))
         self.assertEqual(sorted(p.name for p in (self.root / "results").iterdir()), ["other.txt"])
@@ -843,6 +852,15 @@ class Guards(Base):
         rd = self.llm_run()
         with mock.patch.object(T, "write_manifest", side_effect=OSError("disk full")):
             self.refused([rd], contains="nothing kept")
+
+    def test_write_failure_with_external_results_leaves_nothing(self):
+        rd = self.llm_run()
+        res = self.root / "calibrated.json"  # parent exists: only the --out cleanup can remove --out
+        with mock.patch.object(T, "write_manifest", side_effect=OSError("disk full")):
+            with self.assertRaises(CAL.Refused):
+                CAL.run([rd], self.val, str(self.root / "cal"), results=str(res))
+        self.assertFalse((self.root / "cal").exists())
+        self.assertFalse(res.exists())
 
     def test_harness_refusal_while_writing_leaves_nothing(self):
         rd = self.llm_run()
