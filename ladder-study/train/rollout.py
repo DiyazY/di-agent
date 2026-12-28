@@ -12,11 +12,16 @@ which is kept in the turn's generated tokens (the model learns to stop), or afte
 and as DPO and the ``answer`` distillation variant train tier 2.
 
 Tier 1 (``tier1_turn``). The decider's question as ``sft.decide_messages`` builds it (the
-evaluation's own prompts), one generated turn. ``tier1_outcome`` reads it as the decider
-does (``distill.strict_letter``: the first word through ``tier1_llm.letter_probs``):
-``correct`` iff that letter is the gold letter; no readable letter, or the action question's
+evaluation's own prompts), one generated turn, which keeps the decoded text of its first
+generated token (``Turn.first_token``). ``tier1_letter`` reads it as the decider does: the
+evaluation decider (``tier1_llm.LogprobsBackend``) reads the first generated token through
+``tier1_llm.letter_probs``, so with a first token the letter is ``distill.token_letter`` of
+it; a text-only completion (no tokens) falls back to ``distill.strict_letter``, the first
+word, none when the text starts with whitespace. ``tier1_outcome``: ``correct`` iff that letter is the gold letter; no readable letter, or the action question's
 ``C`` (defer), is ``undecided``; any other letter is ``wrong`` (the orientation question's
 ``C``, unclear, is a gold answer for some candidates, so it is wrong where it is not gold).
+The tier-1 reward (``reward.rl_reward_tier1``, decision D-18) reads the gate step first: no
+readable letter is −1, not the −0.3 of ``undecided``; DPO likewise rejects it.
 
 Tier 2 (``run_tier2``). di-agent's tool loop is ``pilot/tier2_llm.run_episode`` itself (the
 Python mirror of ``autonomy.Chat.Reason``: tool budget 6, 10 for Explain; past the budget
@@ -60,6 +65,7 @@ also keeps each generated token's log-probability under the sampling distributio
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -177,6 +183,7 @@ class Turn:
     gen_ids: tuple
     text: str
     gen_logprobs: tuple = ()  # the sampler's log p of each generated token (HfPolicy), at its temperature
+    first_token: Optional[str] = None  # tier 1: the first generated token decoded alone, what the decider reads
 
 
 def _turn(policy, ctx, gen, text) -> Turn:
@@ -224,15 +231,32 @@ def tier1_units(records: list) -> list:
     return out
 
 
+def first_token_text(tokenizer, gen_ids) -> str:
+    """The first generated token decoded alone, special tokens kept (a stop token decodes
+    to its own text, which has no letter): what the evaluation decider's ``letter_probs``
+    receives as the answer token. "" when nothing was generated."""
+    return tokenizer.decode([gen_ids[0]], skip_special_tokens=False) if gen_ids else ""
+
+
 def tier1_turn(policy, tokenizer, rec: dict, question: str, seed: int) -> Turn:
     ctx = context_ids(tokenizer, sft.decide_messages(rec, question))
     gen, text = policy.generate(ctx, seed)
-    return _turn(policy, ctx, gen, text)
+    t = _turn(policy, ctx, gen, text)
+    return dataclasses.replace(t, first_token=first_token_text(tokenizer, t.gen_ids))
 
 
-def tier1_outcome(rec: dict, question: str, completion: str) -> str:
+def tier1_letter(question: str, completion: str, first_token: Optional[str] = None) -> Optional[str]:
+    """The decision letter as the evaluation decider reads it (module docstring): from the
+    first generated token when given, else from the text (``distill.strict_letter``)."""
+    n = distill.n_options(question)
+    if first_token is not None:
+        return distill.token_letter(first_token, n)
+    return distill.strict_letter(completion, n)
+
+
+def tier1_outcome(rec: dict, question: str, completion: str, first_token: Optional[str] = None) -> str:
     gold = sft.action_letter(rec) if question == "action" else sft.orientation_letter(rec)
-    got = distill.strict_letter(completion, distill.n_options(question))
+    got = tier1_letter(question, completion, first_token)
     if got == gold:
         return M.CORRECT
     if got is None or (question == "action" and got == P.LETTERS[2]):

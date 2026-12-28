@@ -275,10 +275,13 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
 
     def test_answer_target_is_exactly_the_letter(self):
         rows = [tr1(R[0], "action", "A) Record it: the source drives the target.", True),
-                tr1(R[2], "orientation", " b.\n", True)]
-        convs = {c.item_id: c for c in D.build(self.dcfg(rows, variant="answer"))[0]}
+                tr1(R[2], "orientation", "b.\n", True),
+                tr1(R[1], "action", " B", True)]   # leading whitespace: the first token has no letter
+        convs, rep, _ = D.build(self.dcfg(rows, variant="answer"))
+        convs = {c.item_id: c for c in convs}
         self.assertEqual(convs[R[0]["id"] + "#action"].messages[-1], {"role": "assistant", "content": "A"})
         self.assertEqual(convs[R[2]["id"] + "#orientation"].messages[-1], {"role": "assistant", "content": "B"})
+        self.assertEqual((rep["unreadable"], rep["kept"]), (1, 2))
 
     def test_reasoning_variant_keeps_the_full_completion(self):
         rows = [tr1(R[0], "action", self.PROSE, True, variant="reasoning")]
@@ -286,10 +289,13 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
         self.assertEqual((c.messages[-1]["content"], rep["unreadable"]), (self.PROSE, 0))
 
     def test_strict_letter_is_the_decider_rule(self):
-        for text, want in (("A", "A"), ("b", "B"), ("C)", "C"), ("B.", "B"), (" A\n", "A"), ("(B)", None),
+        for text, want in (("A", "A"), ("b", "B"), ("C)", "C"), ("B.", "B"), (" A\n", None), ("\nA", None), ("(B)", None),
                            ("A,", None), ("D", None), ("Answer: A", None), ("", None)):
             with self.subTest(text=text):
                 self.assertEqual(D.strict_letter(text, 3), want)
+        for tok, want in (("A", "A"), (" A", "A"), ("\n", None), ("A,", None), ("A.", "A"), ("<|im_end|>", None)):
+            with self.subTest(token=tok):
+                self.assertEqual(D.token_letter(tok, 3), want)
 
     def test_first_token_disagreeing_with_decision_correct_refuses_the_file(self):
         # the first word "B" is the decider's letter, whatever the prose after it says
@@ -297,6 +303,21 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
         with self.assertRaises(D.TraceError):
             D.build(self.dcfg(rows, variant="answer"))
 
+
+    def test_d18_unreadable_is_the_gate_step_counted_before_wrong(self):
+        # D-18: tier 1's gate step is a readable letter, so an unreadable wrong trace is a gate
+        # failure ("unreadable"), not "wrong" -- as tier 2 counts gate_failed before wrong
+        prose_b = "Looking at the lag, the answer is B"   # no first-word letter; parse_letter says B (wrong)
+        rows = [tr1(R[0], "action", prose_b, False), tr1(R[1], "action", "B", True), tr1(R[4], "action", "B", False)]
+        _, rep, _ = D.build(self.dcfg(rows, variant="answer"))
+        self.assertEqual((rep["unreadable"], rep["wrong"], rep["kept"]), (1, 1, 1))
+        # the reasoning arm reads with parse_letter: a completion naming no letter is unreadable
+        rows = [tr1(R[0], "action", "I cannot tell from this evidence.", False, variant="reasoning"),
+                tr1(R[1], "action", "A", False, variant="reasoning"), tr1(R[2], "action", "A", True, variant="reasoning")]
+        _, rep, _ = D.build(self.dcfg(rows, variant="reasoning"))
+        self.assertEqual((rep["unreadable"], rep["wrong"], rep["kept"]), (1, 1, 1))
+        self.assertEqual(rep["traces"], rep["other_variant"] + rep["gate_failed"] + rep["unreadable"] + rep["wrong"]
+                         + rep["kept"])
 
     def test_reasoning_variant_checked_with_the_sampled_reader(self):
         # "a careful look ..." opens with the article "a": the first-token reader would read A

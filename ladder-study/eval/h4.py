@@ -29,7 +29,8 @@ from typing import Hashable, Mapping, Optional, Sequence
 import metrics as M
 import stats as S
 
-# Tier-1 ranking metrics. Which one H4 ranks tier 1 on is an open decision (D-17).
+# Tier-1 metrics. Decided (D-17): H4 ranks tier 1 by macro_f1; the Brier rank is
+# secondary and descriptive.
 TIER1_METRICS = ("macro_f1", "brier")
 TAU_THRESHOLD = 0.6
 HOLDS, PARTIAL, REFUTED = "holds", "partial", "refuted"
@@ -44,9 +45,9 @@ def tier1_score(rows: Rows, metric: str = "macro_f1",
     """Tier-1 score of one (configuration, seed) run.
 
     ``metric`` is ``macro_f1`` (higher is better; NaN when the rows of positive
-    weight hold one class) or ``brier`` (lower is better). The default is
-    ``macro_f1`` only because the tier-1 ranking metric is an open decision
-    (D-17); keep passing it explicitly once it is fixed.
+    weight hold one class) or ``brier`` (lower is better). The default,
+    ``macro_f1``, is the decided H4 ranking metric (D-17); ``brier`` gives the
+    secondary, descriptive rank.
 
     Unweighted when ``target`` is None; otherwise each row weighs as
     ``metrics.stratum_weights([r["h1_stratum"] ...], target)`` says, so every

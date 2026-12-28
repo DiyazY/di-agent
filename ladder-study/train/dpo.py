@@ -20,6 +20,12 @@ Preference samples JSONL, one sample per line, exactly these keys:
 ``sample``                integer >= 0: which draw of this (item, question) it is; repeats refused
 ``completion``            tier 1: the sampled answer text (thinking off, as the decider runs;
                           may be empty: the decider reads no letter, so never ``correct``)
+``first_token``           tier 1: the first generated token decoded alone, special tokens kept
+                          (``rollout.first_token_text``): what the evaluation decider reads its
+                          letter from (``tier1_llm.letter_probs``). The completion must start
+                          with it, or be empty with a stop token (no letter) as first token
+                          (``check_first_token``: what ``sample.py`` rows always are); tier 2:
+                          absent
 ``messages``              tier 2: the sampled episode after the system and user message --
                           ``{"role": "assistant", "content", "tool_calls"?}`` and tool results
                           ``{"role": "tool", "content", "tool_call_id"}`` as the tool loop
@@ -37,7 +43,8 @@ Preference samples JSONL, one sample per line, exactly these keys:
                           record's registry's (STUDY.lock ``tier2_tools`` for ``review``,
                           ``explain_served_from_snapshots`` for ``explain``), and identical
                           across all samples of one item (one item, one prompt)
-``gate_passed``           tier 2: the gate's verdict (bool); tier 1: null (no checker)
+``gate_passed``           tier 2: the gate's verdict (bool); tier 1: null (no labelgen gate: D-18's
+                          gate step, a readable letter, is read from ``completion``)
 ``outcome``               ``correct`` | ``wrong`` | ``undecided``, as the harness scores the sample
                           (tier 2 Explain has no ``undecided``)
 ``source_adapter_sha256`` ``loop.adapter_sha256`` of the adapter that sampled it; must be the
@@ -51,20 +58,36 @@ Preference samples JSONL, one sample per line, exactly these keys:
 The whole file is refused on an unknown or missing key, another tier, an item not in the
 config's train files (tier 1: also an item tier 0 settles), another adapter or seed, a
 repeated (item, question, sample), a ``<think>`` tag, tier-2 tools other than the
-record's registry's or differing between samples of one item, a tier-1 outcome that contradicts
-the decider's reading (``distill.strict_letter``: ``correct`` iff that letter is the
-gold letter), an Explain ``undecided``, or one completion that is both chosen and rejected.
+record's registry's or differing between samples of one item, a tier-1 ``outcome`` other
+than the decider's reading of the sample (``rollout.tier1_outcome`` on its ``first_token``:
+correct, wrong and undecided all recomputed, so the selection never trusts the file's
+label), an Explain ``undecided``, or a tier-2 episode that is both chosen and rejected.
 
 Selection (per sample). Tier 2: chosen = gate passed and correct; rejected = gate failed
 (whatever the outcome) or wrong; a gate-passed undecided sample is neither and is
-dropped. Tier 1 has no checker (open decision D-18): chosen = correct, rejected = wrong,
-undecided dropped (tier-1 rule pending open decision D-18, which covers tier-1 DPO and
-distillation rejection). Within an (item, question), samples with the same completion
+dropped. Tier 1 follows decision D-18 (2026-12-28): "tier 1 uses the frozen +1/−1/−0.3
+reward with the gate step read as 'a parseable decision letter' (unparseable → −1) [...]
+Same reading for tier-1 DPO pairs (Task 1.7) and tier-1 distillation rejection (Task
+1.6)." So, mirroring tier 2: chosen = a readable letter (``distill.token_letter`` of the
+``first_token``, the evaluation decider's reading) that is correct; rejected = no readable
+letter (an empty or prose completion, a stop or whitespace first token; its ``outcome`` is
+``undecided``) or wrong; a readable undecided sample (the action question's ``C``, defer)
+is neither and is dropped. Within an (item, question), samples with the same completion
 count once per side (the rest are ``duplicate``); a completion's identity is what the
 template renders of it (``_content``: tier 1 the text stripped at the edges; tier 2 the
 tools and the turns without tool-call ids, assistant contents stripped at the edges), so
-one episode under other call ids is one completion, and one completion on both sides
-refuses the file before any model work. ``dpo_step`` still refuses a pair whose sides
+one episode under other call ids is one completion. A tier-2 episode on both sides
+refuses the file before any model work. At tier 1 one rendering can honestly land on
+both sides, because the letter is read from the first token and the identity strips the
+edges ("A" readable and correct, "\nA" with first token "\n" unreadable): such a
+completion is dropped from both sides (``ambiguous``; it would make a pair of identical
+sequences), never trained on. At tier 1 the side must also be decided by what is
+trained: DPO trains the completion as the chat template renders it, and Qwen3's trims it
+("\nA", first token "\n" and rejected, trains as "A"). A sample whose rendered target's
+first token (``rendered_letter``: ``loop.encode_turns``, as the loss encodes it) reads
+another letter than its ``first_token`` is dropped (``render_mismatch``; dropped, not
+refused, so honest sampler files still load). ``main`` always runs this check with the
+student's tokenizer; counts: samples = chosen + rejected + undecided + render_mismatch. ``dpo_step`` still refuses a pair whose sides
 encode to the same tokens (a template may collapse more than this identity does); that
 check runs inside the budget clock. Pairing: each side's distinct completions in
 canonical order, shuffled by ``random.Random("dpo-pairs:<seed>:<item key>")``, zipped:
@@ -137,7 +160,7 @@ import sft  # noqa: E402
 import prompts as P  # noqa: E402
 from config import ConfigError, TrainConfig, check_input_path, load_config, read_lock  # noqa: E402
 
-SAMPLE_KEYS_1 = {"item_id", "tier", "question", "sample", "completion", "gate_passed", "outcome",
+SAMPLE_KEYS_1 = {"item_id", "tier", "question", "sample", "completion", "first_token", "gate_passed", "outcome",
                  "source_adapter_sha256", "seed"}
 SAMPLE_KEYS_2 = {"item_id", "tier", "sample", "messages", "tools", "gate_passed", "outcome",
                  "source_adapter_sha256", "seed"}
@@ -537,11 +560,15 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
             raise SampleError(f"{where}: completion must be text")
         if distill.THINK_TAG in c:
             raise SampleError(f"{where}: {distill.THINK_TAG} in the completion (the decider runs thinking off)")
-        gold = sft.action_letter(rec) if s["question"] == "action" else sft.orientation_letter(rec)
-        got = distill.strict_letter(c, distill.n_options(s["question"]))
-        if (got == gold) != (s["outcome"] == CORRECT):
-            raise SampleError(f"{where}: outcome {s['outcome']!r} but the decider reads {got!r} and the gold "
-                              f"letter is {gold!r}")
+        if not isinstance(s["first_token"], str):
+            raise SampleError(f"{where}: first_token must be the first generated token's text")
+        check_first_token(c, s["first_token"], where)
+        import rollout as RO  # noqa: E402  (rollout imports this module)
+        want = RO.tier1_outcome(rec, s["question"], c, s["first_token"])
+        if s["outcome"] != want:
+            raise SampleError(f"{where}: outcome {s['outcome']!r}, but the decider reads "
+                              f"{RO.tier1_letter(s['question'], c, s['first_token'])!r} from the first token "
+                              f"{s['first_token']!r}: {want!r}")
         return
     if not isinstance(s["gate_passed"], bool):
         raise SampleError(f"{where}: gate_passed must be true or false")
@@ -554,9 +581,52 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
                           P.EXPLAIN_MAX_CALLS if rec.get("task") == "explain" else P.REASON_MAX_CALLS)
 
 
+REPLACEMENT_CHAR = "\ufffd"
+
+
+def check_first_token(completion: str, first: str, where: str) -> None:
+    """``first_token`` is the start of ``completion`` (module docstring, ``first_token``).
+    An honest sampler row always is: ``rollout.HfPolicy.generate`` returns the decoded
+    generated tokens without a final stop token as the text, and ``first_token_text`` the
+    first generated token decoded alone, so the text starts with that token's text -- or,
+    when the first token is the stop token, the text is empty and the token is the stop
+    token's own text (no letter). One more honest case: a first token ending inside a
+    multi-byte character decodes alone with a replacement character, so only its text
+    before that character must start the completion (such a token has no letter). Anything
+    else is a forged pairing (first token "A", completion "B") and refuses the file."""
+    if completion == "":
+        if not first or distill.token_letter(first, 3) is not None:
+            raise SampleError(f"{where}: an empty completion's first token is a stop token (no letter), got "
+                              f"{first!r}")
+        return
+    prefix = first.split(REPLACEMENT_CHAR)[0] if REPLACEMENT_CHAR in first else first
+    if not first or not completion.startswith(prefix):
+        raise SampleError(f"{where}: first_token {first!r} does not start the completion {completion[:40]!r}")
+
+
+def rendered_letter(s: dict, rec: dict, tokenizer) -> str | None:
+    """The letter the decider would read from the first token of what DPO trains for this
+    sample: the first target token of ``conversation``'s encoding (``loop.encode_turns``,
+    as ``dpo_step`` takes the log-probabilities). The template may rewrite the completion
+    (Qwen3 trims it: "\nA" is trained as "A")."""
+    ex = L.encode_turns(tokenizer, conversation(s, rec, None))[0]
+    target = [t for t, lab in zip(ex.input_ids, ex.labels) if lab != L.IGNORE_INDEX]
+    first = tokenizer.decode([target[0]], skip_special_tokens=False) if target else ""
+    return distill.token_letter(first, distill.n_options(s["question"]))
+
+
+def readable(s: dict) -> bool:
+    """D-18's tier-1 gate step: the sample has a decision letter as the evaluation decider
+    reads it, from its first generated token (``distill.token_letter``)."""
+    return distill.token_letter(s["first_token"], distill.n_options(s["question"])) is not None
+
+
 def side(s: dict, tier: int) -> str | None:
-    """``chosen``, ``rejected`` or None (neither): the selection rule (module docstring)."""
+    """``chosen``, ``rejected`` or None (neither): the selection rule (module docstring).
+    The gate step decides first: tier 2 the gate's verdict, tier 1 a readable letter (D-18)."""
     if tier == 2 and not s["gate_passed"]:
+        return REJECTED
+    if tier == 1 and not readable(s):
         return REJECTED
     return {CORRECT: CHOSEN, WRONG: REJECTED, UNDECIDED: None}[s["outcome"]]
 
@@ -589,8 +659,10 @@ def _content(s: dict) -> str:
 
 
 def select_pairs(samples: list[dict], records: dict[str, dict], cfg: TrainConfig,
-                 adapter_hash: str) -> tuple[list[tuple[dict, dict]], dict]:
-    """Validate the whole file, then pair (module docstring). Returns ([(chosen, rejected)], report)."""
+                 adapter_hash: str, tokenizer=None) -> tuple[list[tuple[dict, dict]], dict]:
+    """Validate the whole file, then pair (module docstring). Returns ([(chosen, rejected)], report).
+    ``tokenizer`` (tier 1): the student's, for the rendered-target check (``render_mismatch``);
+    ``build`` passes it whenever it trains (``main`` always does at tier 1)."""
     seen = set()
     groups: dict[str, dict] = {}
     for n, s in enumerate(samples, 1):
@@ -611,8 +683,19 @@ def select_pairs(samples: list[dict], records: dict[str, dict], cfg: TrainConfig
     rep = {"samples": len(samples), "chosen": 0, "rejected": 0, "items": len(groups), "items_with_pair": 0,
            "pairs": 0, "dropped": {"undecided": 0, "duplicate": 0, "unpaired": 0},
            "items_without_pair": {"no_chosen": 0, "no_rejected": 0}}
+    if cfg.tier == 1:
+        rep["dropped"]["ambiguous"] = 0
+        rep["dropped"]["render_mismatch"] = 0
+        rep["render_check"] = tokenizer is not None
+    seen_n: dict = {}
     for s in samples:
         g = groups[_item_key(s)]
+        if cfg.tier == 1 and tokenizer is not None:
+            rec = records[s["item_id"]]
+            if rendered_letter(s, rec, tokenizer) != distill.token_letter(s["first_token"],
+                                                                          distill.n_options(s["question"])):
+                rep["dropped"]["render_mismatch"] += 1  # its side would be decided by what is not trained
+                continue
         which = side(s, cfg.tier)
         if which is None:
             rep["dropped"]["undecided"] += 1
@@ -620,12 +703,20 @@ def select_pairs(samples: list[dict], records: dict[str, dict], cfg: TrainConfig
         rep[which] += 1
         c = _content(s)
         other = REJECTED if which == CHOSEN else CHOSEN
-        if c in g[other]:
+        if cfg.tier == 2 and c in g[other]:
             raise SampleError(f"{_item_key(s)}: one completion is both chosen and rejected")
-        if c in g[which]:
-            rep["dropped"]["duplicate"] += 1
-        else:
+        n = seen_n.setdefault((_item_key(s), which, c), 0)
+        seen_n[(_item_key(s), which, c)] = n + 1
+        if c not in g[which]:
             g[which][c] = s
+    for (key, which, c), n in seen_n.items():
+        g = groups[key]
+        other = REJECTED if which == CHOSEN else CHOSEN
+        if c in g[other] or (key, other, c) in seen_n:  # tier 1 only (tier 2 refused above)
+            rep["dropped"]["ambiguous"] += n  # module docstring: one rendering on both sides
+            g[which].pop(c, None)
+        else:
+            rep["dropped"]["duplicate"] += n - 1
     pairs = []
     for key in sorted(groups):
         g = groups[key]
@@ -657,9 +748,11 @@ def conversation(s: dict, rec: dict, explain_prompt: str | None) -> L.Conversati
 
 
 def build(cfg: TrainConfig, explain_prompt: str | None = None,
-          read_hashes: dict | None = None) -> tuple[list[PreferencePair], dict]:
+          read_hashes: dict | None = None, tokenizer=None) -> tuple[list[PreferencePair], dict]:
     """(pairs, data report); raises before any model work. ``read_hashes`` receives the
-    sha256 of every file parsed (train data, samples)."""
+    sha256 of every file parsed (train data, samples). ``tokenizer``: the student's, for the
+    tier-1 rendered-target check (``main`` passes the injected one or ``loop.load_tokenizer``;
+    without it the check is not run and ``data.render_check`` is false)."""
     if cfg.technique != "dpo":
         raise ConfigError(f"dpo.py runs dpo configs, not {cfg.technique}")
     hashes = {} if read_hashes is None else read_hashes
@@ -668,15 +761,18 @@ def build(cfg: TrainConfig, explain_prompt: str | None = None,
         recs = [r for r in recs if sft.check_tier1_record(r)]
     records = {r["id"]: r for r in recs}
     warm = L.check_warm_start(cfg, hashes)
-    raw_pairs, rep = select_pairs(read_samples(cfg.preference_samples, hashes), records, cfg, warm.adapter_sha256)
+    samples = read_samples(cfg.preference_samples, hashes)
+    select_pairs(samples, records, cfg, warm.adapter_sha256)  # the file's refusals first, before any tokenizer use
     sha = hashes[L.hash_key(cfg.preference_samples)]
-    rep["sampling"] = read_sampling_record(cfg.preference_samples, sha, warm.adapter_sha256, cfg)
-    rep["sampling_ledger"] = sampling_charge(cfg, warm.adapter_sha256, cfg.preference_samples, sha, rep["sampling"])
-    left = cfg.cap_gpu_hours - cfg.warm_start_gpu_hours - rep["sampling_ledger"]["gpu_hours"]
+    sampling = read_sampling_record(cfg.preference_samples, sha, warm.adapter_sha256, cfg)
+    ledger = sampling_charge(cfg, warm.adapter_sha256, cfg.preference_samples, sha, sampling)
+    left = cfg.cap_gpu_hours - cfg.warm_start_gpu_hours - ledger["gpu_hours"]
     if left <= 0:
         raise SampleError(f"the arm's cap {cfg.cap_gpu_hours} GPU-h less the warm start "
-                          f"{cfg.warm_start_gpu_hours} and all sampling {rep['sampling_ledger']['gpu_hours']} leaves "
+                          f"{cfg.warm_start_gpu_hours} and all sampling {ledger['gpu_hours']} leaves "
                           f"{left} GPU-h: no DPO step fits")
+    raw_pairs, rep = select_pairs(samples, records, cfg, warm.adapter_sha256, tokenizer)
+    rep["sampling"], rep["sampling_ledger"] = sampling, ledger
     pairs = [PreferencePair(_item_key(c), conversation(c, records[c["item_id"]], explain_prompt),
                             conversation(r, records[r["item_id"]], explain_prompt)) for c, r in raw_pairs]
     rep["reference"] = "the frozen warm start; log-probabilities precomputed before step 1 inside the run's budget"
@@ -765,7 +861,10 @@ def main(argv=None, **inject) -> int:
         check_input_path(a.explain_prompt, "the explain prompt")
     explain = Path(a.explain_prompt).read_text(encoding="utf-8") if a.explain_prompt else None
     hashes: dict = {}
-    pairs, rep = build(cfg, explain, read_hashes=hashes)
+    tok = inject.get("tokenizer")
+    if cfg.tier == 1 and tok is None:
+        tok = L.load_tokenizer(cfg)  # the pinned student's, as loop.run loads it: sides decided by what is trained
+    pairs, rep = build(cfg, explain, read_hashes=hashes, tokenizer=tok)
     inject.setdefault("make_step", dpo_step)  # tests wrap dpo_step
     res = L.run(cfg, a.out, pairs, run_id=a.run_id, prompt_text=distill.prompt_text(cfg, explain),
                 data_report=rep, read_hashes=hashes, pre_charged_gpu_hours=float(rep["sampling_ledger"]["gpu_hours"]),
