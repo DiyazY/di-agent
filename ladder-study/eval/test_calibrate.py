@@ -620,6 +620,32 @@ class Guards(Base):
         with mock.patch.object(CAL, "calibrate_run", shifted):
             self.refused([rd], contains="differs from the after-Brier")
 
+    def test_harness_group_count_checked(self):
+        rd = self.llm_run()
+        real = H.evaluate
+
+        def short(ds, preds, *a, **k):
+            summary, items = real(ds, preds[:-1], *a, **k)
+            return summary, items
+        with mock.patch.object(H, "evaluate", short):
+            self.refused([rd], contains="expected 120")
+
+    def test_val_changed_while_read_refused(self):
+        rd = self.llm_run()
+        real = T.create_manifest
+
+        def changed(**kw):
+            m = real(**kw)
+            m["datasets"][0]["sha256"] = "f" * 64
+            return m
+        with mock.patch.object(T, "create_manifest", changed):
+            self.refused([rd], contains="changed while it was read")
+
+    def test_empty_val_refused(self):
+        rd = self.llm_run()
+        Path(self.val).write_text("\n")
+        self.refused([rd], contains="holds no records")
+
     def test_write_failure_leaves_nothing(self):
         rd = self.llm_run()
         with mock.patch.object(T, "write_manifest", side_effect=OSError("disk full")):
