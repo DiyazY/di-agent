@@ -1,0 +1,600 @@
+"""Tests for train/prompting.py (Task 1.2 runner) on a synthetic toy split.
+
+    cd ladder-study && .venv-train/bin/python -m unittest discover -s train -p 'test_prompting.py' -v
+
+Tier 1 uses the labelgen fixture's tier-1 records (``eval/testdata/labelgen``, training families only), split by
+scenario into a temporary ``split/tier1/{train,val}.jsonl``, and the random ``tiny_lm`` model. Tier 2 uses the
+fixture's tier-2 train tasks as ``gen/tier2_tasks.py`` builds them, written to a temporary ``tier2/val.jsonl``
+(the runner's val naming; no real val data), and labelgen built from this checkout (as ``test_grpo.py`` builds it;
+skipped without Go). The cached Qwen3-0.6B tokenizer, if present, is read offline for the single-token letter check.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import math
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from tiny_lm import SKIP_REASON, TRAIN_STACK, tiny  # noqa: E402
+import prompting as PR  # noqa: E402
+import config as C  # noqa: E402
+import harness as H  # noqa: E402
+import prompts as P  # noqa: E402
+import rollout as RO  # noqa: E402
+import sft  # noqa: E402
+import tier1_llm as T1  # noqa: E402
+
+FIXTURE = PR.STUDY / "eval" / "testdata" / "labelgen"
+VAL_SCENARIOS = {"s-18d7cd424c", "s-4230de4bfa", "s-565e8b9367"}  # the fixture's linear scenarios
+
+
+def fixture_tier1() -> list[dict]:
+    out = []
+    for f in sorted((FIXTURE / "tier1").glob("*.jsonl")):
+        out += [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
+    return out
+
+
+def write_jsonl(path: Path, recs) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+    return str(path)
+
+
+def read_lines(path) -> list[dict]:
+    return [json.loads(x) for x in Path(path).read_text().splitlines() if x.strip()]
+
+
+def corpus(recs) -> list[str]:
+    out = ["A B C D E"]
+    for r in recs:
+        for q in ("action", "orientation") if r["undirected"] else ("action",):
+            out += [m["content"] for m in sft.decide_messages(r, q)]
+    return out
+
+
+class Split(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="prompting-")
+        self.root = Path(self._td.name)
+        recs = fixture_tier1()
+        self.train_recs = [r for r in recs if r["scenario"] not in VAL_SCENARIOS]
+        self.val_recs = [r for r in recs if r["scenario"] in VAL_SCENARIOS]
+        self.train, self.val = self.write(self.train_recs, self.val_recs)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def write(self, train, val, name="split"):
+        return (write_jsonl(self.root / name / "tier1" / "train.jsonl", train),
+                write_jsonl(self.root / name / "tier1" / "val.jsonl", val))
+
+    def model(self):
+        return tiny(corpus(self.train_recs + self.val_recs))
+
+    def run1(self, out="out", variants=PR.VARIANTS, train=None, val=None, **kw):
+        if "model" not in kw:
+            kw["model"], kw["tokenizer"] = self.model()
+        return PR.run_tier1(train or self.train, val or self.val, str(self.root / out), variants, **kw)
+
+    def assertRefused(self, fn, text, exc=PR.Refused):
+        with self.assertRaises(exc) as cm:
+            fn()
+        self.assertIn(text, str(cm.exception))
+        return cm.exception
+
+
+# --- tier 1: the letter rule -----------------------------------------------------------
+
+class Planted(object):
+    """A model whose next-token logits are a planted vector, whatever the input."""
+
+    def __init__(self, logits):
+        import torch
+        self.w = torch.nn.Parameter(torch.tensor(logits, dtype=torch.float32))
+
+    def parameters(self):
+        return iter([self.w])
+
+    def eval(self):
+        return self
+
+    def __call__(self, input_ids, **kw):
+        return types.SimpleNamespace(logits=self.w.detach().expand(1, input_ids.shape[1], -1))
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestLetterRule(Split):
+    def planted(self, tok, values: dict, rest=-6.0):
+        logits = [rest] * len(tok)
+        for word, v in values.items():
+            logits[tok.convert_tokens_to_ids(word)] = v
+        return Planted(logits)
+
+    def pilot_rule(self, tok, logits, n_opts):
+        """The pilot's rule on the same top-10, computed independently: sort by logprob (ties: lower id), keep 10,
+        hand the decoded tokens to tier1_llm.letter_probs."""
+        import torch
+        lp = torch.log_softmax(torch.tensor(logits, dtype=torch.float32), dim=-1).tolist()  # the runner's fp32 values
+        top = sorted(range(len(lp)), key=lambda i: (-lp[i], i))[:10]
+        return T1.letter_probs([{"token": tok.decode([i]), "logprob": lp[i]} for i in top], n_opts)
+
+    def test_letter_probs_equal_the_pilot_rule_on_the_same_top10(self):
+        _, tok = self.model()
+        # "A)" and "B)" trim to letters; "C" sits outside the top 10 (it must not count); nine filler words above it
+        words = [w for w in tok.get_vocab() if w.isalpha() and len(w) > 3][:9]
+        plant = {"A)": 3.0, "B)": 2.5, **{w: 2.0 for w in words[:8]}, "C": 1.0}
+        model = self.planted(tok, plant)
+        logits = model.w.tolist()
+        raw, mass = self.pilot_rule(tok, logits, 3)
+        self.assertEqual(raw[2], 0.0)
+        local = PR.LocalModel(model, tok)
+        be = T1.LogprobsBackend("m", post=local.post, keep_alive=None)
+        got = be.ask("state", P.ACTION_QUESTION, P.ACTION_OPTIONS)
+        self.assertAlmostEqual(got["mass"], mass, places=12)
+        for i, (k, _) in enumerate(P.ACTION_OPTIONS):
+            self.assertAlmostEqual(got["probs"][k], raw[i] / mass, places=12)
+        self.assertEqual(got["answered"], "A)")  # the argmax token, as max_tokens 1 answers
+
+    def test_constrained_is_the_softmax_over_the_letter_logits(self):
+        _, tok = self.model()
+        model = self.planted(tok, {"A": 0.5, "B": -1.0, "C": 2.0, "reject": 9.0})
+        ids = PR.letter_token_ids(tok)
+        be = PR.ConstrainedBackend(PR.LocalModel(model, tok), "m", ids)
+        got = be.ask("state", P.ACTION_QUESTION, P.ACTION_OPTIONS)
+        z = [math.exp(x) for x in (0.5, -1.0, 2.0)]
+        for i, (k, _) in enumerate(P.ACTION_OPTIONS):
+            self.assertAlmostEqual(got["probs"][k], z[i] / sum(z), places=6)
+        self.assertAlmostEqual(got["mass"], 1.0, places=6)
+        self.assertEqual(got["answered"], "C")
+
+    def test_letter_tokens_must_be_single_tokens(self):
+        class Stub:
+            def __init__(self, enc, dec):
+                self.enc, self.dec = enc, dec
+
+            def __call__(self, text, add_special_tokens=False):
+                return {"input_ids": self.enc[text]}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return self.dec[tuple(ids)]
+
+        ok = {"A": [1], "B": [2], "C": [3]}
+        self.assertEqual(PR.letter_token_ids(Stub(ok, {(1,): "A", (2,): "B", (3,): "C"})), [1, 2, 3])
+        self.assertRefused(lambda: PR.letter_token_ids(Stub({**ok, "B": [2, 9]}, {(1,): "A"})),
+                           "'B' is 2 tokens", PR.LetterTokenError)
+        self.assertRefused(lambda: PR.letter_token_ids(Stub(ok, {(1,): "A", (2,): "<unk>", (3,): "C"})),
+                           "decodes to '<unk>'", PR.LetterTokenError)
+
+
+class TestQwenTokenizer(unittest.TestCase):
+    def test_letters_a_to_e_are_single_tokens(self):
+        if not TRAIN_STACK:
+            self.skipTest(SKIP_REASON)
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        from transformers import AutoTokenizer
+        pin = C.resolve_student("student_0_6b")
+        try:
+            tok = AutoTokenizer.from_pretrained(pin.repo, revision=pin.revision, local_files_only=True)
+        except Exception as e:  # not cached here
+            self.skipTest(f"cached {pin.repo}@{pin.revision} tokenizer not available offline: {type(e).__name__}")
+        ids = PR.letter_token_ids(tok, 5)
+        self.assertEqual(len(set(ids)), 5)
+        self.assertEqual([tok.decode([i]) for i in ids], list("ABCDE"))
+
+
+# --- tier 1: end to end ----------------------------------------------------------------
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestTier1Run(Split):
+    def test_all_variants_end_to_end(self):
+        index = self.run1()
+        self.assertEqual([r["technique"] for r in index["runs"]],
+                         ["prompting-zeroshot", "prompting-4shot", "prompting-constrained"])
+        out = self.root / "out"
+        self.assertTrue((out / PR.index_name(1, PR.DEFAULT_STUDENT)).is_file())
+        pin = C.resolve_student(PR.DEFAULT_STUDENT)
+        for row in index["runs"]:
+            rd = Path(row["dir"])
+            preds = read_lines(rd / "predictions.jsonl")
+            self.assertEqual(sorted(p["item_id"] for p in preds), sorted(r["id"] for r in self.val_recs))
+            for p in preds:
+                self.assertEqual((p["tier"], p["seed"], p["model_id"], p["technique"]),
+                                 (1, 0, pin.repo, row["technique"]))
+                self.assertNotIn("latency_ms", p)
+                s = p["p_confirm"] + p["p_reject"] + p["p_defer"]
+                self.assertTrue(abs(s - 1) < 1e-9 or p["option_mass"] == 1e-12, (s, p["option_mass"]))
+            by_id = {r["id"]: r for r in self.val_recs}
+            und = [p for p in preds if by_id[p["item_id"]]["undirected"]]
+            self.assertTrue(und)
+            for p in und:
+                r = by_id[p["item_id"]]
+                self.assertEqual(set(p["orientation"]), {r["from"], r["to"], "unclear"})
+            # the predictions validate through the harness CLI, and the summary binds to the manifest
+            again = rd / "again.json"
+            self.assertEqual(H.main(["--dataset", self.train, "--dataset", self.val, "--predictions",
+                                     str(rd / "predictions.jsonl"), "--out", str(again)]), 0)
+            summary = json.loads((rd / "summary.json").read_text())
+            self.assertEqual(summary["groups"][0]["n"], len(self.val_recs))
+            m = json.loads((rd / "manifest.json").read_text())
+            PR.T.validate_manifest(m)
+            PR.T.validate_heldout(m)
+            PR.T.bind_summary(m, summary, rd / "predictions.jsonl")
+            self.assertEqual((m["student_checkpoint_id"], m["student_checkpoint_revision"]), (pin.repo, pin.revision))
+            self.assertEqual(m["config"]["chat_template"]["kwargs"], {"enable_thinking": False})
+            self.assertTrue(m["config"]["confirmatory"])
+            self.assertEqual(m["config"]["calibration"], PR.CALIBRATION)
+            self.assertRegex(m["prompt_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual({d["path"] for d in m["datasets"]},
+                             {str(Path(self.train).resolve()), str(Path(self.val).resolve())})
+        mans = {r["technique"]: json.loads((Path(r["dir"]) / "manifest.json").read_text()) for r in index["runs"]}
+        # zero-shot hashes the decider prompt as the SFT runs do; the other variants differ from it
+        import hashlib
+        self.assertEqual(mans["prompting-zeroshot"]["prompt_sha256"],
+                         hashlib.sha256(sft.prompt_text().encode()).hexdigest())
+        self.assertEqual(len({m["prompt_sha256"] for m in mans.values()}), 3)
+        shots = mans["prompting-4shot"]["config"]["shots"]
+        train_ids = {r["id"] for r in self.train_recs}
+        self.assertEqual(len(shots["ids"]), 4)
+        self.assertTrue(set(shots["ids"]) <= train_ids)
+        self.assertEqual(shots["ids"], PR.shot_ids(self.train_recs))
+        self.assertIn("letter_token_ids", mans["prompting-constrained"]["config"])
+
+    def test_constrained_puts_all_mass_on_letters(self):
+        index = self.run1(variants=["constrained"])
+        preds = read_lines(Path(index["runs"][0]["dir"]) / "predictions.jsonl")
+        for p in preds:
+            self.assertAlmostEqual(p["option_mass"], 1.0, places=6)
+            self.assertAlmostEqual(p["p_confirm"] + p["p_reject"] + p["p_defer"], 1.0, places=9)
+            if "orientation" in p:
+                self.assertAlmostEqual(sum(p["orientation"].values()), 1.0, places=6)
+
+    def test_deterministic(self):
+        model, tok = self.model()
+        a = self.run1("a", model=model, tokenizer=tok)
+        b = self.run1("b", model=model, tokenizer=tok)
+        for ra, rb in zip(a["runs"], b["runs"]):
+            self.assertEqual((Path(ra["dir"]) / "predictions.jsonl").read_bytes(),
+                             (Path(rb["dir"]) / "predictions.jsonl").read_bytes())
+
+    def test_4shot_messages_are_the_pilots(self):
+        model, tok = self.model()
+        seen = []
+        local = PR.LocalModel(model, tok)
+        real = local.post
+
+        def spy(path, body):
+            seen.append(body["messages"])
+            return real(path, body)
+
+        shots, _ = PR.select_shots(self.train_recs, self.val_recs)
+        be = T1.LogprobsBackend("m", post=spy, keep_alive=None, shots=shots)
+        rec = next(r for r in self.val_recs if r["undirected"])
+        be.decide(rec)
+        self.assertEqual(len(seen), 2)  # action + orientation
+        self.assertEqual(seen[0][0], {"role": "system", "content": P.LOGPROBS_SYSTEM})
+        self.assertEqual([m["role"] for m in seen[0][1:9]], ["user", "assistant"] * 4)
+        self.assertEqual(seen[0][-1]["content"], P.letter_prompt(rec["rendering"], P.ACTION_QUESTION,
+                                                                 P.ACTION_OPTIONS))
+
+    def test_cli(self):
+        model, tok = self.model()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = PR.main(["--tier", "1", "--split", str(self.root / "split"), "--out", str(self.root / "cli"),
+                          "--variants", "zeroshot"], model=model, tokenizer=tok)
+        self.assertEqual(rc, 0)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = PR.main(["--tier", "1", "--split", str(self.root / "split"), "--out", str(self.root / "cli"),
+                          "--variants", "zeroshot"], model=model, tokenizer=tok)
+        self.assertEqual(rc, 2)
+        self.assertIn("exists", err.getvalue())
+
+
+# --- tier 1: refusals ------------------------------------------------------------------
+
+class Untouchable:
+    def __getattr__(self, name):
+        raise AssertionError("the model was touched")
+
+
+class TestTier1Refusals(Split):
+    """Each refusal before any model work (the model is ``Untouchable``) and with nothing written."""
+
+    def refused(self, text, exc=PR.Refused, **kw):
+        kw.setdefault("model", Untouchable())
+        kw.setdefault("tokenizer", Untouchable())
+        e = self.assertRefused(lambda: self.run1(**kw), text, exc)
+        self.assertFalse((self.root / kw.get("out", "out")).exists())
+        return e
+
+    def test_test_heldout_and_real_paths(self):
+        for name in ("test", "real-set"):
+            with self.subTest(name=name):
+                tr, va = self.write(self.train_recs, self.val_recs, name=name)
+                self.refused("test, held-out or real path", train=tr, val=va)
+        p = write_jsonl(self.root / "split" / "tier1" / "test.jsonl", self.val_recs)
+        self.refused("test, held-out or real path", val=p)
+
+    def test_renamed_or_swapped_files(self):
+        p = write_jsonl(self.root / "split" / "tier1" / "validation.jsonl", self.val_recs)
+        self.refused("is not <split>/tier1/val.jsonl", val=p)
+        self.refused("is not <split>/tier1/train.jsonl", train=self.val, val=self.train)
+        p = write_jsonl(self.root / "split" / "tier2" / "val.jsonl", self.val_recs)
+        self.refused("is not <split>/tier1/val.jsonl", val=p)
+
+    def test_heldout_family_record(self):
+        bad = copy.deepcopy(self.val_recs)
+        bad[0]["family"] = "saturation"
+        _, va = self.write(self.train_recs, bad, name="fam")
+        self.refused("not a training family", val=va)
+
+    def test_real_records(self):
+        bad = copy.deepcopy(self.val_recs)
+        bad[0]["source"] = "real"
+        _, va = self.write(self.train_recs, bad, name="src")
+        self.refused("real records are held out", val=va)
+        bad = copy.deepcopy(self.val_recs)
+        bad[0]["session"] = "s01-x"  # a real session id on a training-family record
+        _, va = self.write(self.train_recs, bad, name="ses")
+        self.refused("is a real-set record", val=va)
+
+    def test_tier0_settled_and_composition(self):
+        bad = copy.deepcopy(self.val_recs)
+        bad[0]["tier0"] = {"settled": True, "rule": "composition", "action": "confirm", "why": "x"}
+        _, va = self.write(self.train_recs, bad, name="t0")
+        self.refused("settled by tier 0", val=va)
+        bad = copy.deepcopy(self.val_recs)
+        bad[0].update(label="composition", undirected=False)
+        bad[0].pop("label_reverse", None)
+        _, va = self.write(self.train_recs, bad, name="comp")
+        self.refused("composition candidate", val=va)
+
+    def test_not_a_tier1_review_or_not_rendered(self):
+        bad = copy.deepcopy(self.val_recs)
+        bad[0]["tier"] = 2
+        _, va = self.write(self.train_recs, bad, name="t2")
+        self.refused("not a tier-1 review record", val=va)
+        bad = copy.deepcopy(self.val_recs)
+        bad[0]["renderer"] = "text-v1"
+        _, va = self.write(self.train_recs, bad, name="r1")
+        self.refused("rendering", val=va)
+
+    def test_shot_drawn_from_val(self):
+        ids = PR.shot_ids(self.train_recs)
+        shot = copy.deepcopy(next(r for r in self.train_recs if r["id"] == ids[0]))
+        shot["scenario"] = "s-18d7cd424c"  # a val scenario, the same id as the train shot
+        _, va = self.write(self.train_recs, self.val_recs + [shot], name="shot")
+        self.refused("are val item ids", PR.ShotFromVal, val=va, variants=["4shot"])
+
+    def test_too_few_shots(self):
+        tr, _ = self.write([r for r in self.train_recs if r["undirected"] or not
+                            PR.common.is_causal(r)][:6], self.val_recs, name="few")
+        self.refused("usable shots", train=tr, variants=["4shot"])
+
+    def test_scenario_overlap(self):
+        moved = copy.deepcopy(self.val_recs[0])
+        moved["id"] = moved["id"] + "#copy"
+        moved["candidate_id"] = moved["candidate_id"] + "#copy"
+        tr, _ = self.write(self.train_recs + [moved], self.val_recs, name="ovl")
+        self.refused("share scenario", train=tr)
+
+    def test_unknown_variant(self):
+        self.refused("not a subset", variants=["fewshot"])
+        self.refused("not a subset", variants=[])
+
+    def test_existing_run_or_index(self):
+        out = self.root / "out"
+        (out / PR.run_id_for("prompting-zeroshot", 1, PR.DEFAULT_STUDENT)).mkdir(parents=True)
+        e = self.assertRefused(lambda: self.run1(model=Untouchable(), tokenizer=Untouchable()), "exists")
+        self.assertIn("prompting-zeroshot", str(e))
+        out2 = self.root / "out2"
+        out2.mkdir()
+        (out2 / PR.index_name(1, PR.DEFAULT_STUDENT)).write_text("{}")
+        self.assertRefused(lambda: self.run1("out2", model=Untouchable(), tokenizer=Untouchable()), "exists")
+
+    def test_unknown_student_and_device(self):
+        # refused before any input is read (the files do not exist)
+        missing = str(self.root / "none" / "tier1" / "train.jsonl"), str(self.root / "none" / "tier1" / "val.jsonl")
+        self.refused("unknown student", student="student_3b", train=missing[0], val=missing[1])
+        self.refused("device must be one of", device="tpu", train=missing[0], val=missing[1])
+        self.refused("No such file", train=missing[0], val=missing[1])
+
+    @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+    def test_constrained_refused_for_a_tokenizer_without_letter_tokens(self):
+        # a vocabulary without the bare letters: "A" encodes to <unk>
+        texts = [" ".join(w for w in t.split() if w != "A") for t in corpus(self.train_recs + self.val_recs)]
+        model, tok = tiny(texts)
+        self.assertEqual(tok.convert_tokens_to_ids("A"), tok.unk_token_id)
+        self.assertRefused(lambda: self.run1(model=model, tokenizer=tok, variants=["constrained"]),
+                           "decodes to", PR.LetterTokenError)
+        self.assertFalse((self.root / "out").exists())
+
+    @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+    def test_failure_after_compute_writes_nothing(self):
+        real = PR.check_scored
+        calls = []
+
+        def second_fails(summary, n, what):
+            calls.append(what)
+            if len(calls) == 2:
+                raise PR.Refused("planted")
+            return real(summary, n, what)
+
+        with mock.patch.object(PR, "check_scored", second_fails), \
+                mock.patch.object(PR, "_write", side_effect=AssertionError("phase 2 reached")):
+            self.assertRefused(lambda: self.run1(), "planted")  # in phase 1, before anything is written
+        self.assertFalse((self.root / "out").exists())
+
+    @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+    def test_failure_while_writing_removes_what_was_written(self):
+        real = H.main
+        calls = []
+
+        def second_fails(argv):
+            calls.append(argv)
+            return real(argv) if len(calls) == 1 else 2
+
+        with mock.patch.object(PR.H, "main", second_fails), contextlib.redirect_stderr(io.StringIO()):
+            self.assertRefused(lambda: self.run1(), "harness refused")
+        self.assertEqual(len(calls), 2)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_cli_refusal_is_exit_2(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = PR.main(["--tier", "1", "--train", self.train, "--val",
+                          write_jsonl(self.root / "test" / "tier1" / "val.jsonl", self.val_recs),
+                          "--out", str(self.root / "o")], model=Untouchable(), tokenizer=Untouchable())
+        self.assertEqual(rc, 2)
+        self.assertIn("prompting: ", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            PR.main(["--tier", "1", "--split", "x", "--labelgen", "y", "--out", "o"])
+
+
+# --- tier 2 ----------------------------------------------------------------------------
+
+def _grpo_helpers():
+    import test_grpo  # labelgen_bin (built once per process, SkipTest without Go), the fixture's tier-2 tasks
+    return test_grpo
+
+
+class Tier2Split(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="prompting-t2-")
+        self.root = Path(self._td.name)
+        tg = _grpo_helpers()
+        self.snapshots = tg.SNAPSHOTS
+        self.tasks = tg.pick_tasks(1, 1)  # one review task, one Explain task
+        self.tasks_path = write_jsonl(self.root / "split" / "tier2" / "val.jsonl", self.tasks)
+        self.explain = self.root / "explain-v2.filled.md"
+        self.explain.write_text("You answer one question about a machine's state model.", encoding="utf-8")
+        self.tg = tg
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def model(self):
+        texts = [P.REASON_SYSTEM + P.REVIEW_CITE_ADDENDUM, self.explain.read_text() + P.EXPLAIN_VALUE_ADDENDUM,
+                 P.NO_MORE_CALLS, '{"suggested_action": "reject"}']
+        for t in self.tasks:
+            texts += [t.get("rendering") or "", t.get("question") or ""]
+        return tiny(texts)
+
+    def run2(self, out="out", tasks=None, labelgen=None, snapshots=None, explain=None, **kw):
+        if "model" not in kw:
+            kw["model"], kw["tokenizer"] = self.model()
+        kw.setdefault("max_new_tokens", 6)
+        return PR.run_tier2(tasks or self.tasks_path, snapshots or self.snapshots, labelgen or self.tg.labelgen_bin(),
+                            explain or str(self.explain), str(self.root / out), **kw)
+
+    def assertRefused(self, fn, text, exc=PR.Refused):
+        with self.assertRaises(exc) as cm:
+            fn()
+        self.assertIn(text, str(cm.exception))
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestTier2Run(Tier2Split):
+    def test_review_and_explain_end_to_end(self):
+        index = self.run2(allow_unpinned_gate=True)
+        (row,) = index["runs"]
+        rd = Path(row["dir"])
+        preds = read_lines(rd / "predictions.jsonl")
+        self.assertEqual([p["item_id"] for p in preds], [t["id"] for t in self.tasks])
+        for p in preds:
+            self.assertEqual((p["tier"], p["technique"]), (2, PR.TIER2_TECHNIQUE))
+            self.assertIn("answer", p)
+            self.assertIsInstance(p["transcript"], list)
+        summary = json.loads((rd / "summary.json").read_text())
+        g = summary["groups"][0]
+        self.assertEqual((g["tier2_review"]["n"], g["tier2_explain"]["n"]), (1, 1))
+        m = json.loads((rd / "manifest.json").read_text())
+        PR.T.validate_manifest(m)
+        PR.T.bind_summary(m, summary, rd / "predictions.jsonl")
+        cfg = m["config"]
+        self.assertFalse(cfg["gate_pinned"])  # a worktree build, through the test-only escape hatch
+        self.assertEqual(cfg["chat_template"]["kwargs"], {"enable_thinking": False})
+        self.assertEqual(sorted(cfg["registries"]), ["explain", "review"])
+        self.assertIn("--gate-bin", cfg["harness_command"])
+        self.assertRegex(m["prompt_sha256"], r"^[0-9a-f]{64}$")
+        # the harness CLI validates the predictions with the gate
+        self.assertEqual(H.main(["--dataset", self.tasks_path, "--predictions", str(rd / "predictions.jsonl"),
+                                 "--out", str(rd / "again.json"), "--snapshots", self.snapshots, "--gate-bin",
+                                 self.tg.labelgen_bin()]), 0)
+
+    def test_deterministic(self):
+        model, tok = self.model()
+        a = self.run2("a", model=model, tokenizer=tok, allow_unpinned_gate=True)
+        b = self.run2("b", model=model, tokenizer=tok, allow_unpinned_gate=True)
+        self.assertEqual((Path(a["runs"][0]["dir"]) / "predictions.jsonl").read_bytes(),
+                         (Path(b["runs"][0]["dir"]) / "predictions.jsonl").read_bytes())
+
+    def test_greedy_policy_is_the_argmax(self):
+        model, tok = self.model()
+        pol = PR.GreedyPolicy(model, tok, 5)
+        ctx = RO.context_ids(tok, [{"role": "user", "content": P.NO_MORE_CALLS}])
+        gen, _ = pol.generate(ctx, seed=1)
+        self.assertEqual(gen, pol.generate(ctx, seed=2)[0])  # no randomness
+        import torch
+        with torch.no_grad():
+            first = int(torch.argmax(model(input_ids=torch.tensor([ctx])).logits[0, -1]))
+        self.assertEqual(gen[0], first)
+
+
+class TestTier2Refusals(Tier2Split):
+    def test_unpinned_gate_refused_before_model_work(self):
+        if not TRAIN_STACK:
+            self.skipTest(SKIP_REASON)
+        self.assertRefused(lambda: self.run2(model=Untouchable(), tokenizer=Untouchable()),
+                           "is not a clean build of STUDY.lock's di_agent_commit")
+        self.assertFalse((self.root / "out").exists())
+
+    def test_paths(self):
+        lg = "/nonexistent/labelgen"  # never reached
+        for rel in ("test/tier2/val.jsonl", "real/tier2/val.jsonl", "split/tier2/test.jsonl",
+                    "split/tier2/train.jsonl", "split/tier1/val.jsonl"):
+            with self.subTest(path=rel):
+                p = write_jsonl(self.root / rel, self.tasks)
+                self.assertRefused(lambda: self.run2(tasks=p, labelgen=lg, model=Untouchable(),
+                                                     tokenizer=Untouchable()), "tier2/val.jsonl"
+                                   if "test" not in rel and "real" not in rel else "test, held-out or real")
+        snaps = self.root / "val" / "snapshots"
+        snaps.mkdir(parents=True)
+        self.assertRefused(lambda: self.run2(snapshots=str(snaps), labelgen=lg, model=Untouchable(),
+                                             tokenizer=Untouchable()), "held-out directory")
+        ex = self.root / "validation" / "explain-v2.filled.md"
+        ex.parent.mkdir()
+        ex.write_text(self.explain.read_text())
+        self.assertRefused(lambda: self.run2(explain=str(ex), labelgen=lg, model=Untouchable(),
+                                             tokenizer=Untouchable()), "the explain prompt under a held-out directory")
+
+    def test_records(self):
+        lg = "/nonexistent/labelgen"
+        for field, value, text in (("family", "twin", "not a training family"),
+                                   ("source", "real", "real records are held out"),
+                                   ("session", "s01-x", "is a real-set record"),
+                                   ("tier", 1, "not a tier-2 review or Explain")):
+            with self.subTest(field=field):
+                bad = copy.deepcopy(self.tasks)
+                bad[0][field] = value
+                if field == "tier":
+                    bad = [bad[0]]  # the review task; an Explain task is tier 2 by its task
+                p = write_jsonl(self.root / field / "tier2" / "val.jsonl", bad)
+                self.assertRefused(lambda: self.run2(tasks=p, labelgen=lg, model=Untouchable(),
+                                                     tokenizer=Untouchable()), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,6 +20,7 @@ The Stage-1 training code (plan Tasks 1.4–1.8). The framework-free modules hol
 | `gold.py` | D-19(i) tier-2 gold trajectories: one tier-2 task record (review or Explain) + its snapshot → one conversation as the rollouts run it (cite prompts, the registry's pinned tools, one assistant turn of tool calls chosen by the fixed rule `gold.RULE`, the `labelgen tools` server's answer lines as tool messages, the final answer citing every `gate_require` element with the gold decision); every trajectory verified by `score_item` with the gate (passed and correct) before use, else refused and counted by reason | Task 1.5, D-19(i) |
 | `mlx_sft.py` | Backlog T-03: tier-1 LoRA SFT on Apple silicon with MLX, for smoke runs and local iteration only (**not a Stage-1 arm**). The same config (`load_config`), conversations (`sft.build`; tier 2 refused here, `MLX_TIER2_REFUSAL`: tier-2 SFT runs on the torch path), encoding (`loop.encode`), batch order, budget and manifest as `sft.py`; the pinned student downloaded at its exact revision; the manifest adds `backend: "mlx"`, hardware, versions and the snapshot's file hashes. See "MLX path" below | T-03 |
 | `classical.py` | Task 1.1, confirmatory: LogisticRegression and LightGBM (`lightgbm.LGBMClassifier`, no fallback) on the `evidence` features, grid by 5-fold scenario-grouped CV on all of train (log-loss), a same-family orienter, C-02/D-16 temperature calibration on val; predictions in the harness schema, harness summary, `track` manifest and saved model per (model, variant); all computed before anything is written. See "Classical baselines" below | Task 1.1 |
+| `prompting.py` | Task 1.2, confirmatory: the 1.7B student prompted as di-agent asks it, thinking off, greedy. Tier 1: `pilot/tier1_llm.py`'s `LogprobsBackend` messages and `letter_probs` rule, answered by the local model's next-token distribution (`prompting-zeroshot`, `prompting-4shot`), and the decision-grammar variant (`prompting-constrained`: next token restricted to the option-letter tokens). Tier 2: `rollout.run_tier2` with a greedy `HfPolicy`, the pinned gate, `cite` prompts (`prompting-cite`). Predictions, harness summary and `track` manifest per (tier, variant); all computed before anything is written. See "Prompting baselines" below | Task 1.2 |
 | `tiny_lm.py` | test helper: a 2-layer random `Qwen3ForCausalLM` and an offline word-level tokenizer with a Qwen3-like chat template (the final assistant turn rendered with a think block); no download | tests |
 
 Training paths are checked by name only: a hard link or a copy of a val file under a train name is not caught here; data identity is checked by the harness and by the sha256 of every dataset file that `track` records in the manifest.
@@ -40,6 +41,7 @@ cd ladder-study
 .venv-train/bin/python train/dpo.py --config <cfg.json> --out <run dir> [--explain-prompt <explain-v2 filled>]
 .venv-train/bin/python train/grpo.py --config <cfg.json> --out <run dir> --labelgen <bin> --snapshots <dir> \
     [--explain-prompt <explain-v2 filled>] [--dump-dir <results/stage1>]
+.venv-train/bin/python train/prompting.py --tier 1 --split <split dir> --out <dir>   # Task 1.2; see "Prompting baselines"
 ```
 
 The tier-2 tests build `labelgen` from `semantic-map/go/cmd/labelgen` into a temporary directory (Go required;
@@ -316,6 +318,56 @@ cd ladder-study
   loading train removes. The exact command is in the manifest config (`harness_command`).
 - **LightGBM on macOS.** LightGBM 4.7.0 needs `libomp.dylib` (`brew install libomp`). The LightGBM tests skip with
   the actual reason when it is missing or not installed. Latency and memory on RPi4/Jetson are P-03.
+
+## Prompting baselines (Task 1.2, backlog P-02)
+
+`prompting.py` runs on `.venv-train` (torch, transformers). It loads the pinned student (`student_1_7b` from
+STUDY.lock, `from_pretrained(repo, revision=<40-hex>)`; `--student` another pinned size for smoke runs only, then
+`confirmatory: false`) on `--device` (`auto` | `cuda` | `mps` | `cpu`, as the trainer resolves it). Thinking is off
+(`enable_thinking=False` in the chat template, as di-agent's decision tier runs with `reasoning_effort` none) and
+decoding is greedy; the template flags and its sha256 are in every manifest. The module docstring is the full
+specification.
+
+```bash
+cd ladder-study
+HF_HUB_OFFLINE=1 .venv-train/bin/python train/prompting.py --tier 1 --split <split dir> --out <results/stage1/prompting> \
+    [--variants zeroshot,4shot,constrained] [--device cuda]
+HF_HUB_OFFLINE=1 .venv-train/bin/python train/prompting.py --tier 2 --tasks <split>/tier2/val.jsonl --snapshots <dir> \
+    --labelgen <labelgen at di_agent_commit> --explain-prompt <explain-v2 filled> --out <results/stage1/prompting>
+.venv-train/bin/python -m unittest discover -s train -p 'test_prompting.py' -v   # toy split, tiny_lm, labelgen built here
+```
+
+- **Tier 1, letter probabilities.** `tier1_llm.LogprobsBackend` builds the messages (system prompt, text-v2
+  rendering, lettered options, the undirected candidate's second call, option mass = the minimum) and its `post` is
+  answered locally: the 10 most probable next tokens of `log_softmax` (fp32; ties to the lower id), each decoded
+  alone, go through `tier1_llm.letter_probs` (trim " ).:\n\t", single option letter, summed; normalised over the
+  letters; option mass = the sum). Differences from the Ollama path (`logprobs.go`): HF weights at the pinned revision
+  (bf16 on CUDA, fp32 on CPU/MPS) instead of Ollama's quantised GGUF; the HF Jinja chat template with
+  `enable_thinking=False` instead of Ollama's template; raw-logit log-probabilities; a token's text is `decode([id])`.
+- **Constrained.** The next token is restricted to the question's option letters: `log_softmax` over the letters'
+  token ids only, so the option mass is 1. Letter ids come from encoding each letter alone; a letter that is not one
+  token, or does not decode back to itself, is refused (`LetterTokenError`). Qwen3's `A`..`E` are single tokens
+  (tested on the cached Qwen3-0.6B tokenizer).
+- **4-shot: confirmatory.** The plan lists it in Task 1.2 ("Zero-shot and 4-shot 1.7B with the `text-v2` text") and
+  H1 covers every tier-1 LLM arm; the pilot's "exploratory" label (`pilot/tier1_llm.py`) was the pilot's. The sources
+  disagree and the plan decides; the manifest records both (`confirmatory_source`). Shots are
+  `tier1_llm.shots_from_train` on the train file; their ids are in the manifest, and an id equal to a val item is
+  refused (`ShotFromVal`).
+- **No calibration.** Raw probabilities; P-06 (Task 1.9) temperature-scales every tier-1 model on val.
+- **Tier 2.** `rollout.tier2_prompt` (`cite`) and `rollout.run_tier2` against `labelgen tools`, the policy a
+  `GreedyPolicy` (an `HfPolicy` taking the argmax). The labelgen must be a clean build of STUDY.lock's
+  `di_agent_commit` (`labelgen_info` + `require_pinned`, before any model work; tests use the injected
+  `allow_unpinned_gate`, recorded as `gate_pinned: false`); `verify_labelgen` after the last episode. The harness
+  scores with `--gate-bin` and `--snapshots`.
+- **Refused** before anything is written: test, held-out and real paths; any file other than
+  `<split>/tier1/{train,val}.jsonl` (tier 1) or `<split>/tier2/val.jsonl` (tier 2); held-out-family, real,
+  tier-0-settled, composition, non-text-v2 or wrong-tier records; a train/val scenario overlap; fewer than four usable
+  shots; a shot id that is a val id; snapshots or explain prompt under a held-out directory; an unpinned gate; an
+  existing run directory or index. A refusal is exit 2 with a message.
+- **Outputs.** `<out>/<technique>-tier<tier>-<student>-seed0/{predictions.jsonl, summary.json, manifest.json}` and the
+  index `<out>/prompting-tier<tier>-<student>.json`. Predictions carry no timing (byte-identical across runs; latency
+  is P-03). The manifest's `prompt_sha256` hashes the prompt variant (tier 1: `sft.prompt_text()` plus the shots or
+  the constraint; tier 2: `distill.prompt_text`); the harness summary is bound with `track.bind_summary`.
 
 ## Device (torch path; T-03 follow-up)
 
