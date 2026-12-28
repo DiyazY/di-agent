@@ -17,8 +17,8 @@ Steps:
    are untouched. For a fine-tuned or merged student saved by the train venv (whose tokenizer_config.json the
    converter venv's transformers cannot read), ``<dir>`` is the base student's pinned Hub snapshot. ``tokenizer_pinned``
    is true only when the tokenizer files come from ``models--<org>--<name>/snapshots/<revision>`` with
-   ``<org>/<name>@<revision>`` a STUDY.lock student pin (with or without ``--tokenizer-from``); ``latency.py`` treats a build with ``tokenizer_pinned: false`` as
-   not confirmatory.
+   ``<org>/<name>@<revision>`` a STUDY.lock student pin (with or without ``--tokenizer-from``); ``latency.py``
+   treats a build with ``tokenizer_pinned: false`` as not confirmatory.
 4. ``<checkout>/convert_hf_to_gguf.py <checkpoint> --outtype f16`` (it finds ``gguf-py`` in the checkout;
    ``NO_LOCAL_GGUF`` is removed from its environment).
 5. ``<checkout>/build/bin/llama-quantize <f16> <q8> Q8_0``; refused unless the version line its log prints names the

@@ -89,6 +89,15 @@ def make_record(gguf: Path, tokdir: Path, **over) -> dict:
     return rec
 
 
+def fake_tegrastats(root: Path) -> str:
+    """A stand-in for the Jetson's tegrastats: a 2000 MiB first sample, then 2600 MiB every 0.1 s."""
+    fake = root / "tegrastats"
+    fake.write_text("#!/bin/sh\necho 'RAM 2000/7620MB (lfb 1x4MB) CPU [1%@100]'\n"
+                    "while true; do echo 'RAM 2600/7620MB (lfb 1x4MB) CPU [9%@100]'; sleep 0.1; done\n")
+    fake.chmod(0o755)
+    return str(fake)
+
+
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -391,6 +400,21 @@ class ItemGuards(Tmp):
                 mock.patch.object(H, "_verify_frozen_bytes", return_value=None):
             self.refused(cand, "not frozen", real=True)
 
+    def test_real_set_run_refuses_a_file_not_named_candidates(self):
+        """Freeze fields filled; a correctly hashed file under another name is refused by name, before it is opened."""
+        import config
+        other = self.root / "real" / "other.jsonl"
+        TC.write_jsonl(other, TC.read_lines(self.val))
+        sha = hashlib.sha256(other.read_bytes()).hexdigest()
+        other.chmod(0)
+        filled = {"real_set_candidates_sha256": sha, "real_set_frozen": "2027-01-01"}
+        try:
+            with mock.patch.object(config, "read_lock", return_value=filled), \
+                    mock.patch.object(H, "_frozen_candidates_hash", return_value=sha):
+                self.refused(other, "is not the frozen candidates.jsonl", real=True)
+        finally:
+            other.chmod(0o600)
+
     def test_real_set_run_refuses_a_file_not_matching_the_frozen_hash(self):
         import config
         cand = self.candidates()
@@ -510,6 +534,15 @@ class ClassicalArm(Tmp):
         self.assertEqual(rc, 2)
         self.assertIn("does not match the sha256", err)
         self.assertFalse((self.root / "o").exists())
+
+    def test_tegrastats_is_the_primary_figure_of_the_classical_arm_too(self):
+        out = self.root / "tg"
+        rc, err = self.latency(out, extra=("--tegrastats", fake_tegrastats(self.root)))
+        self.assertEqual(rc, 0, err)
+        mem = json.loads((out / "summary.json").read_text())["memory"]
+        self.assertEqual(mem["primary"], "tegrastats_peak_minus_baseline")
+        self.assertEqual(mem["primary_bytes"], 600 * 2**20)
+        self.assertEqual(mem["decision_path_peak_rss_bytes"], mem["processes"]["classical"]["peak_rss_bytes"])
 
     def test_baseline_child_imports_lightgbm_for_an_lgbm_run(self):
         pl = {"items": self.val, "items_sha256": LT.file_sha256(self.val), "ids": [], "warmup": self.train,
@@ -776,6 +809,71 @@ class LlmGuards(Tmp):
         self.assertIn("does not fit the longest prompt", err)
 
 
+class ChildChannel(Tmp):
+    """The child protocol: payload on stdin, result on --result-fd (stdout is never read)."""
+
+    def fake_python(self, body: str) -> str:
+        p = self.root / "fake-python"
+        p.write_text("#!/bin/sh\n" + body)
+        p.chmod(0o755)
+        return str(p)
+
+    def test_stdout_noise_does_not_reach_the_result(self):
+        res = '{"self_peak": {"ru_maxrss_bytes": 1, "vmhwm_bytes": null}, "rows": []}'
+        fake = self.fake_python("echo 'native noise on stdout'\ncat > /dev/null\n"
+                                f"eval \"printf '%s' '{res}' >&$6\"\n")
+        with mock.patch.object(LT.sys, "executable", fake):
+            out, mem = LT.run_child("classical-baseline", {"x": 1})
+        self.assertEqual(out["rows"], [])
+
+    def test_a_child_that_dies_early_is_refused(self):
+        fake = self.fake_python("exit 3\n")
+        big = {"blob": "x" * (4 << 20)}  # far beyond the pipe buffer: writing it to a dead child breaks the pipe
+        with mock.patch.object(LT.sys, "executable", fake):
+            with self.assertRaisesRegex(LT.Refused, "exited 3"):
+                LT.run_child("classical-baseline", big)
+
+    def test_a_child_with_no_result_is_refused(self):
+        fake = self.fake_python("cat > /dev/null\nexit 0\n")
+        with mock.patch.object(LT.sys, "executable", fake):
+            with self.assertRaisesRegex(LT.Refused, "returned no valid result"):
+                LT.run_child("classical-baseline", {"x": 1})
+
+    @unittest.skipUnless(TRAIN_STACK, tiny_lm.SKIP_REASON)
+    def test_llm_baseline_imports_the_client_stack(self):
+        train, val = toy_split(self.root, n_val=4, n_val_scen=2)
+        pl = {"items": val, "items_sha256": LT.file_sha256(val), "ids": [], "warmup": train,
+              "warmup_sha256": LT.file_sha256(train), "warmup_ids": [], "real_set_run": False}
+        _, mem = LT.run_child("llm-baseline", pl)
+        self.assertTrue({"prompting", "rollout", "tier1_llm", "transformers", "tokenizers", "jinja2"}
+                        <= set(mem["modules"]), mem["modules"])
+        self.assertFalse(mem["torch_loaded"])
+        self.assertNotIn("classical", mem["modules"])  # the client stack does not load scikit-learn's arm
+
+
+class EdgeProcesses(unittest.TestCase):
+    def test_popen_kwargs(self):
+        self.assertEqual(LT.edge_popen_kwargs("darwin"), {"start_new_session": True})
+        kw = LT.edge_popen_kwargs("linux")
+        self.assertTrue(kw["start_new_session"])
+        self.assertIs(kw["preexec_fn"], LT._linux_pdeathsig)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux-only")
+    def test_pdeathsig_kills_the_server_when_the_harness_is_sigkilled(self):
+        code = ("import subprocess, sys, time; sys.path.insert(0, %r); import latency as LT; "
+                "p = subprocess.Popen(['sleep', '60'], **LT.edge_popen_kwargs()); print(p.pid, flush=True); "
+                "time.sleep(60)" % str(HERE))
+        h = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        pid = int(h.stdout.readline())
+        self.assertTrue(pid_alive(pid))
+        h.kill()
+        h.wait()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and pid_alive(pid):
+            time.sleep(0.05)
+        self.assertFalse(pid_alive(pid))
+
+
 # --- build_gguf guards ---------------------------------------------------------------------------
 
 class BuildGuards(Tmp):
@@ -851,6 +949,9 @@ class BuildGuards(Tmp):
         self.assertTrue(BG.is_pinned_snapshot(Path("/c/models--Qwen--Qwen3-0.6B/snapshots") / QWEN_REV, revs))
         self.assertFalse(BG.is_pinned_snapshot(Path("/c/snapshots") / ("0" * 40), revs))
         self.assertFalse(BG.is_pinned_snapshot(Path("/c/other") / QWEN_REV, revs))
+        # the right revision under another repository's directory is not pinned
+        self.assertFalse(BG.is_pinned_snapshot(Path("/c/models--Qwen--Qwen3-1.7B/snapshots") / QWEN_REV, revs))
+        self.assertFalse(BG.is_pinned_snapshot(Path("/c/models--Other--Qwen3-0.6B/snapshots") / QWEN_REV, revs))
 
     @unittest.skipUnless(LLAMA_CPP_DIR, "LLAMA_CPP_DIR not set")
     def test_pinned_checkout_accepted(self):
@@ -979,6 +1080,8 @@ class LlamaCppIntegration(unittest.TestCase):
         self.assertEqual(mem["increment_bytes"],
                          srv["peak_rss_bytes"] + cli["peak_rss_bytes"] - base["peak_rss_bytes"])
         self.assertFalse(cli["torch_loaded"])
+        self.assertTrue({"prompting", "rollout", "tier1_llm", "transformers", "tokenizers", "jinja2"}
+                        <= set(base["modules"]))
         self.assertFalse(base["torch_loaded"])
         rows = TC.read_lines(o1 / "latency.jsonl")
         self.assertEqual(len(rows), 9)
@@ -1016,16 +1119,15 @@ class LlamaCppIntegration(unittest.TestCase):
         self.assertTrue(any("--ctx 2048" in r for r in s["confirmatory_reasons"]))
         self.assertTrue(any("without --tegrastats" in r for r in s["confirmatory_reasons"]))
         self.assertEqual(s["memory"]["primary"], "decision_path_peak_rss")
-        fake = self.root / "tegrastats"
-        fake.write_text("#!/bin/sh\necho 'RAM 2000/7620MB (lfb 1x4MB) CPU [1%@100]'\n"
-                        "while true; do echo 'RAM 2600/7620MB (lfb 1x4MB) CPU [9%@100]'; sleep 0.1; done\n")
-        fake.chmod(0o755)
-        rc, err = self.llm("rt2", extra=("--ngl", "99", "--tegrastats", str(fake)))
-        self.assertEqual(rc, 0, err)
-        s = json.loads((self.root / "rt2" / "summary.json").read_text())
-        self.assertTrue(s["confirmatory"], s["confirmatory_reasons"])
-        self.assertEqual(s["memory"]["primary"], "tegrastats_peak_minus_baseline")
-        self.assertEqual(s["memory"]["primary_bytes"], 600 * 2**20)
+        fake = fake_tegrastats(self.root)
+        for out, ngl in (("rt2", "99"), ("rt3", "0")):  # with --tegrastats the delta is primary on CPU too
+            rc, err = self.llm(out, extra=("--ngl", ngl, "--tegrastats", fake))
+            self.assertEqual(rc, 0, err)
+            s = json.loads((self.root / out / "summary.json").read_text())
+            self.assertTrue(s["confirmatory"], s["confirmatory_reasons"])
+            self.assertEqual(s["memory"]["primary"], "tegrastats_peak_minus_baseline")
+            self.assertEqual(s["memory"]["primary_bytes"], 600 * 2**20)
+            self.assertIn("server", s["memory"]["processes"])
 
     def test_tokenizer_not_the_builds_refused(self):
         tok = self.root / "tok-other"
