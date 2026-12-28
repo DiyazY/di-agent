@@ -27,7 +27,7 @@ shots) and runs the undirected candidate's second (orientation) call, option mas
 
 * **Letter probabilities** (``letter_probs``, logprobs.go's rule as the pilot implements it): the next-token
   distribution of the chat-template rendering is ``log_softmax`` of the last position's logits (fp32); its 10
-  most probable tokens (``TOP_LOGPROBS``; stable sort, so a tie goes to the lower token id) are each decoded alone
+  most probable tokens (``TOP_LOGPROBS``; a tie at the cut goes to the lower token id) are each decoded alone
   (``tokenizer.decode([id])``, special tokens kept) and handed to ``tier1_llm.letter_probs``: each token text trimmed
   of " ).:\\n\\t", upper-cased, a single option letter adds its probability to that letter; the letters are then
   normalised (``probs = raw / mass``) and the option mass is the summed letter probability. Unavoidable differences
@@ -41,7 +41,10 @@ shots) and runs the undirected candidate's second (orientation) call, option mas
     log-probabilities of its own sampling pipeline at temperature 0, which for these settings is also the raw
     softmax, but that is Ollama's implementation, not checked here;
   - a token's text is ``decode([id])`` of one id; Ollama's ``token`` field is the piece text the server returns.
-    For a byte-level BPE token that is part of a multi-byte character the two can differ (never for a letter).
+    For a byte-level BPE token that is part of a multi-byte character the two can differ (never for a letter);
+  - no option letter among the top 10: ``logprobs.go`` returns an error (the decision tier then has no verdict);
+    the pilot rule, kept here as the brief asks, gives every letter probability 0 and ``tier1_llm.prediction``
+    records the option mass as 1e-12, which the harness scores as low option mass (wrong).
 * **Constrained decoding** (``prompting-constrained``, the "decision grammar"): the next token is restricted to the
   option letters of the question: the distribution is renormalised over the letters' token ids only
   (``log_softmax`` over those logits), so the option mass is 1 by construction and every probability sits on a
@@ -76,11 +79,16 @@ Tier 2 (``--tier 2``)
 ``labelgen tools -schemas`` (names checked against STUDY.lock), prompts ``tier2_llm.task_prompts`` with the ``cite``
 variant (review: ``reasonSystem`` + the citation addendum; Explain: the filled explain-v2 prompt + the value
 addendum, ``--explain-prompt``), all through ``rollout.tier2_prompt``. The policy is ``GreedyPolicy``, an
-``rollout.HfPolicy`` whose next token is the argmax (temperature 0) instead of a sample, same stop tokens and loop.
+``rollout.HfPolicy`` whose next token is the argmax (temperature 0) instead of a sample, with HfPolicy's stop tokens.
+Its ``generate`` mirrors ``HfPolicy.generate``'s KV-cached loop line for line with ``argmax`` in place of
+``torch.multinomial``: rollout's loop always samples (it refuses temperature 0 and has no greedy switch), and
+rollout is read-only for this task; a test checks the greedy sequence against an uncached step-by-step argmax.
 The gate is the pinned release: ``rollout.labelgen_info`` + ``require_pinned`` refuse a labelgen that is not a clean
 build of STUDY.lock's ``di_agent_commit`` before any model work (tests only: the injected ``allow_unpinned_gate``,
 recorded as ``gate_pinned: false``; there is no flag), and ``verify_labelgen`` re-hashes it and re-reads its schemas
-after the last episode. A tool server that exits non-zero refuses the run (an infrastructure fault, not model
+after the last episode and again after the harness CLI has scored the written predictions. The snapshots the tasks
+reference are hashed with ``gold.snapshots_digest`` (the D-19(i) build's provenance record) before the first episode
+and re-hashed after the last; a change refuses the run. A tool server that exits non-zero refuses the run (an infrastructure fault, not model
 behaviour). Predictions: ``Episode.prediction`` (``answer``, ``transcript``) with ``technique`` ``prompting-cite``,
 ``budget_exhausted`` and ``episode_error``. The harness scores them with the gate (``--gate-bin``, ``--snapshots``).
 
@@ -100,9 +108,15 @@ Guards (both tiers; house style of ``train/classical.py``)
 * Outputs: ``<out>/<run_id>/{predictions.jsonl, summary.json, manifest.json}`` per (tier, variant), run id
   ``<technique>-tier<tier>-<student>-seed0``; ``summary.json`` is the harness CLI run in-process on the written
   predictions, bound to the manifest with ``track.bind_summary``; the manifest (``track.create_manifest``) carries
-  the prompt-variant text's sha256 (``prompt_sha256``, plan Task 0.12; tier 1 ``sft.prompt_text()`` plus the shots
-  or the constraint, tier 2 ``distill.prompt_text``), the datasets hashed from the bytes this run parsed, the
-  chat-template flags, decoding, device and versions. ``<out>/prompting-tier<tier>-<student>.json`` indexes the
+  ``prompt_sha256`` (plan Task 0.12): the sha256 of a canonical JSON (sorted keys, no whitespace) of everything the
+  run sends besides the record's own text -- tier 1 (``tier1_prompt_text``): the system prompt, the
+  ``letter_prompt`` layout rendered with placeholders, the action and orientation questions and option texts, the
+  shots (4-shot) and the decoding rule (letter probabilities or the constraint); tier 2 (``tier2_prompt_text``):
+  the review and Explain system prompts as ``tier2_llm.task_prompts`` builds them (``cite``), the "No more tool
+  calls" turn, the tool budgets and the tool-schema JSON offered per registry. Also the datasets hashed from the
+  bytes this run parsed, the chat-template flags, decoding, device and versions. ``confirmatory`` is true only for
+  the pinned default student loaded by the runner; with an injected model (tests) it is false, and the
+  student checkpoint id is the model's ``config._name_or_path`` (or null) with a null revision. ``<out>/prompting-tier<tier>-<student>.json`` indexes the
   invocation.
 """
 
@@ -114,17 +128,17 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
-import types
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import rollout as RO  # noqa: E402  (puts train/, pilot/ and eval/ on sys.path)
 import common  # noqa: E402  (pilot)
-import distill  # noqa: E402
+import gold  # noqa: E402  (snapshots_digest, as the D-19(i) build records it)
 import gate as G  # noqa: E402  (eval)
 import harness as H  # noqa: E402
 import loop as L  # noqa: E402
@@ -133,6 +147,7 @@ import prompts as P  # noqa: E402
 import reward as RW  # noqa: E402
 import sft  # noqa: E402
 import tier1_llm as T1  # noqa: E402  (pilot)
+import tier2_llm as T2  # noqa: E402  (pilot)
 from config import DEVICES, STUDENT_KEYS, T, check_input_path, resolve_device, resolve_student  # noqa: E402
 
 STUDY = RO.STUDY
@@ -311,7 +326,10 @@ class LocalModel:
     def top_tokens(self, logp) -> list[dict]:
         """The ``top_logprobs`` most probable next tokens, ties to the lower id, each decoded alone."""
         torch = L.torch
-        order = torch.sort(-logp, stable=True).indices[: self.top].tolist()
+        kth = float(torch.topk(logp, self.top).values[-1])
+        cand = torch.nonzero(logp >= kth).flatten().tolist()  # the top k and every token tied with the k-th
+        val = dict(zip(cand, logp[cand].tolist()))
+        order = sorted(cand, key=lambda i: (-val[i], i))[: self.top]
         return [{"token": self.tokenizer.decode([i], skip_special_tokens=False), "logprob": float(logp[i])}
                 for i in order]
 
@@ -463,15 +481,41 @@ def template_record(tokenizer, tools: bool) -> dict:
             "chat_template_sha256": hashlib.sha256(tpl.encode("utf-8")).hexdigest()}
 
 
+def canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def tier1_prompt_text(variant: str, shots) -> str:
-    """The prompt variant the manifest hashes: ``sft.prompt_text()`` (the decider's system prompt and questions,
-    what the SFT runs hash), plus the shots (4-shot) or the constraint (constrained)."""
-    parts = [sft.prompt_text()]
-    if variant == "4shot":
-        parts.append(json.dumps({"shots": [list(s) for s in shots]}, sort_keys=True, ensure_ascii=False))
-    if variant == "constrained":
-        parts.append("constrained-decoding: " + CONSTRAINED_RULE)
-    return "\n".join(parts)
+    """What ``prompt_sha256`` hashes at tier 1: a canonical JSON of everything sent besides the record's rendering
+    (module docstring)."""
+    layout_opts = [(f"<option {i}>", f"<option {i} text>") for i in range(N_LETTERS)]
+    return canonical({
+        "prompt": P.DECIDE_PROMPT + "/" + sft.RENDERER, "system": P.LOGPROBS_SYSTEM,
+        "letter_prompt_layout": P.letter_prompt("<rendering>", "<question>", layout_opts),
+        "action_question": P.ACTION_QUESTION, "action_options": [list(o) for o in P.ACTION_OPTIONS],
+        "orientation_question": P.ORIENTATION_QUESTION,
+        "orientation_options": [list(o) for o in P.orientation_options("<from>", "<to>")],
+        "shots": [list(s) for s in shots] if shots else [],
+        "decoding": CONSTRAINED_RULE if variant == "constrained" else LETTER_RULE})
+
+
+def tier2_prompt_text(explain: Optional[str], labelgen: str, registries) -> str:
+    """What ``prompt_sha256`` hashes at tier 2: the cite review and Explain system prompts as
+    ``tier2_llm.task_prompts`` builds them, the budget turn, the budgets and the tool schemas offered."""
+    review = T2.task_prompts({"task": "review", "rendering": ""}, TIER2_VARIANT, explain or "")[0]
+    expl = T2.task_prompts({"task": "explain", "question": ""}, TIER2_VARIANT, explain)[0] if explain else None
+    return canonical({
+        "prompt": P.REASON_PROMPT + "/" + sft.RENDERER, "variant": TIER2_VARIANT, "review_system": review,
+        "explain_system": expl, "no_more_calls": P.NO_MORE_CALLS,
+        "budgets": {"review": P.REASON_MAX_CALLS, "explain": P.EXPLAIN_MAX_CALLS},
+        "tools": {r: list(RO.offered_tools(labelgen, r)) for r in registries}})
+
+
+def check_snapshots(snapshots: str, tasks: list[dict], before: dict) -> None:
+    now = gold.snapshots_digest(snapshots, [t["snapshot_id"] for t in tasks])
+    if now["snapshots_sha256"] != before["snapshots_sha256"]:
+        raise Refused(f"the snapshots under {snapshots} changed during the run ({before['snapshots_sha256']} -> "
+                      f"{now['snapshots_sha256']}); the episodes and the gate must read the bytes recorded")
 
 
 def index_name(tier: int, student: str) -> str:
@@ -515,7 +559,7 @@ def _guarded(fn) -> dict:
     except Refused:
         raise
     except (ValueError, T.TrackingError, H.DataError, H.HeldOutError, common.HeldOutRefused, G.GateUnavailable,
-            G.GateError, RO.ToolServerError, OSError) as e:
+            G.GateError, RO.ToolServerError, OSError, subprocess.CalledProcessError) as e:
         raise Refused(f"{type(e).__name__}: {e}") from e
 
 
@@ -524,6 +568,17 @@ def _check_common_args(student: str, device: str) -> None:
         raise Refused(f"unknown student {student!r}; expected one of {STUDENT_KEYS}")
     if device not in DEVICES:
         raise Refused(f"device must be one of {DEVICES}, got {device!r}")
+
+
+def identity(student: str, model, injected: bool) -> dict:
+    """model_id, student checkpoint id and revision, and confirmatory: the pin for the runner-loaded student; for an
+    injected model its ``config._name_or_path`` (or null), no revision, never confirmatory."""
+    if not injected:
+        pin = resolve_student(student)
+        return {"model_id": pin.repo, "checkpoint_id": pin.repo, "revision": pin.revision,
+                "confirmatory": student == DEFAULT_STUDENT}
+    name = getattr(getattr(model, "config", None), "_name_or_path", None) or None
+    return {"model_id": f"injected:{name or 'model'}", "checkpoint_id": name, "revision": None, "confirmatory": False}
 
 
 def _model(student: str, device: str, model, tokenizer):
@@ -546,8 +601,8 @@ def _run_tier1(train_path, val_path, out_dir, variants, student, device, model, 
         raise Refused(f"variant list {list(variants)} is not a subset of {VARIANTS}")
     train, train_sha = load_file(train_path, "train", 1)
     val, val_sha = load_file(val_path, "val", 1)
-    if Path(train_path).resolve() == Path(val_path).resolve():
-        raise Refused("train and val are the same file")
+    if os.path.samefile(train_path, val_path):  # a hard link of one under the other's name (names are checked above)
+        raise Refused("train and val are the same file (a hard link); the split must be two files")
     shots = ids = None
     if "4shot" in variants:
         shots, ids = select_shots(train, val)
@@ -558,10 +613,11 @@ def _run_tier1(train_path, val_path, out_dir, variants, student, device, model, 
     out = Path(out_dir)
     techs = {v: TECHNIQUE[v] for v in variants}
     _preflight_out(out, [run_id_for(t, 1, student) for t in techs.values()], 1, student)
-    pin = resolve_student(student)
+    resolve_student(student)
 
     # ---- phase 1: everything in memory ----
     model, tokenizer, resolved, injected = _model(student, device, model, tokenizer)
+    ident = identity(student, model, injected)
     local = LocalModel(model, tokenizer)
     letter_ids = letter_token_ids(tokenizer) if "constrained" in variants else None
     ds = H.load_dataset([train_path, val_path])
@@ -572,15 +628,16 @@ def _run_tier1(train_path, val_path, out_dir, variants, student, device, model, 
         started, t0 = _now(), time.perf_counter()
         sh = shots if v == "4shot" else None
         if v == "constrained":
-            be = ConstrainedBackend(local, pin.repo, letter_ids)
+            be = ConstrainedBackend(local, ident["model_id"], letter_ids)
         else:
-            be = T1.LogprobsBackend(pin.repo, post=local.post, keep_alive=None, shots=sh, top_logprobs=TOP_LOGPROBS)
-        preds = [tier1_prediction(r, pin.repo, tech, be.decide(r)) for r in val]
+            be = T1.LogprobsBackend(ident["model_id"], post=local.post, keep_alive=None, shots=sh,
+                                    top_logprobs=TOP_LOGPROBS)
+        preds = [tier1_prediction(r, ident["model_id"], tech, be.decide(r)) for r in val]
         seconds = time.perf_counter() - t0
         run_id = run_id_for(tech, 1, student)
         summary, _ = H.evaluate(ds, preds)
         check_scored(summary, len(val), run_id)
-        cfg = {"task": TASK, "tier": 1, "variant": v, "technique": tech, "confirmatory": student == DEFAULT_STUDENT,
+        cfg = {"task": TASK, "tier": 1, "variant": v, "technique": tech, "confirmatory": ident["confirmatory"],
                "confirmatory_source": CONFIRMATORY_SOURCE, "student": student,
                "renderer": sft.RENDERER, "prompt": P.DECIDE_PROMPT + "/" + sft.RENDERER,
                "decoding": {"greedy": True, "temperature": 0, "max_tokens": 1, "top_logprobs": TOP_LOGPROBS},
@@ -594,9 +651,10 @@ def _run_tier1(train_path, val_path, out_dir, variants, student, device, model, 
         if v == "4shot":
             cfg["shots"] = {"n": N_SHOTS, "source": str(Path(train_path).resolve()), "ids": ids,
                             "rule": "tier1_llm.shots_from_train: directed train items, 2 causal + 2 not, sha256(id) "
-                                    "order, alternating"}
-        plans.append(_plan(out, run_id, tech, 1, pin, cfg, preds, datasets, read_hashes, started, seconds, resolved,
-                           tier1_prompt_text(v, sh), [], repo_dir))
+                                    "order, alternating; the same four action-question turns (answers A/B) precede "
+                                    "the orientation question of an undirected item too (the pilot's behaviour)"}
+        plans.append(_plan(out, run_id, tech, 1, ident, cfg, preds, datasets, read_hashes, started, seconds, resolved,
+                           tier1_prompt_text(v, sh), [], repo_dir, None))
     return _write(out, plans, {"task": TASK, "tier": 1, "student": student, "variants": list(variants),
                                "datasets": read_hashes, "runs": []}, index_name(1, student), len(val))
 
@@ -622,24 +680,27 @@ def _run_tier2(tasks_path, snapshots, labelgen, explain_prompt, out_dir, student
     out = Path(out_dir)
     run_id = run_id_for(TIER2_TECHNIQUE, 2, student)
     _preflight_out(out, [run_id], 2, student)
-    pin = resolve_student(student)
+    resolve_student(student)
 
     model, tokenizer, resolved, injected = _model(student, device, model, tokenizer)
+    ident = identity(student, model, injected)
+    snaps = gold.snapshots_digest(snapshots, [t["snapshot_id"] for t in tasks])  # before the first episode
     policy = GreedyPolicy(model, tokenizer, max_new_tokens)
     started, t0 = _now(), time.perf_counter()
     preds = []
     for p in prompts:
         ep = RO.run_tier2(policy, tokenizer, p, labelgen, SEED)
-        pred = ep.prediction(pin.repo, SEED)
+        pred = ep.prediction(ident["model_id"], SEED)
         pred.update(technique=TIER2_TECHNIQUE, budget_exhausted=ep.budget_exhausted, episode_error=ep.error)
         preds.append(pred)
     seconds = time.perf_counter() - t0
     RO.verify_labelgen(lg, registries)  # the gate and tools used are the ones recorded, or the run fails
+    check_snapshots(snapshots, tasks, snaps)
     ds = H.load_dataset([tasks_path])
     summary, _ = H.evaluate(ds, preds, G.LabelgenGate(labelgen), snapshots)
     check_scored(summary, len(tasks), run_id)
     cfg = {"task": TASK, "tier": 2, "variant": TIER2_VARIANT, "technique": TIER2_TECHNIQUE,
-           "confirmatory": student == DEFAULT_STUDENT, "confirmatory_source": "plan Task 1.2: \"Tier 2 with the "
+           "confirmatory": ident["confirmatory"], "confirmatory_source": "plan Task 1.2: \"Tier 2 with the "
            "snapshot tool server\"", "student": student,
            "prompts": "tier2_llm.task_prompts(cite) via rollout.tier2_prompt",
            "explain_prompt_sha256": hashlib.sha256(explain.encode("utf-8")).hexdigest() if explain else None,
@@ -648,20 +709,25 @@ def _run_tier2(tasks_path, snapshots, labelgen, explain_prompt, out_dir, student
                                                                               "explain": P.EXPLAIN_MAX_CALLS},
            "labelgen": lg, "gate_pinned": gate_pinned,
            "registries": {r: sorted(t["function"]["name"] for t in RO.offered_tools(labelgen, r)) for r in registries},
-           "snapshots": str(Path(snapshots).resolve()), "calibration": "none (tier 2 is scored by its gated answer)",
+           "snapshots": str(Path(snapshots).resolve()), **snaps, "calibration": "none (tier 2 is scored by its gated answer)",
            "seed_dependence": SEED_DEPENDENCE, "n_tasks": len(tasks),
            "by_task": {k: sum(1 for t in tasks if t.get("task", "review") == k) for k in ("review", "explain")},
            "versions": versions(), "device": L.device_record(device, resolved, L.base_dtype(model)),
            "model_injected": injected}
     extra = ["--snapshots", snapshots, "--gate-bin", labelgen]
-    plans = [_plan(out, run_id, TIER2_TECHNIQUE, 2, pin, cfg, preds, [tasks_path], read_hashes, started, seconds,
-                   resolved, distill.prompt_text(types.SimpleNamespace(tier=2), explain), extra, repo_dir)]
+
+    def after_scoring():  # the gate that scored the written summary is the recorded one; the snapshots too
+        RO.verify_labelgen(lg, registries)
+        check_snapshots(snapshots, tasks, snaps)
+
+    plans = [_plan(out, run_id, TIER2_TECHNIQUE, 2, ident, cfg, preds, [tasks_path], read_hashes, started, seconds,
+                   resolved, tier2_prompt_text(explain, labelgen, registries), extra, repo_dir, after_scoring)]
     return _write(out, plans, {"task": TASK, "tier": 2, "student": student, "variants": [TIER2_VARIANT],
                                "datasets": read_hashes, "runs": []}, index_name(2, student), len(tasks))
 
 
-def _plan(out, run_id, tech, tier, pin, cfg, preds, datasets, read_hashes, started, seconds, resolved, prompt_text,
-          extra, repo_dir) -> dict:
+def _plan(out, run_id, tech, tier, ident, cfg, preds, datasets, read_hashes, started, seconds, resolved, prompt_text,
+          extra, repo_dir, after_scoring) -> dict:
     pbytes = predictions_bytes(preds)
     rd = out / run_id
     pf, sf = rd / "predictions.jsonl", rd / "summary.json"
@@ -669,7 +735,8 @@ def _plan(out, run_id, tech, tier, pin, cfg, preds, datasets, read_hashes, start
            "harness_command": ["python", "ladder-study/eval/harness.py", *harness_argv(datasets, pf, sf, extra)]}
     m = T.create_manifest(
         run_id=run_id, repo_dir=repo_dir, dataset_paths=datasets, config=cfg, seed=SEED, technique=tech,
-        tier=tier, model_id=pin.repo, student_checkpoint_id=pin.repo, student_checkpoint_revision=pin.revision,
+        tier=tier, model_id=ident["model_id"], student_checkpoint_id=ident["checkpoint_id"],
+        student_checkpoint_revision=ident["revision"],
         wall_time_seconds=seconds, gpu_hours=seconds / 3600 if resolved == "cuda" else 0.0, started_at=started,
         ended_at=_now(), status="finished", prompt_text=prompt_text)
     for row in m["datasets"]:  # the hash of the bytes this run parsed
@@ -677,7 +744,7 @@ def _plan(out, run_id, tech, tier, pin, cfg, preds, datasets, read_hashes, start
             raise Refused(f"{row['path']} changed while the run read it")
     T.validate_heldout(m)
     return {"run_id": run_id, "dir": rd, "manifest": m, "preds": pbytes, "datasets": datasets, "extra": extra,
-            "technique": tech}
+            "technique": tech, "after_scoring": after_scoring}
 
 
 def _write(out: Path, plans: list, index: dict, idx_name: str, n: int) -> dict:
@@ -697,6 +764,8 @@ def _write(out: Path, plans: list, index: dict, idx_name: str, n: int) -> dict:
             rc = H.main(harness_argv(pl["datasets"], pf, sf, pl["extra"]))
             if rc != 0:
                 raise Refused(f"harness refused {pf} (exit {rc}); see its message above")
+            if pl["after_scoring"] is not None:
+                pl["after_scoring"]()
             summary = json.loads(sf.read_text(encoding="utf-8"))
             g = check_scored(summary, n, pl["run_id"])
             m = pl["manifest"]

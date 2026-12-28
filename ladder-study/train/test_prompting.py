@@ -17,6 +17,7 @@ import io
 import json
 import math
 import os
+import shutil
 import sys
 import tempfile
 import types
@@ -147,6 +148,24 @@ class TestLetterRule(Split):
             self.assertAlmostEqual(got["probs"][k], raw[i] / mass, places=12)
         self.assertEqual(got["answered"], "A)")  # the argmax token, as max_tokens 1 answers
 
+    def test_ties_at_the_cut_go_to_the_lower_token_id(self):
+        _, tok = self.model()
+        ids = {w: tok.convert_tokens_to_ids(w) for w in ("A)", "B)")}
+        hi, lo = sorted(ids, key=ids.get, reverse=True)  # the letter token with the higher id is cut
+        fillers = [i for w, i in sorted(tok.get_vocab().items(), key=lambda kv: kv[1])
+                   if i < ids[hi] and i != ids[lo] and w.isalpha() and len(w) > 3][:9]
+        self.assertEqual(len(fillers), 9)
+        logits = [-6.0] * len(tok)
+        for i in fillers + [ids["A)"], ids["B)"]]:  # 11 tokens tied at the top: the 10 lowest ids are kept
+            logits[i] = 2.0
+        local = PR.LocalModel(Planted(logits), tok)
+        got = T1.LogprobsBackend("m", post=local.post, keep_alive=None).ask("s", P.ACTION_QUESTION, P.ACTION_OPTIONS)
+        kept = "confirm" if lo == "A)" else "reject"
+        cut = "reject" if kept == "confirm" else "confirm"
+        self.assertEqual((got["probs"][kept], got["probs"][cut]), (1.0, 0.0))
+        raw, mass = self.pilot_rule(tok, Planted(logits).w.tolist(), 3)
+        self.assertAlmostEqual(got["mass"], mass, places=12)
+
     def test_constrained_is_the_softmax_over_the_letter_logits(self):
         _, tok = self.model()
         model = self.planted(tok, {"A": 0.5, "B": -1.0, "C": 2.0, "reject": 9.0})
@@ -204,14 +223,13 @@ class TestTier1Run(Split):
                          ["prompting-zeroshot", "prompting-4shot", "prompting-constrained"])
         out = self.root / "out"
         self.assertTrue((out / PR.index_name(1, PR.DEFAULT_STUDENT)).is_file())
-        pin = C.resolve_student(PR.DEFAULT_STUDENT)
         for row in index["runs"]:
             rd = Path(row["dir"])
             preds = read_lines(rd / "predictions.jsonl")
             self.assertEqual(sorted(p["item_id"] for p in preds), sorted(r["id"] for r in self.val_recs))
             for p in preds:
                 self.assertEqual((p["tier"], p["seed"], p["model_id"], p["technique"]),
-                                 (1, 0, pin.repo, row["technique"]))
+                                 (1, 0, "injected:model", row["technique"]))
                 self.assertNotIn("latency_ms", p)
                 s = p["p_confirm"] + p["p_reject"] + p["p_defer"]
                 self.assertTrue(abs(s - 1) < 1e-9 or p["option_mass"] == 1e-12, (s, p["option_mass"]))
@@ -231,18 +249,23 @@ class TestTier1Run(Split):
             PR.T.validate_manifest(m)
             PR.T.validate_heldout(m)
             PR.T.bind_summary(m, summary, rd / "predictions.jsonl")
-            self.assertEqual((m["student_checkpoint_id"], m["student_checkpoint_revision"]), (pin.repo, pin.revision))
+            # an injected model is never the pinned student: no pinned id or revision, not confirmatory
+            self.assertEqual((m["model_id"], m["student_checkpoint_id"], m["student_checkpoint_revision"]),
+                             ("injected:model", None, None))
             self.assertEqual(m["config"]["chat_template"]["kwargs"], {"enable_thinking": False})
-            self.assertTrue(m["config"]["confirmatory"])
+            self.assertFalse(m["config"]["confirmatory"])
+            self.assertFalse(row["confirmatory"])
             self.assertEqual(m["config"]["calibration"], PR.CALIBRATION)
             self.assertRegex(m["prompt_sha256"], r"^[0-9a-f]{64}$")
             self.assertEqual({d["path"] for d in m["datasets"]},
                              {str(Path(self.train).resolve()), str(Path(self.val).resolve())})
         mans = {r["technique"]: json.loads((Path(r["dir"]) / "manifest.json").read_text()) for r in index["runs"]}
-        # zero-shot hashes the decider prompt as the SFT runs do; the other variants differ from it
+        # prompt_sha256 is the sha256 of the canonical JSON of what each variant sends
         import hashlib
-        self.assertEqual(mans["prompting-zeroshot"]["prompt_sha256"],
-                         hashlib.sha256(sft.prompt_text().encode()).hexdigest())
+        for v in PR.VARIANTS:
+            sh = PR.select_shots(self.train_recs, self.val_recs)[0] if v == "4shot" else None
+            self.assertEqual(mans[PR.TECHNIQUE[v]]["prompt_sha256"],
+                             hashlib.sha256(PR.tier1_prompt_text(v, sh).encode()).hexdigest())
         self.assertEqual(len({m["prompt_sha256"] for m in mans.values()}), 3)
         shots = mans["prompting-4shot"]["config"]["shots"]
         train_ids = {r["id"] for r in self.train_recs}
@@ -287,6 +310,34 @@ class TestTier1Run(Split):
         self.assertEqual([m["role"] for m in seen[0][1:9]], ["user", "assistant"] * 4)
         self.assertEqual(seen[0][-1]["content"], P.letter_prompt(rec["rendering"], P.ACTION_QUESTION,
                                                                  P.ACTION_OPTIONS))
+
+    def test_identity_of_the_runner_loaded_student(self):
+        pin = C.resolve_student(PR.DEFAULT_STUDENT)
+        self.assertEqual(PR.identity(PR.DEFAULT_STUDENT, None, False),
+                         {"model_id": pin.repo, "checkpoint_id": pin.repo, "revision": pin.revision,
+                          "confirmatory": True})
+        self.assertFalse(PR.identity("student_0_6b", None, False)["confirmatory"])
+        model, _ = self.model()
+        model.config._name_or_path = "some/where"
+        self.assertEqual(PR.identity(PR.DEFAULT_STUDENT, model, True),
+                         {"model_id": "injected:some/where", "checkpoint_id": "some/where", "revision": None,
+                          "confirmatory": False})
+
+    def test_prompt_text_covers_the_layout(self):
+        before = PR.tier1_prompt_text("zeroshot", None)
+        with mock.patch.object(P, "letter_prompt", lambda st, q, o: st + q + "|".join(t for _, t in o)):
+            self.assertNotEqual(PR.tier1_prompt_text("zeroshot", None), before)
+        self.assertIn(P.LOGPROBS_SYSTEM, before)
+        self.assertNotEqual(PR.tier1_prompt_text("constrained", None), before)
+
+    def test_reasoning_effort_must_be_none(self):
+        model, tok = self.model()
+        local = PR.LocalModel(model, tok)
+        body = {"messages": [{"role": "user", "content": "A"}], "max_tokens": 1, "temperature": 0,
+                "top_logprobs": 10, "reasoning_effort": "low"}
+        self.assertRefused(lambda: local.post("/v1/chat/completions", body), "reasoning_effort none")
+        body["reasoning_effort"] = "none"
+        local.post("/v1/chat/completions", body)
 
     def test_cli(self):
         model, tok = self.model()
@@ -390,6 +441,45 @@ class TestTier1Refusals(Split):
         tr, _ = self.write(self.train_recs + [moved], self.val_recs, name="ovl")
         self.refused("share scenario", train=tr)
 
+    def test_symlink_and_hard_link_of_train_as_val(self):
+        link = self.root / "lnk" / "tier1" / "val.jsonl"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(Path(self.train).resolve())  # resolves to tier1/train.jsonl
+        self.refused("is not <split>/tier1/val.jsonl", val=str(link))
+        hard = self.root / "hard" / "tier1" / "val.jsonl"
+        hard.parent.mkdir(parents=True)
+        os.link(self.train, hard)
+        self.refused("same file (a hard link)", val=str(hard))
+
+    @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+    def test_shot_ids_must_reproduce_the_pilots_shots(self):
+        real = PR.shot_ids
+        with mock.patch.object(PR, "shot_ids", lambda train, n=4: list(reversed(real(train, n)))):
+            self.refused("no longer reproduces", variants=["4shot"])
+
+    @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+    def test_dataset_changed_while_read(self):
+        real = H.evaluate
+
+        def evaluate_then_touch(*a, **kw):
+            out = real(*a, **kw)
+            with open(self.val, "a", encoding="utf-8") as f:
+                f.write("\n")
+            return out
+
+        with mock.patch.object(PR.H, "evaluate", evaluate_then_touch):
+            self.assertRefused(lambda: self.run1(variants=["zeroshot"]), "changed while the run read it")
+        self.assertFalse((self.root / "out").exists())
+
+    def test_check_scored(self):
+        PR.check_scored({"groups": [{"n": 3}]}, 3, "x")
+        self.assertRefused(lambda: PR.check_scored({"groups": [{"n": 2}]}, 3, "x"), "expected one group")
+        self.assertRefused(lambda: PR.check_scored({"groups": [{"n": 3}, {"n": 3}]}, 3, "x"), "expected one group")
+        self.assertRefused(lambda: PR.check_scored({}, 3, "x"), "expected one group")
+
+    def test_inject_both_or_neither(self):
+        self.refused("inject both", model=Untouchable(), tokenizer=None)
+
     def test_unknown_variant(self):
         self.refused("not a subset", variants=["fewshot"])
         self.refused("not a subset", variants=[])
@@ -450,6 +540,22 @@ class TestTier1Refusals(Split):
             self.assertRefused(lambda: self.run1(), "harness refused")
         self.assertEqual(len(calls), 2)
         self.assertFalse((self.root / "out").exists())
+
+    @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+    def test_failure_while_writing_into_an_existing_out(self):
+        out = self.root / "shared"
+        out.mkdir()
+        (out / "keep.txt").write_text("another run's file")
+        real = H.main
+        calls = []
+
+        def second_fails(argv):
+            calls.append(argv)
+            return real(argv) if len(calls) == 1 else 2
+
+        with mock.patch.object(PR.H, "main", second_fails), contextlib.redirect_stderr(io.StringIO()):
+            self.assertRefused(lambda: self.run1("shared"), "harness refused")
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["keep.txt"])  # this invocation's runs removed
 
     def test_cli_refusal_is_exit_2(self):
         err = io.StringIO()
@@ -529,6 +635,19 @@ class TestTier2Run(Tier2Split):
         self.assertEqual(sorted(cfg["registries"]), ["explain", "review"])
         self.assertIn("--gate-bin", cfg["harness_command"])
         self.assertRegex(m["prompt_sha256"], r"^[0-9a-f]{64}$")
+        self.assertFalse(cfg["confirmatory"])
+        self.assertEqual((m["student_checkpoint_id"], m["student_checkpoint_revision"]), (None, None))
+        sids = [t["snapshot_id"] for t in self.tasks]
+        want = PR.gold.snapshots_digest(self.snapshots, sids)
+        self.assertEqual((cfg["snapshots_sha256"], cfg["snapshots_used"]),
+                         (want["snapshots_sha256"], len(set(sids))))
+        import hashlib
+        self.assertEqual(m["prompt_sha256"], hashlib.sha256(PR.tier2_prompt_text(
+            self.explain.read_text(), self.tg.labelgen_bin(), ["explain", "review"]).encode()).hexdigest())
+        text = json.loads(PR.tier2_prompt_text(self.explain.read_text(), self.tg.labelgen_bin(), ["review"]))
+        self.assertEqual(sorted(t["function"]["name"] for t in text["tools"]["review"]),
+                         sorted(PR.RO.offered_tools(self.tg.labelgen_bin(), "review")[i]["function"]["name"]
+                                for i in range(3)))
         # the harness CLI validates the predictions with the gate
         self.assertEqual(H.main(["--dataset", self.tasks_path, "--predictions", str(rd / "predictions.jsonl"),
                                  "--out", str(rd / "again.json"), "--snapshots", self.snapshots, "--gate-bin",
@@ -543,14 +662,98 @@ class TestTier2Run(Tier2Split):
 
     def test_greedy_policy_is_the_argmax(self):
         model, tok = self.model()
-        pol = PR.GreedyPolicy(model, tok, 5)
+        pol = PR.GreedyPolicy(model, tok, 8)
         ctx = RO.context_ids(tok, [{"role": "user", "content": P.NO_MORE_CALLS}])
         gen, _ = pol.generate(ctx, seed=1)
         self.assertEqual(gen, pol.generate(ctx, seed=2)[0])  # no randomness
         import torch
-        with torch.no_grad():
-            first = int(torch.argmax(model(input_ids=torch.tensor([ctx])).logits[0, -1]))
-        self.assertEqual(gen[0], first)
+        seq, want = list(ctx), []
+        with torch.no_grad():  # uncached, step by step: the KV-cached loop must give the same tokens
+            for _ in range(8):
+                t = int(torch.argmax(model(input_ids=torch.tensor([seq])).logits[0, -1]))
+                want.append(t)
+                seq.append(t)
+                if t in pol.stop:
+                    break
+        self.assertEqual(gen, want)
+
+    def copy_snapshots(self):
+        d = self.root / "snaps"
+        d.mkdir()
+        for t in self.tasks:
+            shutil.copy2(Path(self.snapshots) / f"{t['snapshot_id']}.json", d)
+        return str(d)
+
+    def test_snapshot_changed_during_the_episodes(self):
+        snaps = self.copy_snapshots()
+        real = PR.RO.run_tier2
+        n = [0]
+
+        def run_then_touch(*a, **kw):
+            ep = real(*a, **kw)
+            n[0] += 1
+            if n[0] == 1:
+                with open(Path(snaps) / f"{self.tasks[0]['snapshot_id']}.json", "a") as f:
+                    f.write("\n")
+            return ep
+
+        with mock.patch.object(PR.RO, "run_tier2", run_then_touch), \
+                mock.patch.object(PR, "_write", side_effect=AssertionError("phase 2 reached")):
+            self.assertRefused(lambda: self.run2(snapshots=snaps, allow_unpinned_gate=True), "snapshots under")
+        self.assertFalse((self.root / "out").exists())
+
+    def harness_then(self, action):
+        real = H.main
+
+        def main(argv):
+            rc = real(argv)
+            action()
+            return rc
+        return mock.patch.object(PR.H, "main", main)
+
+    def test_snapshot_changed_while_scoring(self):
+        snaps = self.copy_snapshots()
+
+        def touch():
+            with open(Path(snaps) / f"{self.tasks[0]['snapshot_id']}.json", "a") as f:
+                f.write("\n")
+
+        with self.harness_then(touch):
+            self.assertRefused(lambda: self.run2(snapshots=snaps, allow_unpinned_gate=True), "snapshots under")
+        self.assertFalse((self.root / "out").exists())
+
+    def copy_labelgen(self):
+        lg = self.root / "labelgen-copy"
+        shutil.copy2(self.tg.labelgen_bin(), lg)
+        return str(lg)
+
+    def test_labelgen_changed_during_the_episodes(self):
+        lg = self.copy_labelgen()
+        real = PR.RO.run_tier2
+        n = [0]
+
+        def run_then_touch(*a, **kw):
+            ep = real(*a, **kw)
+            n[0] += 1
+            if n[0] == len(self.tasks):
+                with open(lg, "ab") as f:
+                    f.write(b"\0")
+            return ep
+
+        with mock.patch.object(PR.RO, "run_tier2", run_then_touch), \
+                mock.patch.object(PR, "_write", side_effect=AssertionError("phase 2 reached")):
+            self.assertRefused(lambda: self.run2(labelgen=lg, allow_unpinned_gate=True), "changed during the run")
+
+    def test_labelgen_changed_while_scoring(self):
+        lg = self.copy_labelgen()
+
+        def touch():
+            with open(lg, "ab") as f:
+                f.write(b"\0")
+
+        with self.harness_then(touch):
+            self.assertRefused(lambda: self.run2(labelgen=lg, allow_unpinned_gate=True), "changed during the run")
+        self.assertFalse((self.root / "out").exists())
 
 
 class TestTier2Refusals(Tier2Split):
@@ -560,6 +763,20 @@ class TestTier2Refusals(Tier2Split):
         self.assertRefused(lambda: self.run2(model=Untouchable(), tokenizer=Untouchable()),
                            "is not a clean build of STUDY.lock's di_agent_commit")
         self.assertFalse((self.root / "out").exists())
+
+    def test_failing_labelgen_is_a_refusal(self):
+        fake = self.root / "labelgen-fails"
+        fake.write_text("#!/bin/sh\nexit 1\n")
+        fake.chmod(0o755)
+        self.assertRefused(lambda: self.run2(labelgen=str(fake), allow_unpinned_gate=True, model=Untouchable(),
+                                             tokenizer=Untouchable()), "CalledProcessError")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = PR.main(["--tier", "2", "--tasks", self.tasks_path, "--snapshots", self.snapshots, "--labelgen",
+                          str(fake), "--explain-prompt", str(self.explain), "--out", str(self.root / "o")],
+                         allow_unpinned_gate=True, model=Untouchable(), tokenizer=Untouchable())
+        self.assertEqual(rc, 2)
+        self.assertIn("CalledProcessError", err.getvalue())
 
     def test_paths(self):
         lg = "/nonexistent/labelgen"  # never reached

@@ -323,7 +323,8 @@ cd ladder-study
 
 `prompting.py` runs on `.venv-train` (torch, transformers). It loads the pinned student (`student_1_7b` from
 STUDY.lock, `from_pretrained(repo, revision=<40-hex>)`; `--student` another pinned size for smoke runs only, then
-`confirmatory: false`) on `--device` (`auto` | `cuda` | `mps` | `cpu`, as the trainer resolves it). Thinking is off
+`confirmatory: false`; a model injected through the Python API (tests) is never confirmatory and records no pinned
+id or revision) on `--device` (`auto` | `cuda` | `mps` | `cpu`, as the trainer resolves it). Thinking is off
 (`enable_thinking=False` in the chat template, as di-agent's decision tier runs with `reasoning_effort` none) and
 decoding is greedy; the template flags and its sha256 are in every manifest. The module docstring is the full
 specification.
@@ -343,7 +344,9 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python train/prompting.py --tier 2 --tasks <spl
   alone, go through `tier1_llm.letter_probs` (trim " ).:\n\t", single option letter, summed; normalised over the
   letters; option mass = the sum). Differences from the Ollama path (`logprobs.go`): HF weights at the pinned revision
   (bf16 on CUDA, fp32 on CPU/MPS) instead of Ollama's quantised GGUF; the HF Jinja chat template with
-  `enable_thinking=False` instead of Ollama's template; raw-logit log-probabilities; a token's text is `decode([id])`.
+  `enable_thinking=False` instead of Ollama's template; raw-logit log-probabilities; a token's text is `decode([id])`;
+  no letter in the top 10 is an error in `logprobs.go` but, by the pilot rule kept here, zero probabilities with the
+  option mass floored to 1e-12 (scored as low option mass).
 - **Constrained.** The next token is restricted to the question's option letters: `log_softmax` over the letters'
   token ids only, so the option mass is 1. Letter ids come from encoding each letter alone; a letter that is not one
   token, or does not decode back to itself, is refused (`LetterTokenError`). Qwen3's `A`..`E` are single tokens
@@ -357,17 +360,25 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python train/prompting.py --tier 2 --tasks <spl
 - **Tier 2.** `rollout.tier2_prompt` (`cite`) and `rollout.run_tier2` against `labelgen tools`, the policy a
   `GreedyPolicy` (an `HfPolicy` taking the argmax). The labelgen must be a clean build of STUDY.lock's
   `di_agent_commit` (`labelgen_info` + `require_pinned`, before any model work; tests use the injected
-  `allow_unpinned_gate`, recorded as `gate_pinned: false`); `verify_labelgen` after the last episode. The harness
-  scores with `--gate-bin` and `--snapshots`.
+  `allow_unpinned_gate`, recorded as `gate_pinned: false`); `verify_labelgen` after the last episode and again after
+  the harness CLI scored the written predictions. The snapshots the tasks reference are hashed with
+  `gold.snapshots_digest` before the first episode (`snapshots_sha256`, `snapshots_used` in the manifest) and
+  re-checked after the last episode and after scoring; a change refuses the run. The harness scores with `--gate-bin`
+  and `--snapshots`. `GreedyPolicy.generate` mirrors `HfPolicy.generate`'s loop with the argmax (rollout's loop always
+  samples and is read-only here); a test checks it against an uncached step-by-step argmax.
 - **Refused** before anything is written: test, held-out and real paths; any file other than
   `<split>/tier1/{train,val}.jsonl` (tier 1) or `<split>/tier2/val.jsonl` (tier 2); held-out-family, real,
-  tier-0-settled, composition, non-text-v2 or wrong-tier records; a train/val scenario overlap; fewer than four usable
+  tier-0-settled, composition, non-text-v2 or wrong-tier records; a val that is a symlink or hard link of train; a
+  train/val scenario overlap; fewer than four usable
   shots; a shot id that is a val id; snapshots or explain prompt under a held-out directory; an unpinned gate; an
-  existing run directory or index. A refusal is exit 2 with a message.
+  existing run directory or index; a labelgen that fails `tools -schemas`. A refusal is exit 2 with a message.
 - **Outputs.** `<out>/<technique>-tier<tier>-<student>-seed0/{predictions.jsonl, summary.json, manifest.json}` and the
   index `<out>/prompting-tier<tier>-<student>.json`. Predictions carry no timing (byte-identical across runs; latency
-  is P-03). The manifest's `prompt_sha256` hashes the prompt variant (tier 1: `sft.prompt_text()` plus the shots or
-  the constraint; tier 2: `distill.prompt_text`); the harness summary is bound with `track.bind_summary`.
+  is P-03). The manifest's `prompt_sha256` is the sha256 of a canonical JSON (sorted keys, no whitespace) of everything
+  sent besides the record's own text: tier 1 the system prompt, the `letter_prompt` layout with placeholders, the
+  questions and option texts, the shots and the decoding rule (`tier1_prompt_text`); tier 2 the cite review and
+  Explain system prompts from `tier2_llm.task_prompts`, the budget turn, the budgets and the tool-schema JSON per
+  registry (`tier2_prompt_text`). The harness summary is bound with `track.bind_summary`.
 
 ## Device (torch path; T-03 follow-up)
 
