@@ -417,10 +417,10 @@ def fit_temperature(p: Sequence[float], y: Sequence[int]) -> float:
     which happens when the data are one-class or perfectly separated in effect
     (the loss keeps falling as T -> 0 or T -> inf).
 
-    This function transforms whatever arrays it is given. Fitted on all validation
-    predictions it gives "one T on all validation"; which temperature is applied to
-    test or real predictions is a study decision this module does not make (see
-    README, *Calibration*).
+    This function transforms whatever arrays it is given. Decided (D-16): each
+    model's temperature for its test and real predictions is this function fitted
+    on all of that model's validation predictions, applied with
+    ``apply_temperature`` (README, *Calibration*).
     """
     from scipy.optimize import minimize_scalar  # scipy is pinned in requirements.txt
 
@@ -478,8 +478,9 @@ def crossfit_temperature(p: Sequence[float], y: Sequence[int],
     bound); the message names the fold.
 
     Pass validation predictions: the pre-registration fits the scaling "on
-    validation". How a validation temperature is then applied to test or real
-    predictions is not decided here.
+    validation". Decided (D-16): this cross-fit gives the reported validation
+    Brier; test and real predictions are rescaled by one temperature refitted on
+    all validation (``fit_temperature``), not by T_0, T_1 or their mean.
     """
     pa, ya = _check_py(p, y)
     sc = list(scenario)

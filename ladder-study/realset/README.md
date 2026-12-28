@@ -189,6 +189,7 @@ exact map (with explanations) at the review's cycle, for tier-2 replay.
    cd ladder-study/data/real
    shasum -a 256 candidates.jsonl
    find snapshots -type f -name '*.json' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256   # snapshot set
+   shasum -a 256 <real tier-2 task file>   # D-20: the gen/tier2_tasks.py task set built from the frozen set
    ```
 
 3. Record in `ladder-study/STUDY.lock` (Task 0.4 creates it; add the block if absent):
@@ -196,12 +197,16 @@ exact map (with explanations) at the review's cycle, for tier-2 replay.
    ```
    real_set_candidates_sha256: <hash of candidates.jsonl>
    real_set_snapshots_sha256: <hash of the snapshot set>
+   real_set_tier2_tasks_sha256: <hash of the real tier-2 task file>
    real_set_frozen: <YYYY-MM-DD>
    real_set_sessions: <n>  real_set_tier1_items: <n>  real_set_positive_share: <x>
    real_set_stop_criterion: met | not met (6-week cap)
    ```
 
-   and commit `STUDY.lock` alone, so the commit date is the freeze date.
+   and commit `STUDY.lock` alone, so the commit date is the freeze date. The tier-2 task
+   line (D-20) pins the real Explain questions, whose question, truth and gate requirements
+   are computed from the snapshots; scoring them against it is a later harness change
+   (P-07, see `eval/README.md`, *Explain refused until a pin*).
 4. Record the freeze in the study's private log (hashes, counts, Stop Criterion), and
    commit `sessions.json` (the sessions as run) with the frozen set: until then it is
    generated, not committed.
