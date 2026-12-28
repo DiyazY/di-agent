@@ -3,7 +3,8 @@
     .venv-mlx/bin/python train/mlx_sft.py --config <config.json> --out <run dir> [--run-id ID]
 
 The same config as ``sft.py`` (``config.load_config``: technique ``sft``, tier 1; tier 2
-refused by ``sft.build`` as ``sft.py`` refuses it, D-19), the same conversations
+refused here -- ``MLX_TIER2_REFUSAL``: this is a smoke path, and tier-2 SFT on the D-19(i)
+gold trajectories runs on the torch path, ``sft.py``), the same conversations
 (``sft.build``), the same encoding (``loop.encode``: the tokenizer's chat template,
 thinking off, labels on assistant tokens only), the same seeded batch order
 (``loop.batch_order``), the same budget (``GpuBudget.from_config`` / ``run_steps``, the
@@ -67,6 +68,8 @@ ADAPTER_WEIGHTS = "adapters.safetensors"
 ADAPTER_CONFIG = "adapter_config.json"
 LORA_TARGETS = "all-linear (every nn.Linear in model.layers; lm_head and embeddings excluded)"
 # torch.optim.AdamW's defaults, set explicitly: MLX's AdamW defaults to bias_correction=False.
+MLX_TIER2_REFUSAL = ("the MLX path trains tier 1 only (a smoke path, not a Stage-1 arm): tier-2 SFT on the D-19(i) "
+                     "gold trajectories needs the pinned labelgen and runs on the torch path, train/sft.py")
 ADAMW = {"betas": [0.9, 0.999], "eps": 1e-8, "weight_decay": 0.01, "bias_correction": True}
 
 
@@ -368,7 +371,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversat
     if cfg.technique != "sft":
         raise ValueError(f"the MLX path trains sft configs only, not {cfg.technique}")
     if cfg.tier != 1:
-        raise sft.GoldTrajectoryUnavailable(sft.TIER2_REFUSAL)
+        raise sft.GoldTrajectoryUnavailable(MLX_TIER2_REFUSAL)
     if cfg.n_gpus != 1:
         raise ValueError(f"n_gpus={cfg.n_gpus}: the MLX path trains on one device")
     if not data:
@@ -454,8 +457,10 @@ def main(argv=None, **inject) -> int:
     a = ap.parse_args(argv)
     cfg = load_config(a.config)
     refuse_device(cfg)
+    if cfg.tier != 1:  # before any model work
+        raise sft.GoldTrajectoryUnavailable(MLX_TIER2_REFUSAL)
     hashes: dict = {}
-    data = sft.build(cfg, hashes)  # refuses another technique and tier 2 (D-19), before any model work
+    data = sft.build(cfg, hashes)  # refuses another technique, before any model work
     t0 = time.monotonic()
     res = run(cfg, a.out, data, run_id=a.run_id, prompt_text=sft.prompt_text(), read_hashes=hashes, **inject)
     print(f"{res.steps} steps, stopped by {res.stopped_by}; losses {[round(x, 4) for x in res.losses]}; "

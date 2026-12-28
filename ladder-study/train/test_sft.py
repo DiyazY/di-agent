@@ -1,4 +1,5 @@
-"""SFT (Task 1.5): gold letters, prompts equal to evaluation, refusals, a 5-step run.
+"""SFT (Task 1.5), tier 1: gold letters, prompts equal to evaluation, refusals, a 5-step run.
+Tier 2 (D-19(i) gold trajectories) is tested in ``test_gold.py``.
 
 Records are hand-made fixtures with the tier-1 record's fields (gen/split.py); no
 dataset file is read.
@@ -111,13 +112,13 @@ class TestGold(Fixture):
         with self.assertRaises(ValueError):  # both orders causal: no single orientation
             sft.tier1_conversations([t1(9, "causal", "causal", True)])
 
-    def test_tier2_is_refused_no_gold_trajectory(self):
+    def test_tier2_needs_the_gate_for_its_gold_trajectories(self):
         cfg = C.make_config(self.raw(tier=2, train_data=[self.t2_path]))
         with self.assertRaises(sft.GoldTrajectoryUnavailable) as cm:
-            sft.build(cfg)
-        msg = str(cm.exception)  # the plan derives them from snapshots; the policy is the open decision
-        self.assertIn("derived from snapshots", msg)
-        self.assertIn("D-19", msg)
+            sft.build(cfg)  # D-19(i) trajectories are built and verified with the pinned labelgen (test_gold.py)
+        msg = str(cm.exception)
+        self.assertIn("D-19(i)", msg)
+        self.assertIn("--labelgen", msg)
         self.assertNotIn("teacher", msg)
 
     def test_val_path_refused_before_model_work(self):

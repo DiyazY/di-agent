@@ -465,6 +465,30 @@ class Episode:
         return json.dumps(list(self.messages), ensure_ascii=False)
 
 
+def drive_episode(prompt: Tier2Prompt, labelgen: str, chat) -> tuple[dict, list]:
+    """(``tier2_llm.run_episode``'s result, the transcript) of one episode: di-agent's tool
+    loop driven by ``chat(messages, tools)`` against one ``labelgen tools -snapshot ...
+    -registry ... -transcript ...`` process, whose answer line is each tool message byte for
+    byte. A tool server that exits non-zero fails the episode (``ToolServerError``). Shared
+    by ``run_tier2`` (a sampled policy) and ``train/gold.py`` (the D-19(i) gold template)."""
+    with tempfile.TemporaryDirectory(prefix="rollout-") as td:
+        tr_path = os.path.join(td, "episode.jsonl")
+        server = T2.ToolServer(labelgen, prompt.snapshot, prompt.registry, tr_path)
+        try:
+            ep = T2.run_episode(prompt.system, prompt.user, list(prompt.tools), server.call, chat, prompt.max_calls)
+        finally:
+            server.close()
+            rc = server.p.wait(timeout=10)
+            err = server.p.stderr.read()[:300] if rc else ""
+            for pipe in (server.p.stdout, server.p.stderr):
+                pipe.close()
+        if rc != 0:
+            # an infrastructure fault, not model behaviour: the episode is not scored
+            raise ToolServerError(f"{prompt.item_id}: labelgen tools exited {rc}: {err}")
+        transcript = common.read_jsonl(tr_path, check=False) if os.path.exists(tr_path) else []
+    return ep, transcript
+
+
 def run_tier2(policy, tokenizer, prompt: Tier2Prompt, labelgen: str, seed: int) -> Episode:
     turns: list[Turn] = []
     state: dict = {}
@@ -481,21 +505,7 @@ def run_tier2(policy, tokenizer, prompt: Tier2Prompt, labelgen: str, seed: int) 
             msg["tool_calls"] = calls
         return {"choices": [{"message": msg}], "usage": {}}
 
-    with tempfile.TemporaryDirectory(prefix="rollout-") as td:
-        tr_path = os.path.join(td, "episode.jsonl")
-        server = T2.ToolServer(labelgen, prompt.snapshot, prompt.registry, tr_path)
-        try:
-            ep = T2.run_episode(prompt.system, prompt.user, list(prompt.tools), server.call, chat, prompt.max_calls)
-        finally:
-            server.close()
-            rc = server.p.wait(timeout=10)
-            err = server.p.stderr.read()[:300] if rc else ""
-            for pipe in (server.p.stdout, server.p.stderr):
-                pipe.close()
-        if rc != 0:
-            # an infrastructure fault, not model behaviour: the episode is not scored
-            raise ToolServerError(f"{prompt.item_id}: labelgen tools exited {rc}: {err}")
-        transcript = common.read_jsonl(tr_path, check=False) if os.path.exists(tr_path) else []
+    ep, transcript = drive_episode(prompt, labelgen, chat)
     msgs = json.loads(json.dumps(state["msgs"][2:]))
     if ep.get("error") != BUDGET_ERROR:  # the final turn (an answer, or an empty one) is not in the loop's list
         msgs.append({"role": "assistant", "content": state["content"]})

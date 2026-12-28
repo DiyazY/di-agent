@@ -168,7 +168,7 @@ class Tier2Fixture(unittest.TestCase):
         return tiny(self.texts())  # the same random base and tokenizer every call
 
     def sft_run(self, gpu_hours=0.25, real_adapter=True, device=None, **kw):
-        """A finished tier-2 SFT run (tier-2 SFT is not built, D-19): a real LoRA adapter on the tiny
+        """A fabricated finished tier-2 SFT run (fast; sft.py's tier-2 run is tested in test_gold.py): a real LoRA adapter on the tiny
         base with random lora_B (so the SFT policy is not the base), and its manifest. ``device``
         (a resolved device) adds the manifest's ``device`` record; without it the manifest is
         one written before the key existed."""
