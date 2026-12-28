@@ -204,12 +204,19 @@ exact map (with explanations) at the review's cycle, for tier-2 replay.
    `realset/tier2_real.py` writes **one** file: a review task per tier-1 item of
    `candidates.jsonl` (`id = <frozen id>/review`, `gen/tier2_tasks.review_task` of it) and the
    Explain questions of every review moment that holds one (`<snapshot_id>/explain/<template>`,
-   `gen/tier2_tasks.explain_tasks`, pick seed 0). Tier-0-settled records get no task; there is no
+   `gen/tier2_tasks.explain_tasks`, pick seed 0). Tier-0-settled records get no task. Tier-1 items
+   without a snapshot (`snapshot_id` empty: export-live's reviews outside a capture cycle and
+   cycles whose snapshot was not written) get no task either, review or Explain, since a tier-2
+   task runs its tools on the snapshot; they stay tier-1 items, counted as
+   `tier1_without_snapshot` in the report. There is no
    split, cap, ratio or answer-balance dropping (the balance table is reported, not enforced);
    the module docstring lists every selection rule. Same inputs give a byte-identical file. It
    refuses an input not named `candidates.jsonl`, a candidates file, snapshot directory or output
    without a path component starting with `real`, a record that is not real, an unlabelled
-   record, an output inside the input directory and an existing output. Next to the file it
+   record, a non-boolean `tier0.settled` or `undirected`, a symbolic-link snapshot directory or
+   snapshot (the `find -type f` hash above would not cover it), a snapshot whose `scenario` or
+   `cycle` is not its records', inputs that change during the build, an output inside the input
+   directory and an existing output. Next to the file it
    writes `real-tier2.jsonl.report.json` (also printed): `command` (the exact command, to record
    below), `candidates_sha256` and `snapshots_sha256` (which must equal the two hashes above),
    `tier2_tasks_sha256` (equal to the `shasum` line), the builder's source hashes and the counts.

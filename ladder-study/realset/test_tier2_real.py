@@ -269,6 +269,93 @@ class TestTier2Real(unittest.TestCase):
         self.refused("--candidates", self.cand, "--out", os.path.join(self.root, "real-x.jsonl"),
                      match="does not exist")
 
+    # --- round 2 ----------------------------------------------------------------------
+
+    def out(self, name="real-x.jsonl") -> str:
+        return os.path.join(self.root, name)
+
+    def test_records_without_snapshot_get_no_task(self):
+        tier1 = [r for r in self.records if not r["tier0"]["settled"]]
+        a, b = tier1[0], tier1[1]
+        recs = []
+        for r in self.records:
+            r = dict(r)
+            if r["id"] == a["id"]:
+                r["snapshot_id"] = ""
+            elif r["id"] == b["id"]:
+                r.pop("snapshot_id")
+            recs.append(r)
+        write_jsonl(self.cand, recs)
+        out = self.build_file()
+        tasks = _read(out)
+        ids = {t["id"] for t in tasks}
+        for r in (a, b):
+            self.assertNotIn(r["id"] + "/review", ids)
+            self.assertFalse([t for t in tasks if t.get("anchor_id") == r["id"]])
+        with open(R.report_path(out), encoding="utf-8") as f:
+            rep = json.load(f)
+        self.assertEqual(rep["tier1_without_snapshot"], 2)
+        self.assertEqual(rep["review"], rep["tier1_items"] - 2)
+
+    def shell_hash(self, cwd: str, name: str) -> str:
+        res = subprocess.run(f"find {name} -type f -name '*.json' | LC_ALL=C sort | xargs shasum -a 256 "
+                             "| shasum -a 256", shell=True, cwd=cwd, capture_output=True, text=True, check=True)
+        return res.stdout.split()[0]
+
+    def test_snapshot_hash_matches_find_with_symlinks(self):
+        outside = os.path.join(self.root, "outside.json")
+        with open(outside, "w") as f:
+            f.write("{}")
+        os.symlink(outside, os.path.join(self.snaps, "s99-link.t000001.json"))
+        parent = os.path.dirname(self.snaps)
+        self.assertEqual(R.snapshot_set_sha256(self.snaps), self.shell_hash(parent, "snapshots"))
+        # a symlinked snapshot directory: find (no -L) does not enter it
+        os.symlink(self.snaps, os.path.join(parent, "snaplink"))
+        self.assertEqual(R.snapshot_set_sha256(os.path.join(parent, "snaplink")), self.shell_hash(parent, "snaplink"))
+        # and the builder refuses both, so everything it reads is in the hash
+        self.refused("--candidates", self.cand, "--snapshots", os.path.join(parent, "snaplink"), "--out", self.out(),
+                     match="symbolic link")
+        os.remove(os.path.join(self.snaps, "s99-link.t000001.json"))
+        sid = next(r for r in self.records if not r["tier0"]["settled"])["snapshot_id"]
+        path = os.path.join(self.snaps, sid + ".json")
+        os.rename(path, outside)
+        os.symlink(outside, path)
+        self.refused("--candidates", self.cand, "--out", self.out(), match="symbolic link")
+
+    def test_refuses_non_bool_tier0_and_undirected(self):
+        for i, change in enumerate(({"tier0": {"settled": "false"}}, {"tier0": "open"}, {"undirected": "true"})):
+            recs = [dict(r) for r in self.records]
+            recs[0].update(change)
+            write_jsonl(self.cand, recs)
+            with self.subTest(change=change):
+                self.refused("--candidates", self.cand, "--out", self.out(f"real-x{i}.jsonl"), match="must be")
+
+    def test_refuses_snapshot_of_another_moment(self):
+        sid = next(r for r in self.records if not r["tier0"]["settled"])["snapshot_id"]
+        path = os.path.join(self.snaps, sid + ".json")
+        with open(path, encoding="utf-8") as f:
+            snap = json.load(f)
+        for bad in (dict(snap, scenario="s98-other"), dict(snap, cycle=snap["cycle"] + 1),
+                    {k: v for k, v in snap.items() if k != "cycle"}):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(bad, f)
+            self.refused("--candidates", self.cand, "--out", self.out(), match="of its records' moment")
+
+    def test_refuses_snapshots_changed_during_build(self):
+        sid = next(r for r in self.records if not r["tier0"]["settled"])["snapshot_id"]
+        path = os.path.join(self.snaps, sid + ".json")
+        orig = R.build
+
+        def build_then_edit(records, snapshots):
+            res = orig(records, snapshots)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n")
+            return res
+
+        with mock.patch.object(R, "build", side_effect=build_then_edit):
+            self.refused("--candidates", self.cand, "--out", self.out(), match="changed while it was read")
+        self.assertFalse(os.path.exists(self.out()))
+
 
 if __name__ == "__main__":
     unittest.main()

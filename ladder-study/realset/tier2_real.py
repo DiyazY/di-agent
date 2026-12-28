@@ -18,7 +18,7 @@ expects of it (``eval/harness.py`` ``_verify_derived_real_record``: equal to
 ``review_task`` of its frozen parent):
 
 * **review** -- one per tier-1 item of ``candidates.jsonl`` (a record tier 0 left open:
-  ``tier0.settled`` false), ``id = <frozen candidate id>/review``.
+  ``tier0.settled`` false) that has a snapshot, ``id = <frozen candidate id>/review``.
 * **explain** -- per review moment (``snapshot_id``) that holds a tier-1 item, the
   templates' questions (``gen/tier2_tasks.TEMPLATES``, at most one per template), anchored
   to the moment's first tier-1 item by id; ``id = <snapshot_id>/explain/<template>``. A
@@ -31,15 +31,21 @@ Selection rules -- everything else in the input becomes a task; nothing is sampl
 1. Tier-0-settled records get no task: they are not tier-1 items (``labels.summary``) and
    ``gen/tier2_tasks.py`` derives tier 2 from tier 1 only. They stay in
    ``candidates.jsonl`` for H5. Their count is reported.
-2. Every tier-1 item gets a review task. A record whose ``label`` (or, undirected,
+2. Tier-1 items without a snapshot (``snapshot_id`` empty or absent) get no task, review or
+   Explain: export-live writes them for reviews outside any capture cycle and for cycles
+   whose snapshot was not written (``LiveGaps.ReviewsOutsideCycles``,
+   ``MissingSnapshots``), and a tier-2 task needs the snapshot its tools run on. They stay
+   tier-1 items in ``candidates.jsonl``; their count is reported as
+   ``tier1_without_snapshot``.
+3. Every other tier-1 item gets a review task. A record whose ``label`` (or, undirected,
    ``label_reverse``) is not one of the table's labels (``labels.PRECEDENCE``: export-live's
    ``unassigned``, or ``unlabelled``) is refused, not skipped: ``labels.apply_labels`` never
    writes one, so its presence means the file is not the frozen export.
-3. Explain questions: every template that applies at a moment (a template returns nothing
+4. Explain questions: every template that applies at a moment (a template returns nothing
    when its question has no single answer there, ``gen/tier2_tasks.py``). The templates'
    own choices (which property, which relationship) are ``pick`` with ``SEED`` = 0,
    recorded in the report.
-4. No split (the real set is held out whole), no cap and no ratio, and no answer-balance
+5. No split (the real set is held out whole), no cap and no ratio, and no answer-balance
    dropping (D-20 pins one file of every real task; dropping would remove real items).
    The balance table (``answer_balance``) is reported, not enforced: a template whose
    majority answer exceeds ``MAX_MAJORITY`` is listed under ``majority_over_limit`` for
@@ -47,7 +53,12 @@ Selection rules -- everything else in the input becomes a task; nothing is sampl
 
 Guards: the candidates file must be named ``candidates.jsonl`` and look real (a path
 component starting with ``real``, ``harness.is_real_file``), the snapshot directory and
-the output must look real too, and every record must be real (``harness.is_real_record``);
+the output must look real too, and every record must be real (``harness.is_real_record``),
+with ``tier0`` an object whose ``settled`` is a boolean and ``undirected`` a boolean (as
+``harness._check_record``); a snapshot may not be a symbolic link (the README's ``find
+-type f`` does not hash one), and it must be of its records' moment (its ``scenario``
+and ``cycle`` equal theirs); the snapshot set and ``candidates.jsonl`` must hash the
+same before and after the build;
 the output may not be inside the candidates' or the snapshots' directory and may not
 exist, nor may its report. Same inputs give a byte-identical file: records sorted by
 (family, scenario, task, id), canonical JSON as ``gen/tier2_tasks.write``. Runs in the
@@ -101,17 +112,20 @@ def sha256_file(path: str) -> str:
 def snapshot_set_sha256(snapshots: str) -> str:
     """The README's snapshot-set hash, run from the snapshot directory's parent:
     ``find <name> -type f -name '*.json' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256``.
-    Each line is ``<sha256>  <name>/<relative path>``, sorted bytewise by path."""
-    root = _resolved(snapshots)
-    name = os.path.basename(root)
+    Each line is ``<sha256>  <name>/<relative path>``, sorted bytewise by path. As ``find``
+    (no ``-L``) does, symbolic links are neither listed nor followed, the starting point
+    included, and ``<name>`` is the directory's name as given, not as resolved."""
+    root = os.path.normpath(snapshots)
+    parent, name = os.path.dirname(root), os.path.basename(root)
     paths = []
-    for d, _, files in os.walk(root):
-        for f in files:
-            if f.endswith(".json") and os.path.isfile(os.path.join(d, f)):
-                rel = os.path.relpath(os.path.join(d, f), os.path.dirname(root))
-                paths.append(rel)
+    if not os.path.islink(root):
+        for d, _, files in os.walk(root):  # followlinks=False: a linked directory is not entered
+            for f in files:
+                full = os.path.join(d, f)
+                if f.endswith(".json") and os.path.isfile(full) and not os.path.islink(full):
+                    paths.append(os.path.join(name, os.path.relpath(full, root)))
     paths.sort(key=lambda p: p.encode("utf-8"))
-    lines = "".join(f"{sha256_file(os.path.join(os.path.dirname(root), p))}  {p}\n" for p in paths)
+    lines = "".join(f"{sha256_file(os.path.join(parent, p))}  {p}\n" for p in paths)
     return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
 
@@ -126,6 +140,9 @@ def check_paths(candidates: str, snapshots: str, out: str) -> None:
         raise RealTaskError(f"{candidates} does not exist")
     if not os.path.isdir(snapshots):
         raise RealTaskError(f"snapshot directory {snapshots} does not exist")
+    if os.path.islink(os.path.normpath(snapshots)):
+        raise RealTaskError(f"snapshot directory {snapshots} is a symbolic link; the README's snapshot-set hash "
+                            "(find without -L) would not cover it")
     for d in (os.path.dirname(_resolved(candidates)), snapshots):
         if _inside(out, d):
             raise RealTaskError(f"output {out} is inside the input directory {d}; write it elsewhere")
@@ -148,9 +165,14 @@ def read_candidates(path: str) -> list[dict]:
                 rec = json.loads(line)
             except json.JSONDecodeError as e:
                 raise RealTaskError(f"{path}:{n}: not JSON: {e}") from e
-            for k in ("id", "scenario", "family", "label", "from", "to", "tier0"):
+            for k in ("id", "scenario", "family", "label", "from", "to", "undirected", "tier0"):
                 if k not in rec:
                     raise RealTaskError(f"{path}:{n}: record lacks {k!r}")
+            tier0 = rec["tier0"]
+            if not isinstance(tier0, dict) or not isinstance(tier0.get("settled"), bool):
+                raise RealTaskError(f"{path}:{n}: {rec['id']}: tier0 must be an object with a boolean 'settled'")
+            if not isinstance(rec.get("undirected"), bool):
+                raise RealTaskError(f"{path}:{n}: {rec['id']}: undirected must be a boolean")
             if not is_real_record(rec):
                 raise RealTaskError(f"{path}:{n}: {rec['id']} is not a real-set record; the real tier-2 file is "
                                     "built from the real export alone")
@@ -162,6 +184,9 @@ def read_candidates(path: str) -> list[dict]:
 
 
 def load_snapshot(snapshots: str, sid: str) -> dict:
+    if os.path.islink(os.path.join(snapshots, sid + ".json")):
+        raise RealTaskError(f"snapshot {sid}.json is a symbolic link; the README's snapshot-set hash (find "
+                            "-type f) does not cover it")
     try:
         snap = T.load_snapshot(snapshots, sid)
     except T.TaskError as e:
@@ -173,20 +198,27 @@ def load_snapshot(snapshots: str, sid: str) -> dict:
 
 def build(records: list[dict], snapshots: str) -> tuple[list[dict], dict]:
     """Returns (tasks, counts). See the module docstring for the selection rules."""
-    settled = [r for r in records if r["tier0"].get("settled")]
-    tier1 = sorted((r for r in records if not r["tier0"].get("settled")), key=lambda r: r["id"])
-    tasks, by_snap = [], defaultdict(list)
+    settled = [r for r in records if r["tier0"]["settled"] is True]
+    tier1 = sorted((r for r in records if r["tier0"]["settled"] is False), key=lambda r: r["id"])
+    tasks, by_snap, no_snapshot = [], defaultdict(list), 0
     for rec in tier1:
         labels = [rec["label"]] + ([rec.get("label_reverse")] if rec.get("undirected") else [])
         if any(lab not in PRECEDENCE for lab in labels):
             raise RealTaskError(f"{rec['id']}: label {labels} is not the table's (labels.PRECEDENCE); the frozen "
                                 "export holds labelled records only")
         if not rec.get("snapshot_id"):
-            raise RealTaskError(f"{rec['id']}: no snapshot_id")
+            no_snapshot += 1  # rule 2: stays a tier-1 item, no tier-2 task
+            continue
         tasks.append(T.review_task(rec))
         by_snap[rec["snapshot_id"]].append(rec)
     for sid in sorted(by_snap):
-        tasks.extend(T.explain_tasks(load_snapshot(snapshots, sid), by_snap[sid][0], SEED, REAL_ANCHOR_FIELDS))
+        snap = load_snapshot(snapshots, sid)
+        for rec in by_snap[sid]:
+            for k in ("scenario", "cycle"):
+                if k not in snap or k not in rec or snap[k] != rec[k]:
+                    raise RealTaskError(f"snapshot {sid}: {k} {snap.get(k)!r} is not its record {rec['id']}'s "
+                                        f"{rec.get(k)!r}; a snapshot must be of its records' moment")
+        tasks.extend(T.explain_tasks(snap, by_snap[sid][0], SEED, REAL_ANCHOR_FIELDS))
     dup = [k for k, n in Counter(t["id"] for t in tasks).items() if n > 1]
     if dup:
         raise RealTaskError(f"duplicate task ids: {dup[:5]}")
@@ -194,6 +226,7 @@ def build(records: list[dict], snapshots: str) -> tuple[list[dict], dict]:
     table = T.answer_balance(tasks)
     counts = {
         "records": len(records), "tier0_settled_excluded": len(settled), "tier1_items": len(tier1),
+        "tier1_without_snapshot": no_snapshot,
         "review": sum(t["task"] == "review" for t in tasks), "explain": sum(t["task"] == "explain" for t in tasks),
         "review_moments": len(by_snap), "sessions": len({t["scenario"] for t in tasks}),
         "explain_templates": dict(sorted(Counter(t["template"] for t in tasks if t["task"] == "explain").items())),
@@ -226,10 +259,12 @@ def main(argv=None) -> int:
     snapshots = a.snapshots or os.path.join(os.path.dirname(a.candidates), "snapshots")
     try:
         check_paths(a.candidates, snapshots, a.out)
-        cand_sha = sha256_file(a.candidates)
+        cand_sha, snap_sha = sha256_file(a.candidates), snapshot_set_sha256(snapshots)
         tasks, counts = build(read_candidates(a.candidates), snapshots)
         if sha256_file(a.candidates) != cand_sha:
             raise RealTaskError(f"{a.candidates} changed while it was read")
+        if snapshot_set_sha256(snapshots) != snap_sha:
+            raise RealTaskError(f"the snapshot set {snapshots} changed while it was read")
     except RealTaskError as e:
         print(f"tier2_real: {e}", file=sys.stderr)
         return 2
@@ -242,7 +277,7 @@ def main(argv=None) -> int:
         f.write(body)
     rep = {
         "command": command_line(argv), "seed": SEED,
-        "candidates_sha256": cand_sha, "snapshots_sha256": snapshot_set_sha256(snapshots),
+        "candidates_sha256": cand_sha, "snapshots_sha256": snap_sha,
         "tier2_tasks_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
         "builder_sha256": {name: sha256_file(os.path.join(HERE, "..", d, name))
                            for d, name in (("realset", "tier2_real.py"), ("gen", "tier2_tasks.py"),
