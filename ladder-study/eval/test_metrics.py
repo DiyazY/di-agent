@@ -1068,7 +1068,8 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(t1["n_low_option_mass"], 1)
         self.assertEqual(t1["n_wrong_orientation"], 1)
         self.assertEqual(t1["accuracy"], 0.5)
-        p = [0.75, 0.125, 0.7 / 0.9, 2 / 3]
+        # s2/c4 is below MinOptionMass: scored at P(causal) = 0.5 (plan), its renormalised 2/3 kept as raw
+        p = [0.75, 0.125, 0.7 / 0.9, 0.5]
         self.assertAlmostEqual(t1["brier"], M.brier(p, [1, 0, 1, 0]))
         self.assertAlmostEqual(t1["ece_15_equal_mass"], M.ece(p, [1, 0, 1, 0]))
         self.assertEqual(g["m"]["cost"]["median_latency_ms"], 20)
@@ -1079,6 +1080,42 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         r3 = next(r for r in rows if r["item_id"] == "s2/c3")
         self.assertEqual((r3["scenario"], r3["scenario_seed"], r3["seed"]), ("s2", 1001, 1))
+        r4 = next(r for r in rows if r["item_id"] == "s2/c4")
+        self.assertEqual(r4["p_causal"], 0.5)
+        self.assertAlmostEqual(r4["p_causal_raw"], 2 / 3)
+        self.assertEqual(r3["p_causal"], r3["p_causal_raw"])
+
+    def test_invalid_item_scored_at_half(self):
+        """Plan: "An item below `MinOptionMass` gets P(causal) = 0.5" -- its Brier contribution is (0.5 - y)^2,
+        and an undefined P(causal) likewise; valid items keep their P(causal)."""
+        ds = {r["id"]: r for r in [rec("s/a", "causal"), rec("s/b", "spurious"), rec("s/c", "causal"),
+                                   rec("s/d", "spurious")]}
+        base = {"model_id": "m", "seed": 0}
+        preds = [dict(base, item_id="s/a", p_confirm=0.1, p_reject=0.8, p_defer=0.1, option_mass=0.3),  # low, y=1
+                 dict(base, item_id="s/b", p_confirm=0.9, p_reject=0.05, p_defer=0.05, option_mass=0.2),  # low, y=0
+                 dict(base, item_id="s/c", p_confirm=0.0, p_reject=0.0, p_defer=1.0, option_mass=0.9),  # undefined
+                 dict(base, item_id="s/d", p_confirm=0.2, p_reject=0.6, p_defer=0.2, option_mass=0.9)]  # valid
+        s, items = H.evaluate(ds, preds)
+        by = {r["item_id"]: r for r in items}
+        self.assertEqual((by["s/a"]["p_causal"], by["s/b"]["p_causal"], by["s/c"]["p_causal"]), (0.5, 0.5, 0.5))
+        self.assertAlmostEqual(by["s/a"]["p_causal_raw"], 0.1 / 0.9)
+        self.assertAlmostEqual(by["s/b"]["p_causal_raw"], 0.9 / 0.95)
+        self.assertEqual(by["s/d"]["p_causal"], 0.25)
+        t1 = s["groups"][0]["tier1"]
+        self.assertAlmostEqual(t1["brier"], ((0.5 - 1) ** 2 + (0.5 - 0) ** 2 + (0.5 - 1) ** 2 + 0.25 ** 2) / 4)
+        self.assertAlmostEqual(t1["ece_15_equal_mass"], M.ece([0.5, 0.5, 0.5, 0.25], [1, 0, 1, 0]))
+
+    def test_tier2_probabilities_scored_at_half_below_min_mass(self):
+        ds = {"s/a/review": rec("s/a/review", "causal", tier=2), "s/b/review": rec("s/b/review", "spurious", tier=2)}
+        base = {"model_id": "m", "seed": 0, "tier": 2, "answer": {"suggested_action": "reject"}}
+        preds = [dict(base, item_id="s/a/review", p_confirm=0.1, p_reject=0.8, p_defer=0.1, option_mass=0.3),
+                 dict(base, item_id="s/b/review", p_confirm=0.3, p_reject=0.6, p_defer=0.1, option_mass=0.9)]
+        always = lambda *a, **k: H.GateResult(True, [])  # noqa: E731
+        s, items = H.evaluate(ds, preds, gate=always, snapshots="/nonexistent", require_transcript=False)
+        by = {r["item_id"]: r for r in items}
+        self.assertEqual(by["s/a/review"]["p_causal"], 0.5)
+        self.assertAlmostEqual(by["s/a/review"]["p_causal_raw"], 0.1 / 0.9)
+        self.assertAlmostEqual(s["groups"][0]["tier2_review"]["brier"], ((0.5 - 1) ** 2 + (1 / 3) ** 2) / 2)
 
     def test_cli_records_input_identity(self):
         ds = self.write("data/tier1/val.jsonl", self.tier1_dataset())

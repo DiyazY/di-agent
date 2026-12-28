@@ -19,6 +19,15 @@ and items-out record schemas are in SCHEMA.md (labelgen's record is canonical:
 predictions join on the dataset ``id``); README.md gives the plan section each
 metric comes from.
 
+P(causal) rule (plan, *Primary metrics*): "An item below `MinOptionMass` gets P(causal) = 0.5". A scored
+row's ``p_causal`` -- what Brier, ECE and calibration use -- is 0.5 for an item whose option mass is below
+``MIN_OPTION_MASS`` or whose P(causal) is undefined (``scored_p_causal``); the renormalised value is kept as
+``p_causal_raw``.
+
+Calibrated records (``eval/calibrate.py``, field ``calibrated``) are scored as tier-1 records -- their P(causal)
+is the temperature-scaled one -- but refused as ladder records: rescaling the letters keeps P(causal) but changes
+di-agent's action (``metrics.choose``), so the ladder and H5 take raw verdicts only.
+
 Tier 2. A review task is scored from its gated answer: the answer's
 ``suggested_action`` and, for an undirected confirm, its ``from`` (the decision the
 gate checked), under the correct-outcome table -- a confirm is correct when the pair it
@@ -66,6 +75,9 @@ HELDOUT_FAMILIES = frozenset({"saturation", "twin"})
 # decision, not this harness's.
 TIER2_POOL_WEIGHTS = {"review": 0.5, "explain": 0.5}
 REVIEW_ACTIONS = (M.CONFIRM, M.REJECT, M.DEFER)
+# eval/calibrate.py marks every temperature-scaled record with this field; such a record is for the tier-1
+# P(causal) metrics only and is refused as a ladder record (score_item).
+CALIBRATED_MARKER = "calibrated"
 
 
 class HeldOutError(RuntimeError):
@@ -407,6 +419,14 @@ def _prob(pred: dict, undirected: bool) -> M.CausalProb:
         raise DataError(f"prediction {pred.get('item_id')} has neither p_causal nor p_confirm/p_reject/p_defer") from e
 
 
+def scored_p_causal(prob: M.CausalProb) -> float:
+    """The P(causal) an item is scored with (Brier, ECE, calibration): the plan's rule, "An item below
+    `MinOptionMass` gets P(causal) = 0.5" (*Primary metrics*). An item that is not ``prob.valid`` (option mass
+    below ``MIN_OPTION_MASS``, or P(causal) undefined) gets 0.5; the renormalised value is kept in the row as
+    ``p_causal_raw``. The forced choice is unaffected (such an item is wrong whatever it chose)."""
+    return prob.p_causal if prob.valid else 0.5
+
+
 def _labels(rec: dict) -> tuple[str, Optional[str], bool]:
     undirected = bool(rec["undirected"])
     label, rev = rec["label"], rec.get("label_reverse") if undirected else None
@@ -487,6 +507,10 @@ def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optio
     t0 = _tier0(rec)
 
     if "ladder_action" in pred:
+        if CALIBRATED_MARKER in pred:
+            raise DataError(f"{pred['item_id']}: a calibrated record (field {CALIBRATED_MARKER!r}, eval/calibrate.py) "
+                            "cannot be scored as a ladder record: temperature scaling keeps P(causal) but changes "
+                            "di-agent's action (metrics.choose), so the ladder and H5 take raw verdicts only")
         tier = int(pred.get("tier_reached", 0))
         action = pred["ladder_action"]
         if t0 is not None and (tier != 0 or action != t0):
@@ -518,8 +542,8 @@ def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optio
     prob = _prob(pred, undirected)
     orientation = pred.get("orientation")
     fc = M.forced_choice(prob, label, rev, undirected, orientation, from_id, to_id)
-    row.update(p_causal=prob.p_causal, option_mass=prob.option_mass, decision_share=prob.decision_share,
-               low_mass=prob.low_mass, defined=prob.defined, confirm=fc.confirm, end=fc.end,
+    row.update(p_causal=scored_p_causal(prob), p_causal_raw=prob.p_causal, option_mass=prob.option_mass,
+               decision_share=prob.decision_share, low_mass=prob.low_mass, defined=prob.defined, confirm=fc.confirm, end=fc.end,
                correct=fc.correct, y_true=fc.y_true, y_pred=fc.y_pred,
                wrong_orientation=bool(prob.valid and fc.confirm and undirected and not fc.correct and fc.y_true == 1),
                no_orientation=bool(prob.valid and fc.confirm and undirected and not orientation),
@@ -556,8 +580,8 @@ def _score_tier2_review(pred, rec, row, gate, snapshots, require_transcript, red
                gate_passed=g.passed, grounded_correct=M.grounded_correct(g.passed, correct))
     if any(k in pred for k in ("p_causal", "p_confirm")):
         prob = _prob(pred, undirected)
-        row.update(p_causal=prob.p_causal, option_mass=prob.option_mass, low_mass=prob.low_mass,
-                   defined=prob.defined)
+        row.update(p_causal=scored_p_causal(prob), p_causal_raw=prob.p_causal, option_mass=prob.option_mass,
+                   low_mass=prob.low_mass, defined=prob.defined)
     return row
 
 

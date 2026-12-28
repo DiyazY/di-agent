@@ -48,6 +48,22 @@ def harness(dataset, preds, out, items, extra):
         return json.load(f)
 
 
+def p_raw(r):
+    """The P(causal) the frozen pilot figures were computed with. They were scored before eval 5337cd3, when the
+    harness row's ``p_causal`` was the renormalised value even below MinOptionMass; since then the row's
+    ``p_causal`` follows the plan's rule (0.5 below MinOptionMass or undefined) and the renormalised value is
+    ``p_causal_raw``. The pilot report reads the pre-rule value so it reproduces the frozen pilot numbers (the
+    pre-registration quotes them); an items file written before 5337cd3 has only ``p_causal``, which is that value."""
+    return r["p_causal_raw"] if "p_causal_raw" in r else r["p_causal"]
+
+
+def tier1_calibration(rows):
+    """ECE and Brier of a group's tier-1 rows on the pre-rule P(causal) (``p_raw``): the pre-5337cd3 harness
+    summary's ``ece_15_equal_mass`` and ``brier``, bit for bit (same rows, same order)."""
+    p, y = [p_raw(r) for r in rows], [r["y_true"] for r in rows]
+    return {"ece": M.ece(p, y), "brier": M.brier(p, y)}
+
+
 def f1_of(arr):
     return M.macro_f1(arr[:, 0].tolist(), arr[:, 1].tolist())
 
@@ -71,8 +87,8 @@ def paired_delta(rows_a, rows_b):
     b = np.array([[q["y_true"], q["y_pred"]] for _, q in common_rows])
     d = S.HierarchicalDesign([0] * len(common_rows), [r["scenario"] for r, _ in common_rows])
     res = S.paired_bootstrap(f1_of, a, b, n_resamples=N_BOOT, design=d, max_nan_fraction=0.05)
-    pa = np.array([[r["p_causal"], r["y_true"]] for r, _ in common_rows])
-    pb = np.array([[q["p_causal"], q["y_true"]] for _, q in common_rows])
+    pa = np.array([[p_raw(r), r["y_true"]] for r, _ in common_rows])
+    pb = np.array([[p_raw(q), q["y_true"]] for _, q in common_rows])
     e = S.paired_bootstrap(ece_of, pa, pb, n_resamples=N_BOOT, design=d)
     return {"n": len(common_rows), "delta": res.observed, "ci_low": res.ci_low, "ci_high": res.ci_high,
             "delta_ece": e.observed, "ece_ci_low": e.ci_low, "ece_ci_high": e.ci_high}
@@ -101,6 +117,8 @@ def split_half_tau(all_rows: dict, n_splits: int = 200, seed: int = 0) -> dict:
 
 def ladder_tier1(pred, rec):
     """What di-agent's reviewer does with this tier-1 verdict alone (level full)."""
+    if "calibrated" in pred:  # eval/calibrate.py output: P(causal) metrics only, never the ladder
+        raise ValueError(f"{pred.get('item_id')}: a calibrated record cannot feed the ladder (metrics.choose)")
     if "p_confirm" in pred:
         acts = {"confirm": pred["p_confirm"], "reject": pred["p_reject"], "defer": pred["p_defer"]}
         mass = pred.get("option_mass") or 0.0
@@ -181,7 +199,7 @@ def per_stratum(rows):
         out[s] = {"n": len(rs), "n_pos": sum(y),
                   "macro_f1": None if len(set(y)) < 2 else M.macro_f1(y, [r["y_pred"] for r in rs]),
                   "accuracy": float(np.mean([r["correct"] for r in rs])),
-                  "ece": M.ece([r["p_causal"] for r in rs], y)}
+                  "ece": M.ece([p_raw(r) for r in rs], y)}
     return out
 
 
@@ -230,11 +248,12 @@ def main(argv=None) -> int:
             g = groups[key]
             t1 = g["tier1"]
             f1, lo, hi = boot_f1(rows)
-            parr = np.array([[r["p_causal"], r["y_true"]] for r in rows])
+            parr = np.array([[p_raw(r), r["y_true"]] for r in rows])
+            cal = tier1_calibration(rows)  # pre-rule values, not the summary's (see p_raw)
             eb = S.bootstrap(lambda idx: ece_of(parr[idx]),
                              S.HierarchicalDesign([0] * len(rows), [r["scenario"] for r in rows]), n_resamples=N_BOOT)
             m = {"file": name, "n": t1["n"], "n_positive": t1["n_positive"], "macro_f1": t1["macro_f1"],
-                 "macro_f1_ci": [lo, hi], "ece": t1["ece_15_equal_mass"], "ece_ci": [eb.ci_low, eb.ci_high], "brier": t1["brier"],
+                 "macro_f1_ci": [lo, hi], "ece": cal["ece"], "ece_ci": [eb.ci_low, eb.ci_high], "brier": cal["brier"],
                  "accuracy": t1["accuracy"], "mean_option_mass": t1["mean_option_mass"],
                  "n_low_option_mass": t1["n_low_option_mass"], "n_undefined": t1["n_undefined"],
                  "n_wrong_orientation": t1["n_wrong_orientation"],
@@ -282,6 +301,11 @@ def main(argv=None) -> int:
         preds = read_jsonl(f, check=False)
         g = summ["groups"][0]
         m = {k: g.get(k) for k in ("tier2_review", "tier2_explain")}
+        if m.get("tier2_review") and "brier" in m["tier2_review"]:  # pre-rule value, as for tier 1 (see p_raw)
+            t2rows = [r for r in read_jsonl(os.path.join(sc, name + ".items.jsonl"), check=False)
+                      if r.get("kind") == "tier2" and "p_causal" in r]
+            m["tier2_review"] = dict(m["tier2_review"],
+                                     brier=M.brier([p_raw(r) for r in t2rows], [r["y_true"] for r in t2rows]))
         m["cost"] = {
             "n": len(preds),
             "median_wall_s": statistics.median(p["latency_ms"] / 1000 for p in preds),
