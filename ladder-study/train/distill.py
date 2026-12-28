@@ -5,7 +5,15 @@
 
 The config names ``distill_variant`` (``answer`` | ``reasoning``) and ``teacher_traces``.
 Pre-registered rejection rule (plan Task 1.6): a trace is kept only when its gate
-passed and its decision is correct. Before that, the whole file is refused when any
+passed and its decision is correct. Tier 1 has no labelgen gate; decision D-18
+(2026-12-28) reads the gate step there as "a parseable decision letter" ("tier 1 uses
+the frozen +1/−1/−0.3 reward with the gate step read as 'a parseable decision letter'
+(unparseable → −1) [...] Same reading for tier-1 DPO pairs (Task 1.7) and tier-1
+distillation rejection (Task 1.6)."), so a tier-1 trace is kept only when its letter is
+readable and correct (``readable_letter``: the ``answer`` arm by ``strict_letter``, the
+evaluation decider's reading; the ``reasoning`` arm, whose completion is the whole
+answer text, by ``tier1_llm.parse_letter``, the reader its correctness cross-check
+uses). Unreadable is counted before wrong, as tier 2 counts a gate failure first. Before that, the whole file is refused when any
 trace names an item that is not in the config's training files, comes from a teacher
 other than STUDY.lock's ``teacher_version_id``, is of another tier than the config, has
 an unknown or missing field, or repeats an (item, question, variant).
@@ -30,7 +38,8 @@ Teacher-traces JSONL, one trace per line, exactly these keys:
                      their names must be the item's registry's as STUDY.lock pins them, and
                      every trace of one item must offer identical schemas
 ``gate_passed``      tier 2: the gate's verdict on the answer (bool); tier 1: null -- tier 1
-                     has no gate, so its rejection rests on ``decision_correct`` alone
+                     has no labelgen gate; its gate step is a readable letter (D-18), read
+                     from ``completion``
 ``decision_correct`` bool, scored by the harness against the record
 ``teacher_version_id`` the teacher's version id (must equal STUDY.lock's)
 ==================== =========================================================================
@@ -43,9 +52,11 @@ with ``--explain-prompt`` + the value addendum, user = the question). Reasoning 
 only in ``reasoning`` fields; a ``<think>`` tag in any content is refused.
 
 * ``answer``, tier 1: the target is exactly the decision letter as the evaluation
-  decider reads it (``strict_letter``: the completion's first word through
-  ``tier1_llm.letter_probs``); a kept trace whose letter cannot be read that way is
-  dropped and counted as ``unreadable``, never guessed. Thinking off.
+  decider reads it, as closely as a text-only trace allows (``strict_letter``: the
+  completion's first word through ``tier1_llm.letter_probs``, none when the completion
+  starts with whitespace; the decider reads the first generated token, which a trace
+  does not carry); a trace whose letter cannot be read that way fails D-18's
+  gate step and is dropped and counted as ``unreadable``, never guessed. Thinking off.
 * ``answer``, tier 2: every reasoning field is dropped, thinking off; the assistant
   contents (tool calls and the cited JSON answer the gate checked) stay as the teacher
   wrote them. Free-text reasoning inside the answer's own fields (``analysis``) is part
@@ -157,17 +168,37 @@ def n_options(question: str) -> int:
     return len(P.ACTION_OPTIONS) if question == "action" else 3
 
 
-def strict_letter(completion: str, n_opts: int) -> str | None:
-    """The decision letter as the evaluation decider reads it, or None. The decider
-    reads the first answer token (``tier1_llm.letter_probs``: trimmed of " ).:\n\t",
-    upper-cased, a single option letter); here the first whitespace-delimited word of
-    the completion goes through that same function. No search further into the text:
-    "the answer is A" has no strict letter."""
-    words = completion.split()
-    if not words:
-        return None
-    raw, mass = letter_probs([{"token": words[0], "logprob": 0.0}], n_opts)
+def token_letter(token: str, n_opts: int) -> str | None:
+    """The decision letter the evaluation decider reads from one generated token's text,
+    or None: exactly ``tier1_llm.letter_probs`` on that token (trimmed of " ).:\n\t",
+    upper-cased, a single option letter). Where the generated tokens exist (GRPO, the
+    preference sampler) this is the reading: the first generated token's decoded text."""
+    raw, mass = letter_probs([{"token": token, "logprob": 0.0}], n_opts)
     return P.LETTERS[raw.index(max(raw))] if mass > 0 else None
+
+
+def strict_letter(completion: str, n_opts: int) -> str | None:
+    """The decision letter of a text-only completion (teacher traces), or None: the
+    closest reading of the decider's available without the generated tokens. The decider
+    reads the first generated token (``token_letter``); here the completion's first
+    whitespace-delimited word goes through that same function, and a completion that
+    starts with whitespace has no letter (its first token would be the whitespace, which
+    ``letter_probs`` trims to nothing). No search further into the text: "the answer is
+    A" has no strict letter. It can still differ from the token reading where a word is
+    several tokens ("A," is one word, two tokens "A" ","), so token-bearing sources use
+    ``token_letter``."""
+    if not completion or completion[0].isspace():
+        return None
+    return token_letter(completion.split()[0], n_opts)
+
+
+def readable_letter(t: dict) -> str | None:
+    """D-18's tier-1 gate step: the trace's decision letter as its arm is read (module
+    docstring), or None."""
+    n_opts = n_options(t["question"])
+    if t["variant"] == "answer":
+        return strict_letter(t["completion"], n_opts)
+    return parse_letter(t["completion"], n_opts)
 
 
 def check_trace(t: dict, tier: int, where: str) -> None:
@@ -296,11 +327,10 @@ def select(traces: list[dict], records: dict[str, dict], cfg: TrainConfig, lock_
             rep["other_variant"] += 1
         elif cfg.tier == 2 and not t["gate_passed"]:
             rep["gate_failed"] += 1
+        elif cfg.tier == 1 and readable_letter(t) is None:
+            rep["unreadable"] += 1  # D-18: the tier-1 gate step; the answer target is never guessed from prose
         elif not t["decision_correct"]:
             rep["wrong"] += 1
-        elif cfg.tier == 1 and cfg.distill_variant == "answer" and not strict_letter(t["completion"],
-                                                                                    n_options(t["question"])):
-            rep["unreadable"] += 1  # the answer target is the letter alone; never guessed from prose
         else:
             kept.append(t)
     rep["kept"] = len(kept)

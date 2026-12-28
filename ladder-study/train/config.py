@@ -21,7 +21,9 @@ plan does not fix); other techniques may not name either. A GRPO config may set
 ``grpo_group_size`` (G completions per prompt), ``grpo_temperature`` (sampling
 temperature), ``grpo_kl_coef`` (the KL coefficient to the frozen SFT reference) and
 ``max_new_tokens`` (per generated turn); their defaults (``GRPO_DEFAULTS``) are choices the
-plan does not fix, and other techniques may not name them. ``sample.py`` reads a DPO
+plan does not fix, and other techniques may not name them. At tier 1 ``max_new_tokens``
+defaults to, and may not exceed, ``TIER1_MAX_NEW_TOKENS`` (16: the decider reads one
+letter, as the tier-1 rollouts of ``train/sample.py`` are capped). ``sample.py`` reads a DPO
 config whose ``preference_samples`` names the file it is about to write
 (``load_config(..., sampling=True)``: same path rules, but the file must not exist yet).
 Every config may set ``device`` (``DEVICES``: ``auto`` by default = CUDA if available, else
@@ -60,6 +62,7 @@ DPO_BETA_DEFAULT = 0.1  # not fixed by the plan: the common default of the DPO p
 # G = 8 completions per prompt (a common GRPO group size), temperature 1.0 (the policy's own
 # distribution), KL coefficient 0.04 (DeepSeekMath's GRPO), at most 1024 new tokens per turn.
 GRPO_DEFAULTS = {"grpo_group_size": 8, "grpo_temperature": 1.0, "grpo_kl_coef": 0.04, "max_new_tokens": 1024}
+TIER1_MAX_NEW_TOKENS = 16  # the tier-1 decider reads one letter; the sampler's tier-1 cap (train/sample.py)
 TIERS = (1, 2)
 # The torch device a run trains on (``device`` config key). ``auto`` = CUDA when available,
 # else CPU -- never Apple ``mps``, which must be asked for, so the default reads as before.
@@ -339,11 +342,16 @@ def make_config(raw: dict, lock_path: str | os.PathLike = STUDY_LOCK, *, samplin
         raise ConfigError(f"the sampler draws a dpo config's preference samples, not a {raw['technique']} config's")
     grpo = {k: raw.get(k) for k in GRPO_DEFAULTS}
     if raw["technique"] == "grpo":
+        if raw["tier"] == 1 and grpo["max_new_tokens"] is None:
+            grpo["max_new_tokens"] = TIER1_MAX_NEW_TOKENS
         grpo = {k: GRPO_DEFAULTS[k] if v is None else v for k, v in grpo.items()}
         grpo["grpo_group_size"] = _int(grpo["grpo_group_size"], "grpo_group_size", 2)
         grpo["grpo_temperature"] = _pos(grpo["grpo_temperature"], "grpo_temperature")
         grpo["grpo_kl_coef"] = _pos(grpo["grpo_kl_coef"], "grpo_kl_coef", allow_zero=True)
         grpo["max_new_tokens"] = _int(grpo["max_new_tokens"], "max_new_tokens", 1)
+        if raw["tier"] == 1 and grpo["max_new_tokens"] > TIER1_MAX_NEW_TOKENS:
+            raise ConfigError(f"tier-1 max_new_tokens is at most {TIER1_MAX_NEW_TOKENS} (the decider reads one "
+                              f"letter), got {grpo['max_new_tokens']}")
     elif any(v is not None for v in grpo.values()):
         raise ConfigError(f"{sorted(GRPO_DEFAULTS)} belong to grpo configs, not {raw['technique']}")
     device = raw.get("device", "auto")
