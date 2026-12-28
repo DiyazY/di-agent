@@ -131,7 +131,7 @@ class TestTrajectory(Base):
         self.assertEqual(set(ans), {"answer", "value", "citations"})
         self.assertEqual(ans["value"], self.explain["explain_truth"])
         self.assertEqual(ans["citations"][0]["effective"], self.explain["explain_truth"])
-        self.assertTrue(gold.value_shown(msgs_tool(g)[0], self.explain["explain_truth"], 1e-3))
+        self.assertTrue(gold.truth_shown(self.explain, msgs_tool(g)[0]))
         g2, _ = self.check(tasks("property_value")[0], "explain")
         self.assertEqual([n for n, _ in g2.calls], ["get_state"])  # get_edges and get_peers show no property
 
@@ -142,8 +142,8 @@ class TestTrajectory(Base):
         self.assertEqual([n for n, _ in g.calls], ["get_property", "get_property", "get_candidates"])
         self.assertEqual(json.loads(g.calls[2][1])["property"], ends[0])  # the first end's candidates show it
         self.assertEqual(ans["value"], rec["explain_truth"])
-        self.assertTrue(gold.value_shown(msgs_tool(g)[2], rec["explain_truth"]))
-        self.assertFalse(any(gold.value_shown(t, rec["explain_truth"]) for t in msgs_tool(g)[:2]))
+        self.assertTrue(gold.truth_shown(rec, msgs_tool(g)[2]))
+        self.assertFalse(any(gold.truth_shown(rec, t) for t in msgs_tool(g)[:2]))
 
     def test_subject_count_reads_and_cites(self):
         for rec in tasks("subject_count"):
@@ -185,18 +185,39 @@ class TestRefusals(Base):
             e = self.assertRefused(nm, "answer_unreachable")
         self.assertIn("budget", str(e))
 
+    def test_only_the_truth_field_qualifies(self):
+        sc = tasks("subject_count")[0]
+        state = json.loads(tool_lines(self.bin, sc["snapshot_id"], [{"tool": "get_state", "args": "{}"}], "explain")[0])
+        other = state["counts"]["properties_total"]  # an unrelated count of the same response
+        self.assertNotEqual(other, state["counts"]["subjects"])
+        self.assertRefused(dict(sc, explain_truth=other), "answer_unreachable")  # never selected for that number
+        pv = tasks("property_value")[0]
+        self.assertRefused(dict(pv, template="no_such_template"), "answer_unreachable")  # no entry: no fallback
+
     def test_no_citable_element(self):
         with mock.patch.object(gold, "first_citable", lambda responses: None):
             self.assertRefused(tasks("subject_count")[0], "no_citable_element")
 
     def test_value_and_citable_readers(self):
-        r = json.dumps({"a": [{"n": 6, "f": 0.5, "b": True, "s": "x<->y"}]})
-        self.assertTrue(gold.value_shown(r, 6))
-        self.assertFalse(gold.value_shown(r, 6.0000001, 0.0))  # a float truth within its tolerance only
-        self.assertTrue(gold.value_shown(r, 0.5004, 1e-3))
-        self.assertFalse(gold.value_shown(r, 1))               # a boolean never counts as a number
-        self.assertTrue(gold.value_shown(r, "x<->y"))
-        self.assertFalse(gold.value_shown("not json", "x"))
+        sc = {"template": "subject_count", "explain_truth": 6, "explain_tolerance": 0}
+        state = {"counts": {"subjects": 5, "discovered": 6}, "properties": [{"id": "m", "value": 6}]}
+        self.assertFalse(gold.truth_shown(sc, json.dumps(state)))  # an equal number elsewhere does not count
+        state["counts"]["subjects"] = 6
+        self.assertTrue(gold.truth_shown(sc, json.dumps(state)))
+        self.assertFalse(gold.truth_shown(dict(sc, explain_truth=1), json.dumps({"counts": {"subjects": True}})))  # a boolean is no count
+        nm = {"template": "neighbour_max_r", "explain_truth": "a<->b"}
+        self.assertFalse(gold.truth_shown(nm, json.dumps({"property": "a<->b", "candidates": [{"candidate": "a->c"}]})))
+        self.assertTrue(gold.truth_shown(nm, json.dumps({"candidates": [{"candidate": "a->c"}, {"candidate": "a<->b"}]})))
+        pv = {"template": "property_value", "explain_truth": 0.5, "explain_tolerance": 1e-3,
+              "gate_require": [{"kind": "property", "id": "m"}]}
+        self.assertTrue(gold.truth_shown(pv, json.dumps([{"id": "n", "value": 0.2}, {"id": "m", "value": 0.5004}])))
+        self.assertFalse(gold.truth_shown(pv, json.dumps([{"id": "n", "value": 0.5}, {"id": "m", "value": 0.2}])))
+        rs = {"template": "relationship_sign", "explain_truth": "+",
+              "gate_require": [{"kind": "edge", "id": "P1", "from": "a", "to": "b"}]}
+        self.assertTrue(gold.truth_shown(rs, json.dumps([{"proposition_id": "P1", "from": "b", "to": "a", "direction": "+"}])))
+        self.assertFalse(gold.truth_shown(rs, json.dumps([{"proposition_id": "P1", "from": "a", "to": "c", "direction": "+"}])))
+        self.assertFalse(gold.truth_shown(dict(pv, template="no_such_template"), json.dumps([{"id": "m", "value": 0.5}])))
+        self.assertFalse(gold.truth_shown(pv, "not json"))
         resp = [json.dumps({"peers": [{"id": "p1", "trust": 0.5}]}),
                 json.dumps([{"from": "a", "to": "b", "proposition_id": "P1", "confidence": 0.2},
                             {"id": "m", "value": 0.3}])]

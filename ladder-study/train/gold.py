@@ -62,7 +62,7 @@ the gate. Responses are those of a separate probe session of the same server on 
 snapshot (the server answers each call from the snapshot alone), and the episode's own tool
 messages must equal them.
 
-**Template extension (``d19i-v2``)**, fixed with the template before any training, so that
+**Template extension (``d19i-v2``, strict truth fields ``d19i-v3``)**, fixed with the template before any training, so that
 the gold answer is grounded in what the episode read:
 
   (a) Explain: after the ``gate_require`` calls, if no selected call's response shows the
@@ -70,10 +70,22 @@ the gold answer is grounded in what the episode read:
       order whose response shows it is added. Arguments by the same schema rule, over the
       ``gate_require`` elements in order, deduplicated, and then ``{}`` for a tool with no
       required parameter (so a record with no element, ``subject_count``, still reaches the
-      parameter-free tools). A response shows the value when some leaf of its JSON equals it:
-      a string exactly; an integer truth an integer leaf exactly; any other number a number
-      within ``max(explain_tolerance, 1e-12)``; a boolean never. No such call, or one past the
-      budget: refused ``answer_unreachable``. (Review answers are decisions, not values.)
+      parameter-free tools). Strict (``d19i-v3``): a response shows the value only in the
+      field ``TRUTH_FIELDS`` names for the record's template --
+
+        property_value         ``value`` of the object naming the asked property
+        property_status        ``status`` of the object naming the asked property
+        relationship_sign      ``direction`` of the object naming the asked relationship
+        relationship_strength  ``effective`` of the object naming the asked relationship
+        subject_count          ``counts.subjects`` of a state response
+        neighbour_max_r        ``candidate`` of a row of a candidates response
+
+      (the asked element is the record's one ``gate_require`` element; a relationship's
+      object names its label and both ends) -- compared as a string exactly, an integer truth
+      an integer exactly, any other number within ``max(explain_tolerance, 1e-12)``, a
+      boolean never. An equal value in any other field does not count, and a template without
+      an entry is never shown (no any-leaf fallback). No such call, or one past the budget:
+      refused ``answer_unreachable``. (Review answers are decisions, not values.)
   (b) ``gate_require`` empty (``subject_count``): the answer cites the first element the
       selected calls' responses show, in call order, objects depth first in document order --
       a property (``id`` / ``property`` naming it and a numeric ``value``) or a relationship
@@ -119,14 +131,16 @@ from loop import Conversation  # noqa: E402
 D19I = ("tier-2 gold trajectories: a deterministic template per snapshot, fixed before any training — call the "
         "`labelgen tools` that return every `gate_require` element, then the final answer citing them with the "
         "gold decision.")
-TEMPLATE = "d19i-v2"
+TEMPLATE = "d19i-v3"
 RULE = ("per-element-first-shown: gate_require in order; an element an earlier selected call shows takes none; else "
         "the first tool in -schemas order, arguments by the schema rule (property param -> each property the element "
         "names; from/to params -> from, then to / the edge's ends, then reversed; no required param -> {}), whose "
         "response object names the element with a gate-accepted number; v2: (a) Explain, if no selected response "
         "shows explain_truth, add the first tool in -schemas order (same arguments over the gate_require elements, "
-        "then {} for a tool with no required param) whose response has a leaf equal to it, within the budget, else "
-        "answer_unreachable; (b) gate_require empty: cite the first property/edge with a gate-accepted number the "
+        "then {} for a tool with no required param) whose response shows it in the template's truth field (v3, TRUTH_FIELDS: property_value value / property_status "
+        "status of the asked property's object; relationship_sign direction / relationship_strength effective of the "
+        "asked relationship's object; subject_count counts.subjects of a state response; neighbour_max_r candidate of "
+        "a candidates row; no entry -> never), within the budget, else answer_unreachable; (b) gate_require empty: cite the first property/edge with a gate-accepted number the "
         "selected responses show, in call order, else no_citable_element")
 EDGE_NUMBERS = ("effective", "established", "ema_weight", "confidence", "n_observations")
 ID_KEYS = {"property": ("id", "property"), "edge": ("proposition_id", "label")}
@@ -213,17 +227,6 @@ def first_citable(responses) -> Optional[dict]:
     return None
 
 
-def _leaves(v):
-    if isinstance(v, dict):
-        for x in v.values():
-            yield from _leaves(x)
-    elif isinstance(v, list):
-        for x in v:
-            yield from _leaves(x)
-    else:
-        yield v
-
-
 def _leaf_equals(x, value, tol: float) -> bool:
     if isinstance(value, bool) or isinstance(x, bool):
         return False
@@ -236,14 +239,66 @@ def _leaf_equals(x, value, tol: float) -> bool:
     return False
 
 
-def value_shown(response: str, value, tol: float = 0.0) -> bool:
-    """Extension (a): whether some leaf of the response's JSON equals ``value`` (module
-    docstring: strings exactly, integers exactly, other numbers within ``tol``)."""
+def _element_field(field: str):
+    """The truth is ``field`` of an object naming the record's one ``gate_require`` element
+    (a property under ``id`` / ``property``; a relationship under ``proposition_id`` /
+    ``label`` with its ends in either order)."""
+    def read(v, rec):
+        req = rec.get("gate_require") or []
+        if len(req) != 1 or req[0].get("kind") not in ID_KEYS:
+            return
+        el = req[0]
+        for o in _objects(v):
+            if not _names(o, el["kind"], el["id"]):
+                continue
+            if el["kind"] == "edge" and {o.get("from"), o.get("to")} != {el["from"], el["to"]}:
+                continue
+            if field in o:
+                yield o[field]
+    return read
+
+
+def _state_subjects(v, rec):
+    if isinstance(v, dict) and isinstance(v.get("counts"), dict) and "subjects" in v["counts"]:
+        yield v["counts"]["subjects"]
+
+
+def _candidate_ids(v, rec):
+    if isinstance(v, dict) and isinstance(v.get("candidates"), list):
+        for row in v["candidates"]:
+            if isinstance(row, dict) and "candidate" in row:
+                yield row["candidate"]
+
+
+# Extension (a), strict: per Explain template, the response field that carries its truth
+# (eval/SCHEMA.md "Truth from"). A template without an entry never qualifies a call.
+TRUTH_FIELDS = {
+    "property_value": ("`value` of the object naming the asked property", _element_field("value")),
+    "property_status": ("`status` of the object naming the asked property", _element_field("status")),
+    "relationship_sign": ("`direction` of the object naming the asked relationship (label and ends)",
+                          _element_field("direction")),
+    "relationship_strength": ("`effective` of the object naming the asked relationship (label and ends)",
+                              _element_field("effective")),
+    "subject_count": ("`counts.subjects` of a state response (top-level `counts` object)", _state_subjects),
+    "neighbour_max_r": ("`candidate` of a row of a candidates response (top-level `candidates` list)",
+                        _candidate_ids),
+}
+
+
+def truth_shown(rec: dict, response: str) -> bool:
+    """Extension (a): whether ``response`` shows the Explain truth in the field
+    ``TRUTH_FIELDS`` names for the record's template (strings and integers exactly, other
+    numbers within the record's tolerance, booleans never); an equal value in any other
+    field does not count, and a template without an entry is never shown."""
+    entry = TRUTH_FIELDS.get(rec.get("template"))
+    if entry is None:
+        return False
     try:
         v = json.loads(response)
     except json.JSONDecodeError:
         return False
-    return any(_leaf_equals(x, value, tol) for x in _leaves(v))
+    tol = float(rec.get("explain_tolerance") or 0.0)
+    return any(_leaf_equals(x, rec["explain_truth"], tol) for x in entry[1](v, rec))
 
 
 def element_properties(el: dict) -> list:
@@ -342,13 +397,15 @@ def value_args(tool: dict, rec: dict) -> list:
 def answer_call(rec: dict, prompt: RO.Tier2Prompt, probe: Callable[[str, str], str], calls: list) -> list:
     """Extension (a): ``[]`` when a selected call shows the Explain truth, else the one call
     added for it; refuses ``answer_unreachable`` when none does within the budget."""
-    value, tol = rec["explain_truth"], float(rec.get("explain_tolerance") or 0.0)
-    if any(value_shown(probe(*c), value, tol) for c in calls):
+    if any(truth_shown(rec, probe(*c)) for c in calls):
         return []
+    if rec.get("template") not in TRUTH_FIELDS:
+        raise GoldRefused(rec["id"], "answer_unreachable",
+                          f"template {rec.get('template')!r} has no truth field (TRUTH_FIELDS); no call can show it")
     for tool in prompt.tools:
         for args in value_args(tool, rec):
             c = (tool["function"]["name"], args_text(args))
-            if c not in calls and value_shown(probe(*c), value, tol):
+            if c not in calls and truth_shown(rec, probe(*c)):
                 if len(calls) + 1 > prompt.max_calls:
                     raise GoldRefused(rec["id"], "answer_unreachable",
                                       f"the call that shows the answer would pass the budget of {prompt.max_calls}")

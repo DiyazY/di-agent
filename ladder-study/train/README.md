@@ -46,7 +46,7 @@ skipped with the reason otherwise) and use the train split of the `eval/testdata
 
 **Tier-2 SFT (decision D-19(i), 2026-12-28):** "tier-2 gold trajectories: a deterministic template per snapshot,
 fixed before any training — call the `labelgen tools` that return every `gate_require` element, then the final answer
-citing them with the gold decision." `gold.py` implements it (template `d19i-v2`: the rule below plus the extension that grounds the answer in what
+citing them with the gold decision." `gold.py` implements it (template `d19i-v3`: the rule below plus the extension that grounds the answer in what
 the episode read, both fixed before any training; the module docstring is the full specification):
 - Shape: the evaluation's own episode -- `tier2_llm.task_prompts` (`cite`), the registry's tools from `labelgen tools
   -schemas` (names checked against STUDY.lock), one assistant turn carrying every selected call (hermes form, ids
@@ -61,8 +61,13 @@ the episode read, both fixed before any training; the module docstring is the fu
   object naming the element under the keys the gate reads with a number the gate accepts for it. In the fixture this
   gives review `get_property(from)`, `get_property(to)`; Explain property `get_state {}`; Explain relationship
   `get_edges {from, to}`; `neighbour_max_r` (registry review) `get_property` on both ends.
-- Extension (`d19i-v2`): (a) Explain -- when no selected call's response shows the truth value (a JSON leaf equal to
-  it: strings and integers exactly, other numbers within the record's tolerance, booleans never), the first tool in
+- Extension (`d19i-v2`; truth fields strict since `d19i-v3`): (a) Explain -- when no selected call's response shows
+  the truth value in its template's truth field (`gold.TRUTH_FIELDS`: `property_value` → `value`, `property_status`
+  → `status` of the object naming the asked property; `relationship_sign` → `direction`, `relationship_strength` →
+  `effective` of the object naming the asked relationship, label and ends; `subject_count` → `counts.subjects` of a
+  state response; `neighbour_max_r` → `candidate` of a row of a candidates response; compared as strings and integers
+  exactly, other numbers within the record's tolerance, booleans never; an equal value in another field does not
+  count, and a template without an entry is never shown, so it refuses `answer_unreachable`), the first tool in
   `-schemas` order whose response shows it is added (arguments: the same schema rule over the `gate_require`
   elements, then `{}` for a tool with no required parameter), within the budget, else `answer_unreachable`;
   (b) `gate_require` empty (`subject_count`) -- the answer cites the first property or relationship with a number the
