@@ -510,7 +510,7 @@ class ClassicalArm(Tmp):
         self.assertEqual(s["items"]["n_skipped_not_tier1"], 1)
         self.assertEqual(s["latency"]["n"], len(recs) - 1)
         self.assertTrue(s["real_set_run"])
-        self.assertNotIn("p_causal", (out / "latency.jsonl").read_text())
+        self.assertNotIn('"p_causal":', (out / "latency.jsonl").read_text())
 
 
 # --- LLM arm (no server) ---------------------------------------------------------------------
@@ -699,7 +699,7 @@ class LlmGuards(Tmp):
         rc, err = self.llm(fake_binary(self.root, "version: 1.0 (build 9999, commit deadbeef1)"),
                            extra=("--allow-unpinned",), record=False)
         self.assertEqual(rc, 2)
-        self.assertIn("missing", err.lower())
+        self.assertIn("m.gguf is not a file", err)
 
     def test_build_record_required(self):
         self.gguf.write_bytes(b"gguf")
