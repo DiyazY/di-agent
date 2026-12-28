@@ -31,39 +31,66 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j --target llama-server llama-quantize
 ```
 
-The GGUF conversion runs where the HF checkpoint is (no need to convert on the edge machine; the Q8_0 file is copied
-over and its sha256 compared with `build.json`). The converter interpreter is a venv built from the checkout's own
-`requirements/requirements-convert_hf_to_gguf.txt` at the pinned commit (it brings `sentencepiece`, which the
-converter imports even for Qwen3's BPE tokenizer); `build_gguf.py` installs nothing and refuses an interpreter that
-lacks the converter's dependencies:
+The GGUF conversion runs where the HF checkpoint is; the Q8_0 file and its `build.json` are copied to the edge
+machine, and `latency.py --build-record <build.json>` refuses a GGUF whose sha256 is not the record's Q8_0 output, a
+record that is not Q8_0 or not built at the lock commit, and a `--tokenizer` directory whose tokenizer files differ
+from the ones the build used (`--allow-unpinned` runs it anyway, with `confirmatory: false`). The converter
+interpreter is a venv built from the checkout's own `requirements/requirements-convert_hf_to_gguf.txt` at the pinned
+commit (it brings `sentencepiece`, which the converter imports even for Qwen3's BPE tokenizer); `build_gguf.py`
+installs nothing and refuses an interpreter that lacks the converter's dependencies or cannot run `pip freeze`:
 
 ```sh
 python3 -m venv <llama.cpp>/.venv-convert
 <llama.cpp>/.venv-convert/bin/pip install -r <llama.cpp>/requirements/requirements-convert_hf_to_gguf.txt
 python ladder-study/deploy/tier1-latency/build_gguf.py --checkpoint <hf checkpoint dir> \
-    --llama-cpp <llama.cpp> --python <llama.cpp>/.venv-convert/bin/python --out <dir>
+    --llama-cpp <llama.cpp> --python <llama.cpp>/.venv-convert/bin/python --out <dir> \
+    --tokenizer-from ~/.cache/huggingface/hub/models--Qwen--Qwen3-<size>/snapshots/<STUDY.lock student revision>
 ```
 
-`<dir>` then holds `model-f16.gguf`, `model-Q8_0.gguf`, `build.json` (lock, HEAD, sha256 of every checkpoint file and
-of both outputs, the converter interpreter and its `pip freeze` sha256, both commands) and the two command logs.
+**Tokenizer files.** A fine-tuned or merged student saved from `.venv-train` (transformers 5) has a
+`tokenizer_config.json` the converter venv's transformers 4 cannot read. `--tokenizer-from` stages a temporary copy of
+the checkpoint with links to its weights and config and the tokenizer files of the given directory: use the base
+student's pinned Hub snapshot (`.../snapshots/<revision>` with the revision from `STUDY.lock`). The record then carries
+`tokenizer_pinned: true`; any other source gives `tokenizer_pinned: false`, and a latency run on that build is not
+confirmatory. Pass the same snapshot directory as `latency.py --tokenizer`.
+
+`<dir>` then holds `model-f16.gguf`, `model-Q8_0.gguf`, `build.json` (lock, HEAD, `quant_type`, sha256 of every
+checkpoint file, `tokenizer_files`, `tokenizer_from`, `tokenizer_pinned`, both outputs, `llama-quantize`'s version
+line, which must name the lock commit, the converter interpreter and its `pip freeze` sha256, both commands) and the
+two command logs. `--outtype f16` (tests only) stops before quantising; `latency.py` refuses it.
 
 ## Running
 
 ```sh
 # classical: a raw or temperature run directory written by train/classical.py
 python ladder-study/deploy/tier1-latency/latency.py classical --run-dir <run dir> \
-    --items <split>/tier1/val.jsonl --out <out>
+    --items <split>/tier1/val.jsonl --warmup-file <split>/tier1/train.jsonl --out <out>
 # LLM: RPi4 (CPU) defaults; on the Jetson add --ngl 99 --tegrastats /usr/bin/tegrastats
 HF_HUB_OFFLINE=1 python ladder-study/deploy/tier1-latency/latency.py llm --gguf <dir>/model-Q8_0.gguf \
-    --tokenizer <hf checkpoint dir> --llama-server <llama.cpp>/build/bin/llama-server \
-    --items <split>/tier1/val.jsonl --out <out> [--shots 4 --shots-train <split>/tier1/train.jsonl]
+    --build-record <dir>/build.json --tokenizer <the snapshot dir the build used> \
+    --llama-server <llama.cpp>/build/bin/llama-server \
+    --items <split>/tier1/val.jsonl --warmup-file <split>/tier1/train.jsonl --out <out> \
+    [--shots 4 --shots-train <split>/tier1/train.jsonl]
 ```
 
-The LLM arm needs `transformers` (the tokenizer and chat template; `ladder-study/.venv-train`), the classical arm only
-the main stack. Defaults: `--warmup 3`, `--cache-prompt on`, `--threads` = `os.cpu_count()`, `--ngl 0`, `--ctx` sized
-to the longest prompt. Before the real-set freeze the items file must be a split's `tier1/train.jsonl` or
-`tier1/val.jsonl`; `--real-set-run` (latency and memory over the frozen `candidates.jsonl`, no predictions) is refused
-until `STUDY.lock`'s `real_set_*` freeze fields are filled.
+The LLM arm needs `transformers` (the tokenizer and chat template; `ladder-study/.venv-train`; the client runs with
+torch blocked), the classical arm only the main stack. Defaults: `--warmup 3` items from `--warmup-file` (required,
+not the measured file; every measured item counts), `--cache-prompt on`, `--threads` = the CPUs this process may use,
+`--ngl 0`, `--ctx 4096`. llama-server runs with `--parallel 1 --cache-ram 0`: one slot, no host-RAM prompt cache, so
+`cache_prompt` is only the slot's reuse of the previous prompt's common prefix. Before the real-set freeze the items
+file must be a split's `tier1/train.jsonl` or `tier1/val.jsonl`; `--real-set-run` (latency and memory over the frozen
+`candidates.jsonl`; nothing but `summary.json`, `latency.jsonl` and `manifest.json` is written, no temporary file) is
+refused until `STUDY.lock`'s `real_set_*` freeze fields are filled.
+
+`confirmatory: true` needs the pinned llama-server, a verified build record with `tokenizer_pinned: true`,
+`--cache-prompt on`, `--warmup >= 1`, the default `--ctx`, and `--ngl 0` (or `--ngl > 0` with `--tegrastats`);
+otherwise `confirmatory_reasons` lists what is missing. Memory: the primary figure is the decision path's summed peak
+RSS (classical: the timed child; LLM: llama-server + the client child), with each arm's increment over a baseline
+child that imports the same modules and loads no model; on the Jetson (`--ngl > 0`) the primary figure is the
+`tegrastats` RAM peak minus its pre-run sample.
+
+Out of scope: the `prompting-constrained` tier-1 variant (P-03 measures the confirmatory text variants, zero-shot and
+4-shot) and energy (D-06: no power meter).
 
 `<out>`: `summary.json` (latency statistics, memory, settings, server and host facts, item ids), `latency.jsonl` (one
 row per item, warm-up rows flagged), `manifest.json` (`track`), and outside a real-set run `predictions.jsonl`,
@@ -76,5 +103,6 @@ HF_HUB_OFFLINE=1 LLAMA_CPP_DIR=<llama.cpp, built> LLAMA_CPP_PYTHON=<llama.cpp>/.
     ladder-study/.venv-train/bin/python -m unittest discover -s ladder-study/deploy/tier1-latency -p 'test_latency.py'
 ```
 
-Without `LLAMA_CPP_DIR`/`LLAMA_CPP_PYTHON` the llama.cpp integration test skips; without torch/transformers the LLM
-tests skip. The integration test opens a localhost port for `llama-server`.
+Without `LLAMA_CPP_DIR`/`LLAMA_CPP_PYTHON` (or the cached Qwen3-0.6B snapshot) the llama.cpp integration tests skip;
+without torch/transformers the LLM tests skip. The integration tests open a localhost port for `llama-server`; they
+include an f16 equivalence check of the server's letter probabilities against `prompting.LocalModel` (tolerance 2e-3).
