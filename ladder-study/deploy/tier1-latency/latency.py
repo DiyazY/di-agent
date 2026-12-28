@@ -81,9 +81,10 @@ maximum over every child ever waited for).
   baseline; llm, server + (client minus baseline). Secondary.
 * The LLM client and its baseline run with ``torch`` blocked (``sys.modules["torch"] = None``): the decision path
   needs only the tokenizer, and ``train/loop.py`` imports torch eagerly only because it is the training module.
-* **Jetson** (``--ngl > 0``): CUDA allocations do not show in RSS, so the primary figure is the ``tegrastats`` system
-  RAM peak minus its first sample (taken before the server starts), ``--tegrastats <binary>``; a run with
-  ``--ngl > 0`` without it is not confirmatory.
+* **Jetson**: CUDA allocations do not show in RSS. With ``--tegrastats <binary>`` the primary figure of **both** arms
+  is the ``tegrastats`` system-RAM peak minus its first sample (taken before the first measured process starts), so
+  the two arms on one machine are compared under one definition; the per-process RSS figures stay as secondary
+  fields. An LLM run with ``--ngl > 0`` without ``--tegrastats`` is not confirmatory.
 
 Confirmatory
 ------------
@@ -96,7 +97,9 @@ reason a run is not confirmatory is listed in ``confirmatory_reasons``.
 
 Server settings: ``--threads`` (default the CPUs this process may use), ``--ngl`` (default 0; 99 on the Jetson),
 ``-c`` the context, ``--parallel 1``, ``--cache-ram 0``, the web UI off; it and ``tegrastats`` run in their own
-process group, killed on exit, SIGTERM or SIGINT. Recorded: the argv, the binary's sha256, ``--version``, ``/props``
+process group, killed on exit, SIGTERM or SIGINT, and on Linux with ``PR_SET_PDEATHSIG=SIGKILL`` so that even a
+SIGKILLed harness cannot orphan them (macOS has no equivalent). A measured child gets its payload on stdin and returns
+its JSON result on a dedicated pipe (``--result-fd``); its stdout (fd 1) is redirected to stderr. Recorded: the argv, the binary's sha256, ``--version``, ``/props``
 (``build_info``, ``total_slots``, ``default_generation_settings``), the GGUF sha256 and build record, host facts.
 
 Guards (house style of ``train/classical.py`` / ``train/prompting.py``)
@@ -203,6 +206,27 @@ def kill_live() -> None:
 def _on_signal(signum, _frame):
     kill_live()
     raise SystemExit(128 + signum)
+
+
+PR_SET_PDEATHSIG = 1  # <linux/prctl.h>
+
+
+def _linux_pdeathsig() -> None:
+    """In the forked child, before exec: the kernel sends SIGKILL when the harness dies, even by SIGKILL."""
+    import ctypes  # noqa: PLC0415
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
+
+
+def edge_popen_kwargs(platform_name: str | None = None) -> dict:
+    """Popen arguments for llama-server and tegrastats: their own process group (killed by group on exit, SIGTERM
+    or SIGINT) and, on Linux (the edge machines), PR_SET_PDEATHSIG=SIGKILL so a SIGKILLed harness cannot orphan
+    them. macOS has no equivalent."""
+    kw = {"start_new_session": True}
+    if (platform_name or sys.platform).startswith("linux"):
+        kw["preexec_fn"] = _linux_pdeathsig
+    return kw
 
 
 _INSTALLED = []
@@ -566,6 +590,10 @@ def _self_peak() -> dict:
     return out
 
 
+CHILD_MODULES = ("classical", "sklearn", "lightgbm", "jinja2", "prompting", "rollout", "tier1_llm", "tokenizers",
+                 "transformers")  # recorded per child: which of the decision path's libraries it holds
+
+
 def _block_torch() -> None:
     sys.modules.setdefault("torch", None)  # the client needs the tokenizer only (module docstring)
 
@@ -586,10 +614,13 @@ def child_main(kind: str, payload: dict) -> dict:
             res["rows"], res["predictions"] = timed_loop(lambda r: classical_decide(saved, r), warm, recs, keep)
     elif kind in ("llm", "llm-baseline"):
         _block_torch()
+        import jinja2  # noqa: F401,PLC0415  (the chat template)
         import prompting  # noqa: F401,PLC0415
         import rollout  # noqa: F401,PLC0415
         import tier1_llm  # noqa: F401,PLC0415
+        import tokenizers  # noqa: F401,PLC0415
         import transformers  # noqa: F401,PLC0415
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast  # noqa: F401,PLC0415
         if kind == "llm":
             tok = load_tokenizer(payload["tokenizer"])
             conn = ServerConn(payload["port"])
@@ -603,6 +634,7 @@ def child_main(kind: str, payload: dict) -> dict:
     else:
         raise Refused(f"unknown child {kind!r}")
     res["torch_loaded"] = sys.modules.get("torch") is not None
+    res["modules"] = sorted(m for m in CHILD_MODULES if sys.modules.get(m) is not None)
     res["self_peak"] = _self_peak()
     return res
 
@@ -616,25 +648,60 @@ def memory_record(wait4_maxrss: int, vmhwm: int | None) -> dict:
                 resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)}
 
 
+def _read_all(fd: int) -> bytes:
+    chunks = []
+    while True:
+        b = os.read(fd, 1 << 16)
+        if not b:
+            return b"".join(chunks)
+        chunks.append(b)
+
+
 def run_child(kind: str, payload: dict) -> tuple[dict, dict]:
-    """Run a measured child over pipes (no file), wait for it with ``os.wait4``: (its result, its memory record)."""
-    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--child", kind],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    _register(proc.pid, False)
+    """Run a measured child over pipes (no file): the payload on its stdin, its JSON result on a dedicated pipe fd
+    (``--result-fd``; stdout is not read, so nothing a library prints can corrupt it); wait for it with ``os.wait4``.
+    Returns (its result, its memory record); a child that fails or dies early is ``Refused``."""
+    r_fd, w_fd = os.pipe()
     try:
-        proc.stdin.write(json.dumps(payload).encode("utf-8"))
-        proc.stdin.close()
-        out = proc.stdout.read()
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--child", kind,
+                                 "--result-fd", str(w_fd)], stdin=subprocess.PIPE, pass_fds=(w_fd,))
+    except BaseException:
+        os.close(r_fd)
+        os.close(w_fd)
+        raise
+    os.close(w_fd)
+    _register(proc.pid, False)
+    out, broken = b"", None
+    try:
+        reader = threading.Thread(target=lambda: setattr(reader, "data", _read_all(r_fd)), daemon=True)
+        reader.start()
+        try:
+            proc.stdin.write(json.dumps(payload).encode("utf-8"))
+            proc.stdin.close()
+        except (BrokenPipeError, ConnectionResetError) as e:
+            broken = e
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        reader.join()
+        out = getattr(reader, "data", b"")
         _, status, ru = os.wait4(proc.pid, 0)
         proc.returncode = os.waitstatus_to_exitcode(status)
     finally:
         _unregister(proc.pid)
-    if proc.returncode != 0:
-        raise Refused(f"the measured child {kind!r} exited {proc.returncode}; see its message above")
-    res = json.loads(out)
+        os.close(r_fd)
+    if proc.returncode != 0 or broken is not None:
+        raise Refused(f"the measured child {kind!r} exited {proc.returncode}"
+                      f"{' before reading its payload' if broken is not None else ''}; see its message above")
+    try:
+        res = json.loads(out)
+    except json.JSONDecodeError as e:
+        raise Refused(f"the measured child {kind!r} returned no valid result ({len(out)} bytes): {e}") from e
     mem = memory_record(maxrss_bytes(ru.ru_maxrss), res["self_peak"].get("vmhwm_bytes"))
     mem["child_self_ru_maxrss_bytes"] = res["self_peak"]["ru_maxrss_bytes"]
     mem["torch_loaded"] = res.get("torch_loaded")
+    mem["modules"] = res.get("modules")
     return res, mem
 
 
@@ -645,7 +712,7 @@ class TegraSampler:
     def __init__(self, binary: str, interval_ms: int = 100):
         self.lines: list[str] = []
         self.proc = subprocess.Popen([binary, "--interval", str(interval_ms)], stdout=subprocess.PIPE, text=True,
-                                     start_new_session=True)
+                                     **edge_popen_kwargs())
         _register(self.proc.pid, True)
         self._t = threading.Thread(target=self._read, daemon=True)
         self._t.start()
@@ -690,12 +757,14 @@ def measure_classical(a, items: dict, warm: dict) -> dict:
         res, mem = run_child("classical", pl)
     finally:
         tegra = sampler.stop() if sampler else None
-    memory = {"primary": "decision_path_peak_rss", "primary_bytes": mem["peak_rss_bytes"],
-              "decision_path_peak_rss_bytes": mem["peak_rss_bytes"],
+    memory = {"decision_path_peak_rss_bytes": mem["peak_rss_bytes"],
               "increment_bytes": mem["peak_rss_bytes"] - base_mem["peak_rss_bytes"],
               "processes": {"classical": mem, "classical_baseline": base_mem}}
-    if tegra is not None:
-        memory["tegrastats_secondary"] = tegra
+    if tegra is not None:  # the same definition as the LLM arm on the same machine
+        memory.update(primary="tegrastats_peak_minus_baseline", primary_bytes=tegra["peak_minus_baseline_bytes"],
+                      tegrastats=tegra)
+    else:
+        memory.update(primary="decision_path_peak_rss", primary_bytes=mem["peak_rss_bytes"])
     return {"rows": res["rows"], "predictions": res["predictions"], "memory": memory,
             "model_id": saved["model_id"], "technique": saved["technique"], "seed": saved["seed"], "reasons": [],
             "arm_config": {"run_dir": str(Path(a.run_dir).resolve()), "run_id": saved["run_id"],
@@ -809,7 +878,7 @@ class Server:
         self.argv, self.port, self.log_path = argv, port, log_path
         self.log = open(log_path, "wb") if log_path else None
         self.proc = subprocess.Popen(argv, stdout=self.log or subprocess.DEVNULL, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
+                                     **edge_popen_kwargs())
         _register(self.proc.pid, True)
         self.stopped = False
 
@@ -1010,13 +1079,11 @@ def measure_llm(a, items: dict, warm: dict, tmp: Path | None) -> dict:
               "increment_bytes": srv_mem["peak_rss_bytes"] + client_mem["peak_rss_bytes"] - base_mem["peak_rss_bytes"],
               "server_peak_rss_bytes": srv_mem["peak_rss_bytes"],
               "processes": {"server": srv_mem, "client": client_mem, "client_baseline": base_mem}}
-    if a.ngl > 0 and tegra is not None:
+    if tegra is not None:  # the same definition as the classical arm on the same machine
         memory.update(primary="tegrastats_peak_minus_baseline", primary_bytes=tegra["peak_minus_baseline_bytes"],
                       tegrastats=tegra)
     else:
         memory.update(primary="decision_path_peak_rss", primary_bytes=path_peak)
-        if tegra is not None:
-            memory["tegrastats_secondary"] = tegra
     import tokenizers  # noqa: PLC0415
     import transformers  # noqa: PLC0415
     return {"rows": res["rows"], "predictions": res["predictions"], "memory": memory, "model_id": model_id,
@@ -1166,6 +1233,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="accept another llama.cpp commit or an unverified build record (confirmatory: false)")
     ap.add_argument("--child", choices=["classical", "classical-baseline", "llm", "llm-baseline"],
                     help=argparse.SUPPRESS)
+    ap.add_argument("--result-fd", type=int, help=argparse.SUPPRESS)
     return ap
 
 
@@ -1173,8 +1241,11 @@ def main(argv=None) -> int:
     ap = build_parser()
     a = ap.parse_args(argv)
     a.argv = list(sys.argv[1:] if argv is None else argv)
-    if a.child:  # the measured child: payload on stdin, result on stdout, messages on stderr
-        out = os.fdopen(os.dup(1), "wb")
+    if a.child:  # the measured child: payload on stdin, result on --result-fd, everything else on stderr
+        if a.result_fd is None:
+            ap.error("--child needs --result-fd")
+        out = os.fdopen(a.result_fd, "wb")
+        os.dup2(2, 1)  # native writes to fd 1 go to stderr too
         sys.stdout = sys.stderr
         try:
             res = child_main(a.child, json.loads(sys.stdin.buffer.read()))

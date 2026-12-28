@@ -16,8 +16,8 @@ Steps:
    except the tokenizer files (``TOKENIZER_FILES``), plus copies of the tokenizer files of ``<dir>``; weights and config
    are untouched. For a fine-tuned or merged student saved by the train venv (whose tokenizer_config.json the
    converter venv's transformers cannot read), ``<dir>`` is the base student's pinned Hub snapshot. ``tokenizer_pinned``
-   is true only when the tokenizer files come from ``.../snapshots/<revision>`` with ``<revision>`` a STUDY.lock student
-   revision (with or without ``--tokenizer-from``); ``latency.py`` treats a build with ``tokenizer_pinned: false`` as
+   is true only when the tokenizer files come from ``models--<org>--<name>/snapshots/<revision>`` with
+   ``<org>/<name>@<revision>`` a STUDY.lock student pin (with or without ``--tokenizer-from``); ``latency.py`` treats a build with ``tokenizer_pinned: false`` as
    not confirmatory.
 4. ``<checkout>/convert_hf_to_gguf.py <checkpoint> --outtype f16`` (it finds ``gguf-py`` in the checkout;
    ``NO_LOCAL_GGUF`` is removed from its environment).
@@ -69,20 +69,23 @@ def read_lock(path=LOCK) -> dict:
     return out
 
 
-def student_revisions(path=STUDY_LOCK) -> set[str]:
-    """The 40-hex revisions of STUDY.lock's ``student_*`` pins."""
-    revs = set()
+def student_revisions(path=STUDY_LOCK) -> dict[str, set[str]]:
+    """{40-hex revision: {repos pinned at it}} of STUDY.lock's ``student_*`` pins."""
+    pins: dict[str, set[str]] = {}
     for k, v in read_lock(path).items():
-        m = re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+@([0-9a-f]{40})", v)
+        m = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)@([0-9a-f]{40})", v)
         if k.startswith("student_") and m:
-            revs.add(m.group(1))
-    return revs
+            pins.setdefault(m.group(2), set()).add(m.group(1))
+    return pins
 
 
-def is_pinned_snapshot(d: Path, revisions: set[str]) -> bool:
-    """``d`` is a Hub cache ``.../snapshots/<revision>`` directory of a pinned student revision."""
+def is_pinned_snapshot(d: Path, pins: dict[str, set[str]]) -> bool:
+    """``d`` is the Hub cache directory ``models--<org>--<name>/snapshots/<revision>`` of a STUDY.lock student pin
+    ``<org>/<name>@<revision>`` (repository and revision both match)."""
     d = Path(os.path.abspath(d))
-    return d.parent.name == "snapshots" and d.name in revisions
+    if d.parent.name != "snapshots":
+        return False
+    return any(d.parent.parent.name == "models--" + repo.replace("/", "--") for repo in pins.get(d.name, ()))
 
 
 def sha256(path) -> str:
