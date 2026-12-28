@@ -298,6 +298,21 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
             D.build(self.dcfg(rows, variant="answer"))
 
 
+    def test_d18_unreadable_is_the_gate_step_counted_before_wrong(self):
+        # D-18: tier 1's gate step is a readable letter, so an unreadable wrong trace is a gate
+        # failure ("unreadable"), not "wrong" -- as tier 2 counts gate_failed before wrong
+        prose_b = "Looking at the lag, the answer is B"   # no first-word letter; parse_letter says B (wrong)
+        rows = [tr1(R[0], "action", prose_b, False), tr1(R[1], "action", "B", True), tr1(R[4], "action", "B", False)]
+        _, rep, _ = D.build(self.dcfg(rows, variant="answer"))
+        self.assertEqual((rep["unreadable"], rep["wrong"], rep["kept"]), (1, 1, 1))
+        # the reasoning arm reads with parse_letter: a completion naming no letter is unreadable
+        rows = [tr1(R[0], "action", "I cannot tell from this evidence.", False, variant="reasoning"),
+                tr1(R[1], "action", "A", False, variant="reasoning"), tr1(R[2], "action", "A", True, variant="reasoning")]
+        _, rep, _ = D.build(self.dcfg(rows, variant="reasoning"))
+        self.assertEqual((rep["unreadable"], rep["wrong"], rep["kept"]), (1, 1, 1))
+        self.assertEqual(rep["traces"], rep["other_variant"] + rep["gate_failed"] + rep["unreadable"] + rep["wrong"]
+                         + rep["kept"])
+
     def test_reasoning_variant_checked_with_the_sampled_reader(self):
         # "a careful look ..." opens with the article "a": the first-token reader would read A
         # (the gold here); the reasoning arm is read like a sampled answer, which says B (wrong)

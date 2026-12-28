@@ -37,7 +37,8 @@ Preference samples JSONL, one sample per line, exactly these keys:
                           record's registry's (STUDY.lock ``tier2_tools`` for ``review``,
                           ``explain_served_from_snapshots`` for ``explain``), and identical
                           across all samples of one item (one item, one prompt)
-``gate_passed``           tier 2: the gate's verdict (bool); tier 1: null (no checker)
+``gate_passed``           tier 2: the gate's verdict (bool); tier 1: null (no labelgen gate: D-18's
+                          gate step, a readable letter, is read from ``completion``)
 ``outcome``               ``correct`` | ``wrong`` | ``undecided``, as the harness scores the sample
                           (tier 2 Explain has no ``undecided``)
 ``source_adapter_sha256`` ``loop.adapter_sha256`` of the adapter that sampled it; must be the
@@ -57,9 +58,14 @@ gold letter), an Explain ``undecided``, or one completion that is both chosen an
 
 Selection (per sample). Tier 2: chosen = gate passed and correct; rejected = gate failed
 (whatever the outcome) or wrong; a gate-passed undecided sample is neither and is
-dropped. Tier 1 has no checker (open decision D-18): chosen = correct, rejected = wrong,
-undecided dropped (tier-1 rule pending open decision D-18, which covers tier-1 DPO and
-distillation rejection). Within an (item, question), samples with the same completion
+dropped. Tier 1 follows decision D-18 (2026-12-28): "tier 1 uses the frozen +1/−1/−0.3
+reward with the gate step read as 'a parseable decision letter' (unparseable → −1) [...]
+Same reading for tier-1 DPO pairs (Task 1.7) and tier-1 distillation rejection (Task
+1.6)." So, mirroring tier 2: chosen = a readable letter (``distill.strict_letter``, the
+evaluation decider's reading) that is correct; rejected = no readable letter (whatever
+the ``outcome``, which the decider's reading makes ``undecided``: an empty or prose
+completion) or wrong; a readable undecided sample (the action question's ``C``, defer)
+is neither and is dropped. Within an (item, question), samples with the same completion
 count once per side (the rest are ``duplicate``); a completion's identity is what the
 template renders of it (``_content``: tier 1 the text stripped at the edges; tier 2 the
 tools and the turns without tool-call ids, assistant contents stripped at the edges), so
@@ -554,9 +560,18 @@ def check_sample(s: dict, cfg: TrainConfig, adapter_hash: str, rec: dict | None,
                           P.EXPLAIN_MAX_CALLS if rec.get("task") == "explain" else P.REASON_MAX_CALLS)
 
 
+def readable(s: dict) -> bool:
+    """D-18's tier-1 gate step: the completion has a decision letter as the evaluation
+    decider reads it (``distill.strict_letter``)."""
+    return distill.strict_letter(s["completion"], distill.n_options(s["question"])) is not None
+
+
 def side(s: dict, tier: int) -> str | None:
-    """``chosen``, ``rejected`` or None (neither): the selection rule (module docstring)."""
+    """``chosen``, ``rejected`` or None (neither): the selection rule (module docstring).
+    The gate step decides first: tier 2 the gate's verdict, tier 1 a readable letter (D-18)."""
     if tier == 2 and not s["gate_passed"]:
+        return REJECTED
+    if tier == 1 and not readable(s):
         return REJECTED
     return {CORRECT: CHOSEN, WRONG: REJECTED, UNDECIDED: None}[s["outcome"]]
 

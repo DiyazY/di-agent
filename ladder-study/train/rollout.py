@@ -17,6 +17,8 @@ does (``distill.strict_letter``: the first word through ``tier1_llm.letter_probs
 ``correct`` iff that letter is the gold letter; no readable letter, or the action question's
 ``C`` (defer), is ``undecided``; any other letter is ``wrong`` (the orientation question's
 ``C``, unclear, is a gold answer for some candidates, so it is wrong where it is not gold).
+The tier-1 reward (``reward.rl_reward_tier1``, decision D-18) reads the gate step first: no
+readable letter is −1, not the −0.3 of ``undecided``; DPO likewise rejects it.
 
 Tier 2 (``run_tier2``). di-agent's tool loop is ``pilot/tier2_llm.run_episode`` itself (the
 Python mirror of ``autonomy.Chat.Reason``: tool budget 6, 10 for Explain; past the budget

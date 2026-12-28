@@ -273,6 +273,27 @@ class TestPairs(DpoFixture):
             self.assertEqual((c["item_id"], c["question"]), (r["item_id"], r["question"]))
         self.assertEqual({(c["item_id"], c["completion"]) for c, _ in pairs}, {(R[0]["id"], "A"), (R[1]["id"], "B")})
 
+    def test_tier1_d18_unreadable_is_rejected(self):
+        # D-18: the tier-1 gate step is a readable letter. The decider's reading makes an
+        # unreadable completion "undecided"; it is rejected (gate step failed), not dropped,
+        # while a readable undecided (action C, defer) is still dropped.
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        self.assertEqual(D.side(s1(R[0], "action", 0, "", "undecided", h), 1), D.REJECTED)            # empty
+        self.assertEqual(D.side(s1(R[0], "action", 0, "the answer is A", "undecided", h), 1), D.REJECTED)  # prose
+        self.assertEqual(D.side(s1(R[0], "action", 0, "D", "undecided", h), 1), D.REJECTED)           # not an option
+        self.assertIsNone(D.side(s1(R[0], "action", 0, "C", "undecided", h), 1))                      # defer
+        self.assertEqual(D.side(s1(R[2], "orientation", 0, "C", "wrong", h), 1), D.REJECTED)          # unclear, not gold
+        rows = [s1(R[0], "action", 0, "A", "correct", h), s1(R[0], "action", 1, "maybe", "undecided", h),
+                s1(R[0], "action", 2, "C", "undecided", h), s1(R[1], "action", 0, "", "undecided", h)]
+        cfg = self.dcfg(run, rows)
+        pairs, rep = D.select_pairs(rows, self.records(cfg), cfg, h)
+        (c, r), = pairs
+        self.assertEqual((c["completion"], r["completion"]), ("A", "maybe"))
+        self.assertEqual((rep["chosen"], rep["rejected"], rep["dropped"]["undecided"]), (1, 2, 1))
+        self.assertEqual(rep["samples"], rep["chosen"] + rep["rejected"] + rep["dropped"]["undecided"])
+        self.assertEqual(rep["items_without_pair"], {"no_chosen": 1, "no_rejected": 0})
+
     def test_tier2_rule(self):
         run, _ = self.tier2_run()
         h = self.adapter(run)

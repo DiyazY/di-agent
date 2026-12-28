@@ -147,5 +147,88 @@ class TestRlReward(unittest.TestCase):
         self.assertEqual(H.grounded_reward(p, self.ds["s/conf"], G.FakeGate()), 0.0)
 
 
+class TestRlRewardTier1(unittest.TestCase):
+    """D-18: the frozen +1/-1/-0.3 reward with the gate step read as a parseable decision
+    letter (unparseable -> -1). Expected values written by hand from the decision and the
+    gold letters of sft.py (action: A causal, else B; orientation: A from->to causal, B
+    to->from causal, C neither)."""
+
+    def setUp(self):
+        from test_sft import t1, t2_review
+        self.causal = t1(1, "causal")                             # action gold A
+        self.conf = t1(2, "confounded")                           # action gold B
+        self.und = t1(3, "spurious", "causal", True)              # action gold A, orientation gold B
+        self.neither = t1(4, "confounded", "confounded", True)    # action gold B, orientation gold C
+        self.settled = t1(6, "causal", tier0={"settled": True})
+        self.t2 = t2_review(self.causal)
+
+    def r(self, rec, question, completion, **pred):
+        return R.rl_reward_tier1({"item_id": rec["id"], "question": question, "completion": completion, **pred}, rec)
+
+    def test_table(self):
+        cases = [
+            (self.causal, "action", "A", 1.0),
+            (self.causal, "action", "a", 1.0),                    # the decider upper-cases
+            (self.causal, "action", "A) Record it.", 1.0),        # first word "A)" trimmed to A
+            (self.causal, "action", "B", -1.0),                   # readable, wrong
+            (self.causal, "action", "C", -0.3),                   # readable defer
+            (self.conf, "action", "B", 1.0),
+            (self.conf, "action", "A", -1.0),
+            (self.conf, "action", "C.", -0.3),
+            (self.und, "orientation", "B", 1.0),
+            (self.und, "orientation", "A", -1.0),
+            (self.und, "orientation", "C", -1.0),                 # unclear is an answer: wrong here, not a defer
+            (self.neither, "orientation", "C", 1.0),              # and gold here
+            (self.neither, "action", "B", 1.0),
+            # unreadable: the gate step fails, -1 (not the -0.3 of undecided)
+            (self.causal, "action", "", -1.0),
+            (self.causal, "action", "   \n", -1.0),
+            (self.causal, "action", "the answer is A", -1.0),     # no first-word letter; never searched
+            (self.causal, "action", "D", -1.0),                   # not one of the three options
+            (self.causal, "action", "(A)", -1.0),
+            (self.und, "orientation", "D", -1.0),
+        ]
+        for rec, q, text, want in cases:
+            with self.subTest(rec=rec["id"], question=q, completion=text):
+                got = self.r(rec, q, text)
+                self.assertIs(type(got), float)
+                self.assertEqual(got, want)
+
+    def test_tier1_record_with_tier_key(self):
+        self.assertEqual(self.r(dict(self.causal, tier=1), "action", "A"), 1.0)
+        self.assertEqual(self.r(self.causal, "action", "A", tier=1), 1.0)
+
+    def test_refusals(self):
+        bad = {
+            "tier-0-settled record": (self.settled, "action", "A", {}),
+            "tier-2 record": (self.t2, "action", "A", {}),
+            "explain record": (dict(self.causal, task="explain"), "action", "A", {}),
+            "record tier 2": (dict(self.causal, tier=2), "action", "A", {}),
+            "record tier '1'": (dict(self.causal, tier="1"), "action", "A", {}),
+            "prediction claims tier 2": (self.causal, "action", "A", {"tier": 2}),
+            "prediction tier True": (self.causal, "action", "A", {"tier": True}),
+            "prediction tier 1.0": (self.causal, "action", "A", {"tier": 1.0}),
+            "ladder record": (self.causal, "action", "A", {"ladder_action": "confirm"}),
+            "orientation of a directed candidate": (self.causal, "orientation", "A", {}),
+            "unknown question": (self.causal, "explain", "A", {}),
+            "completion not text": (self.causal, "action", None, {}),
+        }
+        for name, (rec, q, text, extra) in bad.items():
+            with self.subTest(name), self.assertRaises(R.RewardError):
+                self.r(rec, q, text, **extra)
+
+    def test_no_promotion_either_way(self):
+        # a tier-1 record is never scored by the tier-2 reward, whatever the prediction claims ...
+        for tier in (None, 2):
+            p = {"item_id": self.causal["id"], "answer": {"suggested_action": "confirm", "grounded": True}}
+            if tier is not None:
+                p["tier"] = tier
+            with self.subTest(tier=tier), self.assertRaises(R.RewardError):
+                R.rl_reward(p, self.causal, G.FakeGate(lambda a, s: True))
+        # ... and a tier-2 record never by the tier-1 reward
+        with self.assertRaises(R.RewardError):
+            self.r(self.t2, "action", "A", tier=1)
+
+
 if __name__ == "__main__":
     unittest.main()

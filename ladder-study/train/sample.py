@@ -20,7 +20,8 @@ Draws: for every train item -- tier 1: each decider question of each trainable r
 (``rollout.tier1_units``); tier 2: each review and Explain task -- ``K`` samples
 (``--samples-per-prompt``), each seeded from (seed, item, question, draw). Tier 1 is one
 turn, scored as the decider reads it (``rollout.tier1_outcome``; no gate, ``gate_passed``
-null; the tier-1 selection is pending open decision D-18). Tier 2 is one tool-loop episode
+null; an unreadable completion is ``undecided`` there, and DPO rejects it under D-18's
+gate-step reading, see ``train/dpo.py``). Tier 2 is one tool-loop episode
 against its own ``labelgen tools`` process (``rollout.run_tier2``), scored by
 ``eval/harness.py::score_item`` with the redacted ``labelgen gate`` (``rollout.score_tier2``:
 gate verdict and outcome only, never the violations). The gate must be the pinned release
@@ -77,12 +78,12 @@ import gate as G  # noqa: E402
 import loop as L  # noqa: E402
 import sft  # noqa: E402
 from budget import GpuBudget, run_steps  # noqa: E402
-from config import (ConfigError, TrainConfig, check_input_path, load_config, resolve_device,  # noqa: E402
-                    seed_everything)
+from config import (TIER1_MAX_NEW_TOKENS, ConfigError, TrainConfig, check_input_path, load_config,  # noqa: E402
+                    resolve_device, seed_everything)
 
 SAMPLES_PER_PROMPT = 4
 TEMPERATURE = 1.0
-MAX_NEW_TOKENS = {1: 16, 2: 1024}
+MAX_NEW_TOKENS = {1: TIER1_MAX_NEW_TOKENS, 2: 1024}
 
 
 def _now_iso() -> str:

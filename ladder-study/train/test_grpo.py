@@ -1,6 +1,6 @@
-"""GRPO (Task 1.8) and the tier-2 rollouts it shares with the sampler: the tier-1 refusal
-(D-18), the config keys, group-relative advantages, tool-call parsing, tier-2 episodes
-against the real ``labelgen tools`` and gate, the loss mask, the reference, and runs on
+"""GRPO (Task 1.8) and the rollouts it shares with the sampler: tier-1 GRPO under D-18
+(decider prompts, the tier-1 reward, no gate, a run on the tiny model), the config keys,
+group-relative advantages, tool-call parsing, tier-2 episodes against the real ``labelgen tools`` and gate, the loss mask, the reference, and runs on
 the tiny model.
 
 The labelgen binary is built from this checkout's ``semantic-map/go`` into a temporary
@@ -41,7 +41,9 @@ import loop as L  # noqa: E402
 import manifest as MF  # noqa: E402
 import rollout as RO  # noqa: E402
 import samples as S  # noqa: E402
-from tiny_lm import SKIP_REASON, TRAIN_STACK, tiny  # noqa: E402
+import sft  # noqa: E402
+from test_sft import RECORDS as SFT_RECORDS  # noqa: E402
+from tiny_lm import SKIP_REASON, TRAIN_STACK, corpus, tiny  # noqa: E402
 
 import gate as G  # noqa: E402  (eval, on sys.path via rollout)
 import prompts as P  # noqa: E402
@@ -255,21 +257,155 @@ class TestConfig(Tier2Fixture):
             C.make_config(self.grpo_raw(run), sampling=True)
 
 
-class TestTier1Refused(Tier2Fixture):
-    def test_tier1_grpo_refused_naming_d18_before_model_work(self):
-        t1 = write_jsonl(self.root / "split" / "tier1" / "train.jsonl", [])
-        (self.root / "fake-sft").mkdir()
-        raw = self.raw(technique="grpo", tier=1, train_data=[t1], warm_start_adapter=str(self.root / "fake-sft"),
-                       warm_start_gpu_hours=0.25)
-        out = self.root / "grpo-t1"
-        with self.assertRaises(GR.Tier1Refused) as cm:
-            GR.main(["--config", self.config_file(raw), "--out", str(out), "--labelgen", "/nonexistent/labelgen",
-                     "--snapshots", SNAPSHOTS], model=Untouchable(), tokenizer=Untouchable())
-        self.assertIn("D-18", str(cm.exception))
+class Tier1Fixture(Tier2Fixture):
+    """Tier-1 train records (test_sft's hand-made fixtures), a fabricated tier-1 SFT run (a
+    random LoRA adapter on the tiny base), tier-1 GRPO configs."""
+
+    def setUp(self):
+        super().setUp()
+        self.t1_path = write_jsonl(self.root / "split" / "tier1" / "train.jsonl", SFT_RECORDS)
+
+    def raw(self, **kw):
+        r = {"technique": "sft", "tier": 1, "student": "student_0_6b", "seed": SEED, "lr": 1e-2, "batch": 2,
+             "lora_r": 4, "lora_alpha": 8, "max_steps": 5, "cap_gpu_hours": 2.0, "train_data": [self.t1_path]}
+        r.update(kw)
+        return r
+
+    def texts(self):
+        return corpus(sft.tier1_conversations(SFT_RECORDS)) + ["A B C a b c the answer is maybe"]
+
+    def grpo_main(self, run, out, cfg=None, extra=(), **kw):
+        model, tok = self.base()
+        argv = ["--config", self.config_file(self.grpo_raw(run, **(cfg or {}))), "--out", str(self.root / out),
+                *extra]
+        with contextlib.redirect_stdout(io.StringIO()):
+            GR.main(argv, model=model, tokenizer=tok, **kw)
+        return json.loads((self.root / out / MF.MANIFEST_NAME).read_text())
+
+
+class TestTier1Config(Tier1Fixture):
+    def test_max_new_tokens_defaults_to_and_is_capped_at_16(self):
+        run, _ = self.sft_run(real_adapter=False)
+        self.assertEqual(C.make_config(self.grpo_raw(run, max_new_tokens=None)).max_new_tokens, 16)
+        self.assertEqual(C.make_config(self.grpo_raw(run, max_new_tokens=16)).max_new_tokens, 16)
+        with self.assertRaises(C.ConfigError):
+            C.make_config(self.grpo_raw(run, max_new_tokens=17))
+
+    def test_build_prompts_are_the_decider_questions(self):
+        run, _ = self.sft_run(real_adapter=False)
+        cfg = C.make_config(self.grpo_raw(run))
+        prompts, rep = GR.build(cfg, None, None, None)
+        # 5 trainable records (one tier-0-settled skipped), 3 of them undirected: 5 action + 3 orientation
+        self.assertEqual(sorted(p.item_id for p in prompts),
+                         sorted([f"{r['id']}#action" for r in SFT_RECORDS[:5]]
+                                + [f"{r['id']}#orientation" for r in SFT_RECORDS[2:5]]))
+        self.assertEqual((rep["prompts"], rep["by_question"], rep["records"]),
+                         (8, {"action": 5, "orientation": 3}, 5))
+        self.assertIn("D-18", rep["reward"])
+        self.assertNotIn("labelgen", rep)
+        self.assertNotIn("gate_pinned", rep)
+
+    def test_gate_arguments_refused_before_model_work(self):
+        run, _ = self.sft_run(real_adapter=False)
+        for extra in (["--labelgen", "/nonexistent/labelgen"], ["--snapshots", SNAPSHOTS],
+                      ["--explain-prompt", str(self.explain)]):
+            out = self.root / "refused"
+            with self.subTest(extra=extra), self.assertRaises(C.ConfigError):
+                GR.main(["--config", self.config_file(self.grpo_raw(run)), "--out", str(out), *extra],
+                        model=Untouchable(), tokenizer=Untouchable())
+            self.assertFalse(out.exists())
+        with self.assertRaises(C.ConfigError):  # no gate to opt out of
+            GR.main(["--config", self.config_file(self.grpo_raw(run)), "--out", str(self.root / "r2")],
+                    model=Untouchable(), tokenizer=Untouchable(), allow_unpinned_gate=True)
+        self.assertFalse((self.root / "r2").exists())
+
+
+
+class TestTier2NeedsTheGate(Tier2Fixture):
+    def test_tier2_still_needs_the_gate(self):
+        run, _ = self.sft_run(real_adapter=False)
+        t2 = self.grpo_raw(run)
+        C.make_config(t2)  # a valid tier-2 GRPO config: the refusals below are the missing gate's
+        out = self.root / "t2"
+        with self.assertRaises(C.ConfigError):
+            GR.main(["--config", self.config_file(t2), "--out", str(out), "--snapshots", SNAPSHOTS],
+                    model=Untouchable(), tokenizer=Untouchable())
+        with self.assertRaises(C.ConfigError):
+            GR.build(C.make_config(t2), None, None, SNAPSHOTS)
         self.assertFalse(out.exists())
-        with self.assertRaises(GR.Tier1Refused):  # build refuses too, before reading anything
-            GR.build(C.make_config(raw), None, "/nonexistent/labelgen", SNAPSHOTS)
-        self.assertRaises(RW.RewardError, RW.rl_reward, {"item_id": "x", "answer": "A"}, {"tier": 1}, G.FakeGate())
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestTier1Run(Tier1Fixture):
+    def test_tier1_steps_manifest_and_dumps(self):
+        run, sft_man = self.sft_run()
+        man = self.grpo_main(run, "grpo-t1", cfg={"max_steps": 3, "sample_dump_every": 1, "sample_dump_n": 2})
+        out = self.root / "grpo-t1"
+        self.assertEqual((man["status"], man["technique"], man["tier"], man["training"]["steps"]),
+                         ("finished", "grpo", 1, 3))
+        log = [json.loads(x) for x in (out / GR.GRPO_LOG).read_text().splitlines()]
+        self.assertEqual([x["step"] for x in log], [1, 2, 3])
+        self.assertTrue(all(x["groups"] == 2 and x["completions"] == 4 for x in log))  # batch 2 x G 2
+        self.assertEqual(man["config"]["max_new_tokens"], 4)
+        self.assertEqual(man["data"]["reward"], GR.REWARD_TIER1)
+        self.assertEqual(man["data"]["prompts"], 8)
+        self.assertNotIn("labelgen", man["data"])
+        self.assertEqual(man["warm_start"]["adapter_sha256"], sft_man["training"]["adapter_sha256"])
+        self.assertEqual(man["budget"]["warm_start_gpu_hours"], sft_man["gpu_hours"])
+        self.assertEqual(man["training"]["adapter_sha256"], L.adapter_sha256(out / L.ADAPTER_DIR))
+        rid = "grpo-tier1-student_0_6b-seed4"
+        for step in (1, 2, 3):
+            rows = [json.loads(x) for x in (out / S.SAMPLES_DIR / rid / f"step_{step}.jsonl").read_text().splitlines()]
+            self.assertEqual(len(rows), 2)
+            for r in rows:
+                self.assertTrue(r["prompt_id"].endswith(("#action", "#orientation")))
+                self.assertIn(r["reward"], (-1.0, -0.3, 1.0))
+
+    def test_rewards_are_rl_reward_tier1_and_the_adapter_moves(self):
+        run, sft_man = self.sft_run()
+        seen = []
+        real = RW.rl_reward_tier1
+
+        def spy(pred, rec):
+            r = real(pred, rec)
+            seen.append((pred, r))
+            return r
+
+        # a scripted policy turn per draw: readable correct, wrong, defer and unreadable answers,
+        # so groups have reward variance and the update moves the adapter
+        texts = ["A", "B", "C", "", "maybe", "b"]
+        orig_turn = RO.tier1_turn
+
+        def scripted(policy, tokenizer, rec, question, seed):
+            t = orig_turn(policy, tokenizer, rec, question, seed)
+            text = texts[len(seen) % len(texts)]
+            ids = tuple(tokenizer(text, add_special_tokens=False)["input_ids"]) + (tokenizer.eos_token_id,)
+            return RO.Turn(t.context_ids, ids, text)
+
+        RW.rl_reward_tier1, RO.tier1_turn = spy, scripted
+        try:
+            man = self.grpo_main(run, "grpo-t1-sig", cfg={"max_steps": 2, "grpo_group_size": 3})
+        finally:
+            RW.rl_reward_tier1, RO.tier1_turn = real, orig_turn
+        self.assertEqual(len(seen), 2 * 2 * 3)
+        for pred, r in seen:
+            self.assertEqual(r, real(pred, next(x for x in SFT_RECORDS if pred["item_id"].startswith(x["id"] + "#"))))
+        self.assertIn(-1.0, [r for p, r in seen if p["completion"] in ("", "maybe")])
+        self.assertTrue(all(r == -1.0 for p, r in seen if p["completion"] in ("", "maybe")))
+        self.assertNotEqual(man["training"]["adapter_sha256"], sft_man["training"]["adapter_sha256"])
+
+    def test_cap_stops_the_tier1_run(self):
+        run, _ = self.sft_run()
+        clock = [0.0]
+
+        def wrap(step):
+            def timed(n):
+                clock[0] += 0.4 * 3600
+                return step(n)
+            return timed
+
+        man = self.grpo_main(run, "grpo-t1-cap", cfg={"max_steps": 50}, wrap_step=wrap, clock=lambda: clock[0])
+        self.assertEqual((man["training"]["steps"], man["training"]["stopped_by"]), (4, "cap"))
 
 
 class TestAdvantages(unittest.TestCase):
