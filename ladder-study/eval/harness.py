@@ -130,13 +130,15 @@ def _is_candidates_file(path: str) -> bool:
     return Path(path).name == "candidates.jsonl"
 
 
-_REAL_SESSION_ID = re.compile(r"^[sr][0-9]{2}-")
+_REAL_SESSION_ID = re.compile(r"^[sr][0-9]{2,}-")  # sessions.py writes s{n:02d}: s01-, s100-
 # Set by load_dataset on real records it verified against the frozen candidates. A private object, so neither a
 # JSONL file nor a caller writing `True` can mark a record verified.
 _VERIFIED = object()
 
 
-def _is_real_record(rec: dict) -> bool:
+def is_real_record(rec: dict) -> bool:
+    """The real-record rule (README "Held-out rule"): the one test every guard uses, here and in audit.py and
+    name_cells.py."""
     source, family, session = rec.get("source"), rec.get("family"), rec.get("session")
     return (isinstance(source, str) and source.casefold() == "real"
             or isinstance(family, str) and family.casefold() == "real"
@@ -144,6 +146,9 @@ def _is_real_record(rec: dict) -> bool:
             or any(isinstance(rec.get(k), str) and _REAL_SESSION_ID.match(rec[k]) is not None
                    for k in ("id", "item_id", "scenario", "candidate_id"))
             or bool(rec.get("_file")) and is_real_file(rec["_file"]))
+
+
+_is_real_record = is_real_record
 
 
 def _require_verified_real_record(rec: dict) -> None:
@@ -333,16 +338,26 @@ def load_dataset(paths: list[str], allow_heldout: bool = False,
     return ds
 
 
+def _frozen_member(item_id, frozen: dict[str, dict]) -> bool:
+    if item_id is None:
+        return False
+    rid = str(item_id)
+    return rid in frozen or rid.endswith("/review") and rid[:-len("/review")] in frozen
+
+
 def guard_real_predictions(path: str, predictions: list[dict], allow_heldout: bool,
                            real_candidates: Optional[str] = None) -> None:
     path_is_real = is_real_file(path)
     real_flags = [path_is_real or _is_real_record(pred) for pred in predictions]
-    if not path_is_real and not any(real_flags):
-        return
-    if not allow_heldout:
+    marked = path_is_real or any(real_flags)
+    if marked and not allow_heldout:
         raise HeldOutError(f"{path} contains real-set predictions; refused before pre-registration")
-    frozen_records = _load_frozen_candidates(real_candidates, "predictions")
-    frozen = _frozen_candidates_by_id(frozen_records)
+    if not marked and not (allow_heldout and real_candidates):
+        return
+    frozen = _frozen_candidates_by_id(_load_frozen_candidates(real_candidates, "predictions"))
+    # A prediction whose item_id (or its /review parent) is a frozen candidate id is a real prediction even
+    # without a marker: it is verified here, so score_item can score it against its frozen record.
+    real_flags = [f or _frozen_member(pred.get("item_id"), frozen) for f, pred in zip(real_flags, predictions)]
     for pred, is_real in zip(predictions, real_flags):
         if not is_real:
             continue
@@ -434,9 +449,30 @@ def _require_record_tier(pred: dict, rec: dict) -> None:
                                f"record is tier {rec.get('tier', 1)!r}")
 
 
+def _require_verified_pair(pred: dict, rec: dict) -> None:
+    """A verified real record is scored only with a verified prediction for that record, and a verified
+    prediction only against a verified record: a prediction without real markers, or one for another item,
+    cannot be scored against a frozen record, nor a frozen prediction against a relabelled copy."""
+    rec_ok, pred_ok = rec.get("_frozen_verified") is _VERIFIED, pred.get("_frozen_verified") is _VERIFIED
+    pid = pred.get("item_id")
+    if rec_ok and not pred_ok:
+        raise HeldOutError(f"real record {rec.get('id')}: prediction {pid!r} has not been verified against the "
+                           "frozen candidates (guard_real_predictions, --real-candidates)")
+    if pred_ok and not rec_ok:
+        raise HeldOutError(f"real prediction {pid} does not join a verified frozen record")
+    if rec_ok and str(pid) != item_key(rec):
+        raise HeldOutError(f"real prediction {pid!r} is scored against real record {rec.get('id')!r}; "
+                           "a prediction is scored only against its own item")
+
+
 def score_item(pred: dict, rec: dict, gate: Optional[Callable], snapshots: Optional[str], level: str,
                require_transcript: bool = True, redact: bool = True, name_cells: Optional[dict] = None) -> dict:
+    # Both sides of a real item must have passed the frozen-candidates check: the record through load_dataset,
+    # the prediction through guard_real_predictions. Checked here, not only in evaluate, so a library caller
+    # (grounded_reward, train/reward.py::rl_reward, audit.py) cannot score an unguarded real prediction.
     _require_verified_real_record(rec)
+    _require_verified_real_record(pred)
+    _require_verified_pair(pred, rec)
     _require_record_tier(pred, rec)
     label, rev, undirected = _labels(rec)
     from_id, to_id = rec["from"], rec["to"]

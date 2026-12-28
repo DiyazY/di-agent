@@ -102,6 +102,7 @@ def train_assignment(report_path: str) -> dict:
 
 
 def build(paths: list, assignment: dict | None = None, min_minority: int = 1) -> dict:
+    import harness as H  # here, not at the top: harness imports this module
     recs = []
     for p in paths:
         with open(p, encoding="utf-8") as fh:
@@ -109,7 +110,8 @@ def build(paths: list, assignment: dict | None = None, min_minority: int = 1) ->
                 if not line.strip():
                     continue
                 r = json.loads(line)
-                if r.get("source") == "real" or r.get("family") in HELDOUT_FAMILIES:
+                # real by the harness's own rule (source/family "real" in any case, a session-style id)
+                if H.is_real_record(r) or r.get("family") in HELDOUT_FAMILIES:
                     raise SystemExit(f"{p}: {r.get('id')} is not training data (source {r.get('source')!r}, "
                                      f"family {r.get('family')!r}): name cells come from the training split only")
                 if assignment is not None and assignment.get(r.get("scenario")) != "train":
