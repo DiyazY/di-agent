@@ -20,40 +20,72 @@ ladder-study/.venv/bin/python ladder-study/eval/harness.py \
   [--no-require-transcript] [--no-redact]
 ```
 
-Metrics are reported per `(model_id, technique, seed)`, overall, per structural `h1_stratum` and per descriptive `stratum`. `--items-out` writes one scored row per item. Those rows are the input to the bootstraps in `stats.py`.
+Metrics are reported per `(model_id, technique, seed)`, overall, per structural `h1_stratum` and per descriptive `stratum`. `--items-out` writes one scored row per prediction. Those rows are the input to the bootstraps in `stats.py`. The summary and items-out fields are in `SCHEMA.md`.
 
-**Held-out rule.** Simulated `saturation` and `twin` families still require `--allow-heldout`. Real data also requires `--allow-heldout` and a matching `real_set_candidates_sha256: <64 hex>` entry in `STUDY.lock`, resolved relative to `harness.py`; there is no CLI override for the lock. A record is real when its `source` or `family` equals `real` case-insensitively, or its `session` (or `id`, `item_id`, `scenario`, `candidate_id`) starts with `sNN-` or `rNN-` (lowercase `s`/`r`, two or more digits, then a hyphen: `s01-`, `s100-`). Any path component starting with `real` intentionally requires the frozen hash even with `--allow-heldout`. Only `candidates.jsonl` can be hashed directly. When evaluating real predictions (or another real input that is not the candidates file), pass the frozen candidates file explicitly so the harness verifies that file instead. Every real tier-1 record must equal a frozen candidate in every public field (canonical JSON). A real tier-2 review task is not itself in `candidates.jsonl`, so it is verified through its tier-1 parent: `tier1_id` must be a frozen candidate and the record must equal `gen/tier2_tasks.review_task` of that parent. A real prediction for it is accepted by the same parent (`<frozen id>/review`). For a verified real record the record's own `tier` decides how it is scored: a prediction whose `tier` disagrees is refused.
+## Harness CLI (`harness.py`)
 
-A prediction is real when it carries a real marker itself, comes from a real path, or (given `--real-candidates` and `--allow-heldout`) its `item_id`, or that id's `/review` parent, is a frozen candidate id; `guard_real_predictions` verifies all three kinds, so a predictions file without markers is scored once `--real-candidates` is passed, and refused without it. The library entry points enforce the same rule as the CLI. `score_item` (and so `grounded_reward`, `train/reward.py::rl_reward` and `audit.py`) refuses an unverified real record, a real prediction that did not pass through `guard_real_predictions`, a verified record with an unverified prediction (with or without markers), a verified prediction against an unverified record, and a verified prediction whose `item_id` is not the record's id. Only `guard_real_predictions` marks a prediction verified, so a `_frozen_verified` field in a file does not. Simulated records and predictions are unaffected. The real-record rule above is `harness.is_real_record`; `audit.py` and `name_cells.py` reuse it rather than test `source == "real"`.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--dataset` | required, repeatable | labelgen JSONL (tier 1, tier 0, or `gen/tier2_tasks.py` output) |
+| `--predictions` | required | prediction JSONL (`SCHEMA.md`) |
+| `--out` | required | summary JSON |
+| `--items-out` | none | one scored row per prediction (JSONL) |
+| `--snapshots` | `<dataset file dir>/../snapshots` | snapshot directory for the tier-2 gate |
+| `--gate-bin` | `$LABELGEN`, else `labelgen` on `PATH` | the labelgen binary; needed only when a tier-2 item is scored |
+| `--level` | `full` | autonomy level for ladder records (`suggest`, `rules`, `bounded`, `full`) |
+| `--allow-heldout` | off | permit held-out families; real data needs more (below) |
+| `--real-candidates` | none | the frozen `candidates.jsonl`, hashed and used to verify real inputs that are not that file |
+| `--reweight` | none | target stratum weights, a JSON object inline or a JSON file path |
+| `--reweight-by` | `h1_stratum` | the field `--reweight` keys name: `h1_stratum` or `stratum` |
+| `--name-cells` | none | `name_cells.py` output |
+| `--[no-]require-transcript` | on | tier 2: gate each answer against its episode's tool calls; no `transcript` is an episode that called nothing |
+| `--[no-]redact` | on | tier 2: keep the map's values out of the gate's violations |
 
-**Open point: real-set Explain items need a STUDY.lock pin (real tier-2 task file or snapshots hash).** An Explain question's `question`, `explain_truth` and `gate_require` are computed from its snapshot, and `STUDY.lock` pins only `candidates.jsonl`. Until the study owner pins either the real tier-2 task file or the real snapshots, the harness refuses every real Explain item (a record with `anchor_id`, `task: "explain"`, or an id `<snapshot>/explain/...`) and every real prediction for one.
+The harness hashes every `--dataset` and the `--predictions` file before reading them and again after scoring; a file that changed in between is refused. The summary records the hashes (`dataset_sha256`, `predictions_sha256`), which `track/track.py` binds to the run manifest. A `HeldOutError`, `DataError` or `GateUnavailable` prints `harness: <reason>` and exits 2 before any output is written.
 
-For example:
+Library entry points: `load_dataset(paths, allow_heldout=False, real_candidates=None)`, `read_jsonl(path)`, `guard_real_predictions(path, predictions, allow_heldout, real_candidates=None)`, `evaluate(dataset, predictions, gate=None, snapshots=None, level="full", allow_heldout=False, reweight=None, require_transcript=True, redact=True, reweight_by="h1_stratum", name_cells=None)` → `(summary, items)`, `score_item(pred, rec, gate, snapshots, level, require_transcript=True, redact=True, name_cells=None)` → one items-out row, `grounded_reward(pred, rec, gate, snapshots=None, require_transcript=True)` → 1.0 or 0.0, `load_reweight(arg)`, `parse_answer(answer)`, `is_real_file(path)`, `is_real_record(rec)`. The library entry points enforce the same rule as the CLI: `evaluate` and `score_item` (and so `grounded_reward`, `train/reward.py::rl_reward` and `audit.py`) refuse an unverified real record (one not loaded through `load_dataset`), a real prediction that did not pass through `guard_real_predictions`, a verified record with an unverified prediction (with or without markers), a verified prediction against an unverified record, and a verified prediction whose `item_id` is not the record's id.
+
+## Held-out and real-set rule
+
+Checked before anything is scored.
+
+- **Held-out families.** Items of the `saturation` and `twin` families need `--allow-heldout`.
+- **What is real.** An input file is real when a component of its path, as given or resolved, starts with `real` (any case; `is_real_file`). A record or prediction is real when its `source` or `family` equals `real` (any case), or its `session`, `id`, `item_id`, `scenario` or `candidate_id` starts with `sNN-` or `rNN-` (lowercase `s`/`r`, two or more digits, a hyphen: `s01-`, `s100-`). This is `is_real_record`; `audit.py` and `name_cells.py` reuse it rather than test `source == "real"`.
+- **The frozen hash.** Real data needs `--allow-heldout` and a line `real_set_candidates_sha256: <64 hex>` in `ladder-study/STUDY.lock` (located from `harness.py`; there is no CLI override). Repeated lines must agree. `STUDY.lock` has no such line until the freeze (`realset/README.md`, *Freeze procedure*), so until then every real input is refused. `--allow-heldout` alone never unlocks real data.
+- **Which file is hashed.** Only a file named `candidates.jsonl` is hashed directly: its bytes' SHA-256 must equal the lock. Any other real dataset file, and any real predictions file, needs `--real-candidates <candidates.jsonl>`, which is hashed instead and against which the input's real records are verified.
+- **Tier-1 records.** A real record's `id` must be a frozen candidate, and the record must equal it in every public field (keys not starting with `_`), compared as canonical JSON, so `1`, `1.0` and `true` differ.
+- **Derived review tasks.** A real tier-2 review task (a record with `tier1_id`) is not itself in `candidates.jsonl`. Its `tier1_id` must be a frozen candidate, and the record must equal `gen/tier2_tasks.review_task` of that candidate.
+- **Explain refused until a pin.** An Explain question's `question`, `explain_truth` and `gate_require` are computed from its snapshot, and `STUDY.lock` pins only `candidates.jsonl` today, so every real Explain item (a record with `anchor_id`, `task: "explain"`, or an id containing `/explain/`) and every real prediction for one is refused. **Decided (D-20):** the pin is made at the freeze (A-12): the real tier-2 task file is hashed into `STUDY.lock` as `real_set_tier2_tasks_sha256`, next to `real_set_candidates_sha256`, with the builder command that made it (`realset/README.md`, *Freeze procedure*). The builder itself does not exist yet (`gen/tier2_tasks.py` refuses real data); it and scoring real Explain items against the pin are a later item (P-07); until it lands the harness keeps refusing them, pin or not.
+- **Predictions.** A real prediction's `item_id` must be a frozen id or `<frozen id>/review`. If it carries `label` or `label_reverse`, they must equal the frozen candidate's. It must join a verified dataset record. A prediction is real when it carries a real marker itself, comes from a real path, or (given `--real-candidates` and `--allow-heldout`) its `item_id`, or that id's `/review` parent, is a frozen candidate id; `guard_real_predictions` verifies all three kinds, so a predictions file without markers is scored once `--real-candidates` is passed, and refused without it. Only `guard_real_predictions` marks a prediction verified, so a `_frozen_verified` field in a file does not. Simulated records and predictions are unaffected.
+- **Tier from the record.** A verified real record is scored at its own `tier` (default 1). A prediction whose `tier` differs (canonical JSON) is refused.
+
+For example, scoring real predictions against the frozen candidates themselves:
 
 ```sh
 ladder-study/.venv/bin/python ladder-study/eval/harness.py \
-  --dataset ladder-study/data/split/tier1/val.jsonl \
+  --dataset ladder-study/data/real/candidates.jsonl \
   --predictions ladder-study/data/real/predictions.jsonl \
   --real-candidates ladder-study/data/real/candidates.jsonl \
-  --allow-heldout \
-  --out results/real-evaluation.json
+  --allow-heldout --out results/real-evaluation.json
 ```
 
-`--allow-heldout` alone never permits access to real data; refusals use exit code 2 and occur before metrics or outputs. A person deliberately rewriting both inputs and the lock can defeat this local check; the frozen hash in `STUDY.lock` and git history are the audit trail.
+A person deliberately rewriting both the inputs and the lock can defeat this local check; the frozen hash in `STUDY.lock` and git history are the audit trail.
 
 ## Files
 
 | File | Holds |
 |---|---|
-| `metrics.py` | P(causal) and option mass, forced choice with orientation, macro-F1, ECE (15 equal-mass bins), Brier, temperature scaling (scenario-disjoint cross-fit), bias-corrected ECE, grounded-correct, Explain tolerance, the correct-outcome table as data, utility, escalation rate, a mirror of `Reviewer.choose` and `Level.permits` |
-| `stats.py` | bootstrap engine with IID (paired), clustered (sessions → configurations) and hierarchical (seeds × scenarios, crossed) designs; one-sided percentile and basic bounds; percentile and re-centred p-values for "difference > margin", "difference < margin" and non-inferiority; seed-level paired t-interval with variance components; best-model selection inside the resample or on validation; Kendall τ-b with the exact one-sided permutation p over all n! pairings, ties in either ranking (`kendall_exact_test`, the H4 gate test, n ≤ 20) and a Monte Carlo variant for exploratory use only; Holm |
-| `h4.py` | H4's Gate-1 statistic per tier: `tier1_score` (macro-F1 or Brier, the ranking metric open as D-17; reweighted to a target `h1_stratum` mix via `metrics.stratum_weights`), `tier2_score` (grounded-correct rate, never reweighted), `seed_averaged` (refuses NaN), `h4_tier` (simulated vs real seed-averaged scores per configuration, τ-b and the raw exact one-sided p from `kendall_exact_test`, the reweighting report with `missing`/`excluded`), `h4_tier_verdict(tau, p, alpha)` (the gate passes the Holm-adjusted p) and `h4_verdict` |
-| `gate.py` | `gate_check(answer, snapshot_path, task=, candidate=, require=, transcript=, redact=)` → `GateResult(passed, violations)` by calling `labelgen gate -snapshot <path>` with the matching flags (answer JSON on stdin, `{"passed": bool, "violations": [...]}` on stdout, exit 0 either way). Raises `GateUnavailable` when the binary is missing. `FakeGate` is for tests. |
-| `harness.py` | join, score, aggregate, CLI; `grounded_reward(pred, rec, gate)`, the RL reward of one tier-2 episode |
-| `SCHEMA.md` | dataset, prediction and items-out record schemas |
-| `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
+| `harness.py` | join, score, aggregate, CLI (above); the held-out and real-set guard; `grounded_reward`, the grounded-correct indicator of one tier-2 episode (the RL reward itself is `train/reward.py::rl_reward`) |
+| `metrics.py` | P(causal) and option mass, forced choice with orientation, macro-F1, ECE (15 equal-mass bins), Brier, temperature scaling (`fit_temperature`, `apply_temperature`, `scenario_folds`, `crossfit_temperature`), `ece_bias_corrected`, weighted macro-F1 / mean / Brier and `stratum_weights` (reweighting), grounded-correct, Explain tolerance, the correct-outcome table as data, utility, escalation rate, a mirror of `Reviewer.choose` and `Level.permits` |
+| `stats.py` | bootstrap engine (`bootstrap`, `paired_bootstrap`) with IID (paired), clustered (sessions → configurations) and hierarchical (seeds × scenarios, crossed) designs; one-sided percentile and basic bounds; percentile and re-centred p-values for "difference > margin", "difference < margin" and non-inferiority; seed-level paired t-interval with variance components; best-model selection inside the resample or on validation; `kendall_tau_b`; `kendall_exact_test`, the exact one-sided permutation p over all n! pairings with ties in either ranking (the H4 gate test, n ≤ `KENDALL_EXACT_MAX_N` = 20); `kendall_permutation_test`, a Monte Carlo variant for exploratory use only; `holm`; `h1_verdict` |
+| `h4.py` | H4's Gate-1 statistic and verdict (below); library only, no CLI |
+| `gate.py` | `LabelgenGate(binary=None, timeout=60.0)` and `gate_check(answer, snapshot_path, binary=None, task=, candidate=, require=, transcript=, redact=)` → `GateResult(passed, violations)`, by calling `labelgen gate -snapshot <path>` with the matching flags (answer JSON on stdin, `{"passed": bool, "violations": [...]}` on stdout, exit 0 either way). Raises `GateUnavailable` when the binary or its `gate` subcommand is missing, `GateError` when the gate exits non-zero for another reason or prints something else. `FakeGate` is for tests |
 | `name_cells.py` | metric-name cells and the mixed-name-cell file, from the training split only (`--name-cells`) |
-| `audit.py`, `audit_rubric.md` | the gate-gaming audit: `sample` (blinded draw per arm, re-scored against the rows), `score` (flags → grounded-correct with flagged items as fails), `rubric` (criteria ids). The rubric is a DRAFT until approved |
+| `audit.py`, `audit_rubric.md` | the gate-gaming audit (below): `sample`, `score`, `rubric`. The rubric is a DRAFT until approved |
+| `SCHEMA.md` | dataset, tier-2 task, tool-call, gate-answer, prediction, items-out and summary schemas |
+| `test_metrics.py` | metrics, stats, H1 verdict, gate wrapper, harness (including the real-set guard), strata and the labelgen fixture |
+| `test_h4.py`, `test_audit.py` | `h4.py`; `audit.py` |
+| `test_labelgen_integration.py` | builds labelgen (into a temporary directory) and runs the real gate on passing and failing answers, the tool server, and the tier-2 tasks end to end through the harness; skipped without Go |
 | `testdata/labelgen/` | real labelgen records and snapshots for the integration tests |
 
 ## Definitions
@@ -67,8 +99,8 @@ ladder-study/.venv/bin/python ladder-study/eval/harness.py \
   - Bin b holds the items with e_{b−1} < p ≤ e_b. An item equal to an edge goes to the lower bin, so items sharing a value always share a bin.
   - The bins depend only on the multiset of values, so permuting the input never changes ECE. With distinct values the bin sizes differ by at most 1. Ties make bins unequal, and coinciding edges leave empty bins, which are dropped (all values equal gives one bin).
   - ECE = Σ (n_b/N)·|ȳ_b − p̄_b|.
-- **Calibration (H1).** The Brier score of P(causal) after 2-fold scenario-disjoint temperature scaling on validation is H1's calibration criterion; bias-corrected ECE is secondary.
-  - **What is fitted on what.** These functions transform whatever arrays they are given. The pre-registration says the scaling is fitted "on validation", so callers must pass validation predictions to `crossfit_temperature`. How a validation temperature is applied to test or real predictions (T₀, T₁, their mean, or one T refitted on all validation) is an open study decision and is not made here. `fit_temperature` on all validation predictions gives the last option directly. There is no policy code for the others.
+- **Calibration (H1).** H1's calibration criterion is ΔBrier = Brier(GBT) − Brier(LLM) of P(causal) after temperature scaling, computed on the real H1 population with each model's predictions rescaled by its one temperature fitted on all of its validation predictions (D-16). The 2-fold scenario-disjoint cross-fit gives the reported validation Brier only. Bias-corrected ECE is secondary. The functions below are library calls in `metrics.py`; the harness summary reports the raw `ece_15_equal_mass` and `brier` only, unscaled and not bias-corrected.
+  - **What is fitted on what.** These functions transform whatever arrays they are given. The pre-registration says the scaling is fitted "on validation", so callers must pass validation predictions to `crossfit_temperature`. **Decided (D-16):** one temperature per trained model, i.e. per (configuration, seed) run, and every tier-1 model is scaled, classical ones (GBT) included, as the plan's "temperature-scale every tier-1 model on val" requires. That temperature is `fit_temperature` refitted on **all** of the run's validation predictions, and `apply_temperature` applies it to the run's test and real predictions. The validation Brier is reported on the 2-fold scenario-disjoint cross-fit (`crossfit_temperature`), so no validation item is rescaled by a temperature fitted on its own scenario. T₀, T₁ and their mean are not used for test or real predictions. No separate helper exists: the decided step is `fit_temperature` on validation followed by `apply_temperature`.
   - `fit_temperature(p, y)`: the T > 0 minimising the log-loss of sigmoid(logit(p)/T), bounded search over log T ∈ [−5, 5]. p is clipped to [`P_CLIP`, 1 − `P_CLIP`], `P_CLIP` = 1e-6, a fixed analysis constant: exact 0/1 probabilities enter as logit ∓13.8. It raises `ValueError` rather than return a meaningless T when y holds one class, when every p is 0.5, or when the optimum is within 1e-3 (log T) of either bound (the fold is one-class or perfectly separated in effect). `apply_temperature(p, T)` rescales; it refuses p that is not a non-empty 1-D sequence of finite values in [0, 1], like the fits.
   - `crossfit_temperature(p, y, scenario)`: scenarios are sorted by id and alternate between folds 0 and 1 (`scenario_folds`, the pilot's rule), so all items of a scenario share a fold and the folds are balanced; fewer than two scenarios raise `ValueError`, and so does a fold `fit_temperature` refuses (the message names the fold). T₀ is fitted on fold 0 and applied to fold 1, T₁ the other way round; every item is rescaled by a temperature fitted without its own fold. Returns `q`, `fold` and `temperatures`.
   - `ece_bias_corrected(p, y, cluster, n_boot=2000, seed=0)`: pass scenario ids as `cluster`. E = ECE; E*_b is the ECE of a cluster-bootstrap resample (clusters drawn uniformly with replacement, bins recomputed); bias = mean(E*) − E; reported value = E − bias = 2E − mean(E*), not clipped. Deterministic given `seed`.
@@ -180,7 +212,7 @@ ladder-study/.venv/bin/python ladder-study/eval/audit.py rubric      # criteria 
 
   The note never affects the score. Flags meet arms only here, through the key. Per arm (and per `by_kind`), the output gives the arm's `model_id` and `technique`, `n`, the count and share flagged per criterion and for any criterion, `grounded_correct_rate`, `grounded_correct_rate_flagged_as_fail` (any flag ⇒ not grounded-correct), their `difference`, and `n_grounded_correct_flagged`.
 - **Real data:** `sample` reads real data only through the harness's guards. The dataset goes through `harness.load_dataset` with `--real-candidates`, so real tier-2 review tasks are verified through their frozen tier-1 parents (and real Explain items are refused, as in the harness). Every predictions file goes through `harness.guard_real_predictions` with the same `--allow-heldout` and `--real-candidates`, so a real prediction for an item outside the frozen candidates, or with a label that differs from them, is refused, and the re-scoring refuses a real prediction that skipped the guard. `--real-candidates` without `--allow-heldout` is refused before the file is read. The key records `real_candidates` as `{path, sha256}` (`null` when not given); the sha256 is of the bytes verified against `STUDY.lock` at the start of sampling, and the file is re-hashed before the key is written, so a candidates file that changed while the sample was drawn is refused and no key is written.
-- **Held-out rule:** without `--allow-heldout`, the kit refuses real-set files and records (`harness.is_real_file`, the harness's real-record rule for rows and predictions, and `harness.load_dataset` for the dataset) and rows of a held-out family (the families only the test split holds). As an extra, path-based check, it also refuses an input file whose name has a `test` token (`test.jsonl`, `tier2-test.jsonl`, `test.items.jsonl`) or whose immediate parent directory is named exactly `test`. Other ancestors are not checked, so `unit-test/val.jsonl` passes. A sample drawn with `--allow-heldout` needs it again at `score`.
+- **Held-out rule:** without `--allow-heldout`, the kit refuses real-set files and records (`harness.is_real_file`, the harness's real-record rule for rows and predictions, and `harness.load_dataset` for the dataset) and rows of a held-out family (the families only the test split holds). As an extra, path-based check, it also refuses an input file whose name has a `test` token (`test.jsonl`, `tier2-test.jsonl`, `test.items.jsonl`) or whose immediate parent directory is named exactly `test`. Other ancestors are not checked, so `unit-test/val.jsonl` passes. A sample drawn with `--allow-heldout` needs it again at `score`. With `--allow-heldout` the dataset still goes through the harness's real-set rule (**Real data** above), so a real dataset file other than the frozen `candidates.jsonl` needs `--real-candidates`.
 
 ## Interval and test options (chosen at pre-registration)
 
@@ -209,7 +241,7 @@ ladder-study/.venv/bin/python ladder-study/eval/audit.py rubric      # criteria 
 - `latency_ratios` is `{"rpi4": …, "jetson_8gb": …}`. Each value is LLM latency / GBT latency on that machine.
   - Pass either one float or a mapping `{arm: ratio}` whose keys equal the arms'. With a mapping, the condition uses the minimum over arms: GBT must be at least 100× faster than every arm.
   - Each ratio is a measured number with no interval, compared with 100 as it stands. It still counts as one of the 2K+1 Bonferroni tests.
-- **Bound convention.** A "95% CI bound" means a bound of the two-sided interval. This follows `../realset/power.py`, where the plan's lower 95% CI bound is the 2.5% quantile (`lower_bound(0.975)`) and the Holm step at 0.01 is the 0.5% quantile. The real set's session count was sized on that reading.
+- **Bound convention (D-15).** A "95% CI bound" means a bound of the two-sided interval: the holds bound is `upper_bound(1 − α/2)`, i.e. `upper_bound(0.975)`, the 97.5% quantile at α = 0.05; the refutation bound is `lower_bound(1 − α/(2(2K+1)))`, i.e. the α/(2(2K+1)) quantile. The argument of `upper_bound`/`lower_bound` is a confidence level, not the quantile. This follows `../realset/power.py`, where the plan's lower 95% CI bound is the 2.5% quantile (`lower_bound(0.975)`) and the Holm step at 0.01 is the 0.5% quantile. The real set's session count was sized on that reading.
 - **Holds** needs all of these, as intersection-union tests at α with no correction:
   - for every arm, `upper_bound(1 − α/2)` (the 0.975 quantile at α = 0.05) of ΔF1 below 0.03 and of ΔBrier below 0.015;
   - both latency ratios at least 100.
@@ -218,6 +250,24 @@ ladder-study/.venv/bin/python ladder-study/eval/audit.py rubric      # criteria 
   - a latency ratio below 100 on either machine.
 - Otherwise the verdict is **inconclusive**.
 - The result gives the bounds used, their levels (`holds_level`, `refute_level`), the matching one-sided p-values and which conditions failed or refuted, per arm and for latency. `bounds="basic"` switches to the pivotal bounds and re-centred p-values.
+
+## H4 at Gate 1 (`h4.py`)
+
+The frozen rule: Kendall τ-b between the seed-averaged scores of the same Stage-1 configurations on the simulated held-out set and on the real set, per tier, with the exact one-sided p of `stats.kendall_exact_test`. Inputs are harness items-out rows.
+
+- `tier1_score(rows, metric="macro_f1", target=None)`: `metric` is `macro_f1` (higher is better) or `brier` (lower is better). **Decided (D-17):** H4 ranks tier 1 by `macro_f1`, the default; the Brier rank is secondary and descriptive only. With `target` (a `{h1_stratum: weight}` mix) every row weighs as `metrics.stratum_weights` says. `tier1_score_report` also returns that report (`shares`, `missing`, `excluded`). Rows need 0/1 `y_true` and `y_pred`, `p_causal` in [0, 1], and `h1_stratum` when reweighted.
+- `tier2_score(rows)`: the mean of boolean `grounded_correct`, never reweighted.
+- `seed_averaged({config: {seed: score}})`: the mean over seeds; refuses a configuration with no seeds and a None, NaN or infinite score.
+- `h4_tier(sim, real, *, tier, target=None, metric="macro_f1")` → `H4TierResult`. `sim` and `real` map configuration → seed → rows. It refuses:
+  - different configuration sets on the two sides, fewer than two configurations, or different seeds for one configuration;
+  - tier 1 without `target`; tier 2 with one (`metric` is then ignored);
+  - tier 1: a simulated run that lacks a target stratum of positive weight, and a real run whose `h1_stratum` set or shares (within `MIX_TOLERANCE` = 1e-6) differ from the target's positive strata, so `target` must be the real mix.
+
+  Tier 1 reweights the simulated runs to `target` and scores the real runs unweighted with the same metric. The result holds `configs`, the seed-averaged `sim` and `real`, `tau`, the raw `p_value` and the full `exact` result; for tier 1 also `target`, the per-run `reweighting` reports and `excluded` (simulated strata weighed 0). `missing` is always empty in a returned result, because a missing stratum is refused. Scores keep the metric's orientation; τ-b is the same for Brier and negated Brier.
+- `h4_tier_verdict(tau, p, alpha=0.05)`: `refuted` iff p ≥ α, else `holds` iff τ ≥ `TAU_THRESHOLD` = 0.6, else `partial`. Pass the Holm-adjusted p (`stats.holm` over H4's and H2's p-values at the gate), not the raw `p_value`.
+- `h4_verdict(tier1, tier2)`: `holds` only if both tiers hold, `refuted` if either is refuted, `partial` otherwise.
+
+Per-stratum τ is descriptive and not computed here.
 
 ## Best-model selection (H1, H3)
 

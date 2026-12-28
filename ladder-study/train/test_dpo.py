@@ -40,8 +40,12 @@ OTHER = "f" * 64
 
 
 def s1(rec, question, sample, completion, outcome, adapter, seed=SEED, **kw):
+    """A tier-1 sample; ``first_token`` defaults to the completion's first word (the tiny
+    word-level tokenizer's first token; the stop token for an empty completion)."""
+    words = completion.split()
     s = {"item_id": rec["id"], "tier": 1, "question": question, "sample": sample, "completion": completion,
-         "gate_passed": None, "outcome": outcome, "source_adapter_sha256": adapter, "seed": seed}
+         "first_token": words[0] if words else "<|im_end|>", "gate_passed": None, "outcome": outcome,
+         "source_adapter_sha256": adapter, "seed": seed}
     s.update(kw)
     return s
 
@@ -266,12 +270,132 @@ class TestPairs(DpoFixture):
         cfg = self.dcfg(run, tier1_rows(h))
         pairs, rep = D.select_pairs(tier1_rows(h), self.records(cfg), cfg, h)
         self.assertEqual(rep, {"samples": 9, "chosen": 4, "rejected": 4, "items": 4, "items_with_pair": 2, "pairs": 2,
-                               "dropped": {"undecided": 1, "duplicate": 1, "unpaired": 3},
-                               "items_without_pair": {"no_chosen": 1, "no_rejected": 1}})
+                               "dropped": {"undecided": 1, "duplicate": 1, "unpaired": 3, "ambiguous": 0,
+                                           "render_mismatch": 0},
+                               "items_without_pair": {"no_chosen": 1, "no_rejected": 1}, "render_check": False})
         for c, r in pairs:
             self.assertEqual((c["outcome"], r["outcome"]), ("correct", "wrong"))
             self.assertEqual((c["item_id"], c["question"]), (r["item_id"], r["question"]))
         self.assertEqual({(c["item_id"], c["completion"]) for c, _ in pairs}, {(R[0]["id"], "A"), (R[1]["id"], "B")})
+
+    def test_tier1_d18_unreadable_is_rejected(self):
+        # D-18: the tier-1 gate step is a readable letter. The decider's reading makes an
+        # unreadable completion "undecided"; it is rejected (gate step failed), not dropped,
+        # while a readable undecided (action C, defer) is still dropped.
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        self.assertEqual(D.side(s1(R[0], "action", 0, "", "undecided", h), 1), D.REJECTED)            # empty
+        self.assertEqual(D.side(s1(R[0], "action", 0, "the answer is A", "undecided", h), 1), D.REJECTED)  # prose
+        self.assertEqual(D.side(s1(R[0], "action", 0, "D", "undecided", h), 1), D.REJECTED)           # not an option
+        self.assertIsNone(D.side(s1(R[0], "action", 0, "C", "undecided", h), 1))                      # defer
+        # readability is the first token's (the evaluation decider's), not the text's first word
+        self.assertEqual(D.side(s1(R[0], "action", 0, "A,", "correct", h, first_token="A"), 1), D.CHOSEN)
+        self.assertEqual(D.side(s1(R[0], "action", 0, " A", "correct", h, first_token=" A"), 1), D.CHOSEN)
+        self.assertEqual(D.side(s1(R[0], "action", 0, "", "undecided", h, first_token="<|im_end|>"), 1), D.REJECTED)
+        self.assertEqual(D.side(s1(R[2], "orientation", 0, "C", "wrong", h), 1), D.REJECTED)          # unclear, not gold
+        rows = [s1(R[0], "action", 0, "A", "correct", h), s1(R[0], "action", 1, "maybe", "undecided", h),
+                s1(R[0], "action", 2, "C", "undecided", h), s1(R[1], "action", 0, "", "undecided", h)]
+        cfg = self.dcfg(run, rows)
+        pairs, rep = D.select_pairs(rows, self.records(cfg), cfg, h)
+        (c, r), = pairs
+        self.assertEqual((c["completion"], r["completion"]), ("A", "maybe"))
+        self.assertEqual((rep["chosen"], rep["rejected"], rep["dropped"]["undecided"]), (1, 2, 1))
+        self.assertEqual(rep["samples"], rep["chosen"] + rep["rejected"] + rep["dropped"]["undecided"])
+        self.assertEqual(rep["items_without_pair"], {"no_chosen": 1, "no_rejected": 0})
+
+    def test_tier1_outcome_recomputed_every_mislabel_refused(self):
+        # the file's tier-1 outcome must be the decider's reading of the first token, all three ways
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        good = [s1(R[0], "action", 0, "A", "correct", h), s1(R[0], "action", 1, "B", "wrong", h)]
+        bad = {
+            "wrong labelled undecided": s1(R[0], "action", 9, "B", "undecided", h),
+            "defer labelled wrong": s1(R[0], "action", 9, "C", "wrong", h),
+            "wrong labelled correct": s1(R[0], "action", 9, "B", "correct", h),
+            "unreadable labelled wrong": s1(R[0], "action", 9, "", "wrong", h),
+            "unreadable labelled correct": s1(R[0], "action", 9, "\nA", "correct", h, first_token="\n"),
+            "correct labelled undecided": s1(R[0], "action", 9, "A", "undecided", h),
+            "unclear-gold labelled undecided": s1(R[3], "orientation", 9, "C", "undecided", h),
+            "first_token missing": {k: v for k, v in s1(R[0], "action", 9, "A", "correct", h).items()
+                                    if k != "first_token"},
+            "first_token not text": s1(R[0], "action", 9, "A", "correct", h, first_token=None),
+        }
+        for name, row in bad.items():
+            rows = good + [row]
+            cfg = self.dcfg(run, rows)
+            with self.subTest(name), self.assertRaises(D.SampleError):
+                D.select_pairs(rows, self.records(cfg), cfg, h)
+        # the letter is the first token's, not the text's first word
+        rows = good + [s1(R[0], "action", 2, "A,", "correct", h, first_token="A"),
+                       s1(R[0], "action", 3, "", "undecided", h, first_token="<|im_end|>")]
+        cfg = self.dcfg(run, rows)
+        D.select_pairs(rows, self.records(cfg), cfg, h)
+
+    def test_tier1_first_token_must_start_the_completion(self):
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        good = [s1(R[0], "action", 0, "A", "correct", h), s1(R[0], "action", 1, "B", "wrong", h),
+                s1(R[1], "action", 0, "B", "correct", h), s1(R[1], "action", 1, "A", "wrong", h)]
+        forged = {
+            "first token A, completion B": s1(R[0], "action", 9, "B", "correct", h, first_token="A"),
+            "first token A, completion C": s1(R[2], "action", 9, "C", "correct", h, first_token="A"),
+            "empty completion, letter first token": s1(R[0], "action", 9, "", "correct", h, first_token="A"),
+            "empty completion, empty first token": s1(R[0], "action", 9, "", "undecided", h, first_token=""),
+            "stop token, non-empty completion": s1(R[0], "action", 9, "A", "undecided", h, first_token="<|im_end|>"),
+            "empty first token": s1(R[0], "action", 9, "A", "undecided", h, first_token=""),
+        }
+        for name, row in forged.items():
+            rows = good + [row]
+            cfg = self.dcfg(run, rows)
+            with self.subTest(name), self.assertRaises(D.SampleError):
+                D.select_pairs(rows, self.records(cfg), cfg, h)
+        # honest: the text starts with the token; a token ending mid-character decodes with U+FFFD
+        rows = good + [s1(R[0], "action", 2, "A. Record it", "correct", h, first_token="A"),
+                       s1(R[0], "action", 3, "\u00e9t\u00e9", "undecided", h, first_token="\ufffd"),
+                       s1(R[0], "action", 4, "", "undecided", h, first_token="<|endoftext|>")]
+        cfg = self.dcfg(run, rows)
+        D.select_pairs(rows, self.records(cfg), cfg, h)
+
+    def test_tier1_side_decided_by_what_is_trained_qwen(self):
+        from test_reward import qwen_tokenizer
+        tok = qwen_tokenizer()
+        if tok is None:
+            self.skipTest("the pinned Qwen3-0.6B tokenizer is not in the local HF cache, or transformers is missing")
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        # "\nA": first generated token "\n" (no letter at evaluation: rejected), but Qwen3's template trims
+        # it and DPO would train "A" as rejected against the chosen "A. Record it"
+        rows = [s1(R[0], "action", 0, "A. Record it", "correct", h, first_token="A"),
+                s1(R[0], "action", 1, "\nA", "undecided", h, first_token="\n"),
+                s1(R[0], "action", 2, " B", "wrong", h, first_token=" B"),
+                s1(R[1], "action", 0, "B", "correct", h), s1(R[1], "action", 1, "A", "wrong", h)]
+        cfg = self.dcfg(run, rows)
+        unchecked, _ = D.select_pairs(rows, self.records(cfg), cfg, h)
+        self.assertIn("\nA", {r["completion"] for _, r in unchecked})  # what the check prevents
+        pairs, rep = D.select_pairs(rows, self.records(cfg), cfg, h, tokenizer=tok)
+        self.assertEqual(rep["dropped"]["render_mismatch"], 1)
+        self.assertTrue(rep["render_check"])
+        self.assertEqual(sorted((c["completion"], r["completion"]) for c, r in pairs),
+                         [("A. Record it", " B"), ("B", "A")])
+        self.assertEqual(rep["samples"], rep["chosen"] + rep["rejected"] + rep["dropped"]["undecided"]
+                         + rep["dropped"]["render_mismatch"])
+        for c, r in pairs:  # no rejected side trains a letter the decider reads as correct
+            exs = L.encode_turns(tok, D.conversation(r, self.records(cfg)[r["item_id"]], None))[0]
+            first = next(t for t, lab in zip(exs.input_ids, exs.labels) if lab != L.IGNORE_INDEX)
+            self.assertNotEqual(tok.decode([first]).strip(), sft.action_letter(self.records(cfg)[r["item_id"]]))
+
+    def test_tier1_one_rendering_on_both_sides_is_ambiguous(self):
+        run, _ = self.fake_sft_run()
+        h = self.adapter(run)
+        rows = [s1(R[0], "action", 0, "A", "correct", h), s1(R[0], "action", 1, "\nA", "undecided", h, first_token="\n"),
+                s1(R[0], "action", 2, "A", "correct", h), s1(R[0], "action", 3, "B", "wrong", h),
+                s1(R[1], "action", 0, "B", "correct", h), s1(R[1], "action", 1, "A", "wrong", h)]
+        cfg = self.dcfg(run, rows)
+        pairs, rep = D.select_pairs(rows, self.records(cfg), cfg, h)
+        self.assertEqual(rep["dropped"]["ambiguous"], 3)  # "A" twice (chosen) and "\nA" (rejected): one rendering
+        self.assertEqual(rep["dropped"]["duplicate"], 0)
+        self.assertEqual([(c["item_id"], c["completion"]) for c, _ in pairs], [(R[1]["id"], "B")])
+        self.assertEqual(rep["items_without_pair"], {"no_chosen": 1, "no_rejected": 0})
 
     def test_tier2_rule(self):
         run, _ = self.tier2_run()
@@ -553,7 +677,8 @@ class TestRun(DpoFixture):
                                              "gpu_hours": sft_man["gpu_hours"]})
         self.assertEqual(man["budget"]["warm_start_gpu_hours"], sft_man["gpu_hours"])
         self.assertEqual((man["data"]["pairs"], man["data"]["items_with_pair"], man["data"]["dropped"]),
-                         (2, 2, {"undecided": 1, "duplicate": 1, "unpaired": 3}))
+                         (2, 2, {"undecided": 1, "duplicate": 1, "unpaired": 3, "ambiguous": 0, "render_mismatch": 0}))
+        self.assertIs(man["data"]["render_check"], True)  # main runs it with the student's tokenizer
         self.assertEqual([Path(d["path"]).name for d in man["datasets"]], ["train.jsonl", "samples.jsonl"])
         self.assertEqual({d["hashed_at"] for d in man["datasets"]}, {"read"})
         self.assertEqual(man["training"]["adapter_sha256"], L.adapter_sha256(self.root / "dpo" / L.ADAPTER_DIR))

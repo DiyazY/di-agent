@@ -51,6 +51,22 @@ class TestTier1Outcome(unittest.TestCase):
                 self.assertEqual(RO.tier1_outcome(rec, q, text), want)
 
 
+class TestTier1RowReading(unittest.TestCase):
+    def test_row_outcome_reads_the_first_generated_token(self):
+        rec = RECORDS[0]  # action gold A
+        real = RO.tier1_turn
+        rows = {}
+        for text, first in (("A", "A"), ("A", "<|im_end|>"), ("A,", "A"), ("\nA", "\n")):
+            RO.tier1_turn = lambda policy, tok, r, q, seed, t=text, f=first: RO.Turn((1,), (2,), t, first_token=f)
+            try:
+                rows[(text, first)] = SA._tier1_row(None, None, rec, "action", 0, 0, {"dropped": {"think_tag": 0}})
+            finally:
+                RO.tier1_turn = real
+        self.assertEqual({k: (r["first_token"], r["outcome"]) for k, r in rows.items()},
+                         {("A", "A"): ("A", M.CORRECT), ("A", "<|im_end|>"): ("<|im_end|>", M.UNDECIDED_OUTCOME),
+                          ("A,", "A"): ("A", M.CORRECT), ("\nA", "\n"): ("\n", M.UNDECIDED_OUTCOME)})
+
+
 class TestDpoCharges(DpoFixture):
     """dpo.py's side: the sampling record must match the samples; the arm's ledger is charged in full."""
 
@@ -257,6 +273,10 @@ class TestTier1Sampler(DpoFixture):
             D.check_sample(row, cfg, warm.adapter_sha256, records.get(row["item_id"]), f"row {i}")
         self.assertEqual([r["sample"] for r in rows], list(range(5)))
         self.assertEqual({r["source_adapter_sha256"] for r in rows}, {warm.adapter_sha256})
+        for row in rows:  # the outcome is the decider's reading of the first generated token, as DPO recomputes it
+            self.assertTrue(row["completion"].startswith(row["first_token"]) or row["first_token"] == tok.eos_token)
+            self.assertEqual(row["outcome"], RO.tier1_outcome(records[row["item_id"]], row["question"],
+                                                              row["completion"], row["first_token"]))
         sha = hashes[L.hash_key(cfg.preference_samples)]
         D.read_sampling_record(cfg.preference_samples, sha, warm.adapter_sha256, cfg)
         self.assertEqual((rec["status"], rec["samples_per_prompt"], rec["temperature"], rec["max_new_tokens"],

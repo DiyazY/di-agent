@@ -189,19 +189,34 @@ exact map (with explanations) at the review's cycle, for tier-2 replay.
    cd ladder-study/data/real
    shasum -a 256 candidates.jsonl
    find snapshots -type f -name '*.json' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256   # snapshot set
+   shasum -a 256 <real tier-2 task file>   # D-20; TBD: the builder does not exist yet (see below)
    ```
+
+   **The real tier-2 task file (D-20) — builder TBD.** No tool builds it yet:
+   `gen/tier2_tasks.py` refuses real data (`gen/split.py` rejects any path component
+   starting with `real` and any record with `source: real`), reads `tier1/`, not
+   `candidates.jsonl`, and writes a train/val/test split. Before the freeze (A-12) a builder
+   must produce **one** real tier-2 task file from the frozen `candidates.jsonl` and
+   snapshots. That builder and the harness check against the pin are delivered by P-07.
+   Until then `<real tier-2 task file>` and its command are placeholders.
 
 3. Record in `ladder-study/STUDY.lock` (Task 0.4 creates it; add the block if absent):
 
    ```
    real_set_candidates_sha256: <hash of candidates.jsonl>
    real_set_snapshots_sha256: <hash of the snapshot set>
+   real_set_tier2_tasks_sha256: <hash of the real tier-2 task file>   # TBD until P-07
+   real_set_tier2_tasks_command: <builder command with every argument it took>   # TBD until P-07
    real_set_frozen: <YYYY-MM-DD>
    real_set_sessions: <n>  real_set_tier1_items: <n>  real_set_positive_share: <x>
    real_set_stop_criterion: met | not met (6-week cap)
    ```
 
-   and commit `STUDY.lock` alone, so the commit date is the freeze date.
+   and commit `STUDY.lock` alone, so the commit date is the freeze date. The tier-2 task
+   lines (D-20) pin the real Explain questions, whose question, truth and gate requirements
+   are computed from the snapshots: the hash pins the file, and the recorded command and
+   arguments make it reproducible. Scoring real Explain items against the pin is a later
+   harness change (P-07, see `eval/README.md`, *Explain refused until a pin*).
 4. Record the freeze in the study's private log (hashes, counts, Stop Criterion), and
    commit `sessions.json` (the sessions as run) with the frozen set: until then it is
    generated, not committed.
