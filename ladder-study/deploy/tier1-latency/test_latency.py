@@ -300,10 +300,11 @@ class ClassicalArm(Tmp):
     def test_existing_out_refused(self):
         out = self.root / "exists"
         out.mkdir()
+        (out / "keep.txt").write_text("mine")
         rc, err = self.latency(out)
         self.assertEqual(rc, 2)
-        self.assertIn("exists", err)
-        self.assertEqual(list(out.iterdir()), [])
+        self.assertIn("exists; choose another --out", err)
+        self.assertEqual([p.name for p in out.iterdir()], ["keep.txt"])
 
     def test_saved_model_sha_mismatch_refused(self):
         import shutil
