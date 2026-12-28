@@ -312,7 +312,7 @@ One scored row per prediction. This is the input to the `stats.py` bootstraps.
 | `name_cell` | the item's metric-name cell (`name_cells.name_cell`: end names `metric@kind` or the node metric, `a -> b` directed, sorted `a <-> b` undirected) |
 | `name_cell_mixed`, `name_cell_seen` | with `--name-cells`: whether the training split holds the cell with both classes, and at all; null without |
 | `kind` | `tier1`, `tier2`, `explain`, `ladder` |
-| `p_causal`, `option_mass`, `decision_share`, `low_mass`, `defined` | tier 1/2 |
+| `p_causal`, `p_causal_raw`, `option_mass`, `decision_share`, `low_mass`, `defined` | tier 1/2. `p_causal` is the value scored (Brier, ECE, calibration): the plan's rule "An item below `MinOptionMass` gets P(causal) = 0.5" — 0.5 when `low_mass` or not `defined`, else the renormalised P(causal). `p_causal_raw` is the renormalised value itself |
 | `confirm`, `end`, `correct`, `y_true`, `y_pred`, `wrong_orientation`, `no_orientation` | forced choice (tier 1); tier 2 has `confirm`, `end`, `correct`, `y_true`, `y_pred` from the answer's decision |
 | `action`, `outcome`, `constant_correct` | tier 2: the answer's action (`undecided` if missing or unknown), its outcome, and whether each constant decision (`reject`, `confirm_from`, `confirm_to`) would have been correct |
 | `template`, `answer_key` | explain: the template and the truth as the majority baseline compares it |
@@ -349,7 +349,8 @@ blocks below that apply:
 - `tier1`: `n`, `n_positive`, `macro_f1`, `ece_15_equal_mass`, `brier`, `accuracy`,
   `n_low_option_mass`, `n_undefined`, `n_wrong_orientation`,
   `n_undirected_confirm_without_orientation`, `mean_option_mass`, `mean_decision_share`
-  (raw probabilities: no temperature scaling, no ECE bias correction);
+  (raw probabilities: no temperature scaling, no ECE bias correction; an item below `MinOptionMass` or with an
+  undefined P(causal) enters Brier and ECE at 0.5, the plan's rule);
 - `ladder`: `n`, `level`, `utility_mean`, `utility_total`, `escalation_rate`, `outcomes`,
   `actions`;
 - `cost`: `median_latency_ms`, `peak_mem_mb`, `median_energy_j` (null when no prediction
