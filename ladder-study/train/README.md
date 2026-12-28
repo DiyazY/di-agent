@@ -92,7 +92,13 @@ DPO (Task 1.7), choices the plan does not fix:
   is refused unless it equals `rollout.tier1_outcome` on its `first_token` (correct, wrong and undecided all
   recomputed; nothing is trusted from the file). One rendering on both sides (edge whitespace is not identity, but
   "\nA" has first token "\n" and no letter while "A" is correct) is dropped from both sides as `ambiguous`; a
-  tier-2 episode on both sides still refuses the file.
+  tier-2 episode on both sides still refuses the file. A tier-1 `first_token` must start its completion (or be a stop
+  token, no letter, for an empty completion; a token ending mid-character only up to its U+FFFD), as every
+  `sample.py` row does -- else the file is refused (`check_first_token`). The side must be decided by what is
+  trained: the template may rewrite a completion (Qwen3 trims "\nA" to "A"), so a sample whose rendered training
+  target's first token (`loop.encode_turns`, as the loss encodes it) reads another letter than its `first_token` is
+  dropped (`dropped.render_mismatch`, not refused, so honest files load). `dpo.py` always runs this with the
+  student's tokenizer (`data.render_check: true`); samples = chosen + rejected + undecided + render_mismatch.
 - Pairs per item: min(#distinct chosen, #distinct rejected), each distinct completion in at most one pair, chosen by a
   shuffle seeded with (seed, item key); identical completions count once per side; one completion on both sides
   refuses the file. Identity is what the template renders: tier-1 text stripped at the edges; tier-2 tools plus turns
