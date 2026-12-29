@@ -602,8 +602,8 @@ class TestVariant(unittest.TestCase):
     def test_audit_n(self):
         def f(k):
             k["n"] = 99
-            for b in list(k["items"])[:2]:
-                del k["items"][b]
+            for arm in k["arms"]:  # one item fewer per arm, so the key's shape still checks
+                del k["items"][next(b for b, it in sorted(k["items"].items()) if it["arm"] == arm)]
         self.refused2("audit: n = 99", *self.edited("key", f, "n"))
 
     def test_audit_draft_rubric(self):
