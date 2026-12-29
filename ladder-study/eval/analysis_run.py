@@ -3,17 +3,22 @@
     # phase 1: score every held-out file once, run every test; Gate 1 not final (audit pending)
     python ladder-study/eval/analysis_run.py score --manifest results/stage1/manifest.json \
         --study-lock ladder-study/STUDY.lock --inputs results/stage1/inputs.json --gate-bin <pinned labelgen>
-    # audit.py sample / rate / score on phase 1's H2 items files, then
-    # phase 2: add the gate-gaming audit; recompute from phase 1's rows (no re-scoring); final record
+    # audit.py sample (draw seed and model seed from the manifest's config.audit) and rating, then
+    # phase 2: re-derive the draw, recompute the audit score, recompute from phase 1's rows (no re-scoring)
     python ladder-study/eval/analysis_run.py audit --manifest results/stage1/manifest.json \
-        --study-lock ladder-study/STUDY.lock --audit-key <key.json> --audit-score <audit.py score output>
+        --study-lock ladder-study/STUDY.lock --audit-key <key.json> --blinded <blinded.jsonl> --flags <flags.jsonl> \
+        [--audit-score <audit.py score output>] --gate-bin <the same labelgen>
 
-Everything is written next to the analysis manifest (``D``): the ledger ``<run_id>.<sha16>.analysis-ledger.jsonl``,
-``analysis-items/`` (every scored file's harness rows), ``analysis-phase1.json`` + ``report-phase1.md``, and after
-phase 2 ``analysis.json`` + ``report.md`` (the plan's ``results/stage1/report.md`` when D is ``results/stage1``).
-Each is write-once. The module computes nothing the other modules compute: it wires ``harness``,
-``calibrate.apply_T_all``, ``gate1``, ``h4``, ``stats``, ``track`` and ``audit`` and refuses inputs that would make the
-wiring wrong. CLI exit 2 on a refusal, with a message and no traceback.
+Everything lives in the study's one results directory, ``R`` = ``<STUDY.lock's directory>/results/stage1`` (fixed:
+the lock must be the harness's own), and the analysis manifest must sit under ``R``: the ledger
+``R/analysis-ledger.jsonl``, ``R/analysis-items/`` (every scored file's harness rows, listed with their sha256 in the
+phase-1 record's ``items_files``), ``analysis-phase1.json`` + ``report-phase1.md``, and after phase 2
+``analysis.json`` + ``report.md`` (the plan's ``results/stage1/report.md``). Each is write-once. Configuration ids
+must match ``ID_RE`` (``[A-Za-z0-9_-]+``; they name files: an id like ``qwen3-1.7b`` is refused, a dot goes in a
+field) and seed keys must be canonical integers, checked before the ledger exists. The module computes nothing the
+other modules compute: it wires ``harness``, ``calibrate.apply_T_all``, ``gate1``, ``h4``, ``stats``, ``track`` and
+``audit`` and refuses inputs that would make the wiring wrong. CLI exit 2 on a refusal, with a message and no
+traceback.
 
 Frozen plan text implemented (``small-models-review-ladder-plan.md``, frozen 2026-12-04; quoted in ``PLAN``):
 Task 1.10 (all five bullets); Gate 1; §Falsification thresholds rows H1, H2, H4; §Multiplicity (Holm, Selection,
@@ -24,20 +29,27 @@ them". Decisions applied: D-13, D-15, D-16, D-17, D-19(ii), D-20. Open decisions
 default: D-25(a) ``h2_comparator``, D-26 ``h4_include_classical``, D-24 ``d24_tier2_distill_reasoning``; D-25(b)
 ``h4_rule`` (default ``d13`` as gate1 has it).
 
-**Score once, per study (tamper-evident, not tamper-proof).** Before any held-out file is read, phase 1 creates the
-ledger with ``O_CREAT|O_EXCL``; a second phase-1 attempt for this analysis manifest, or for any analysis manifest in
-the same directory, is refused whatever else changed. Every attempt appends its start (input digests) and its end
-(completed, or refused at step X after scoring N files, with the message). Phase 2 needs phase 1 completed, reads the
-rows phase 1 wrote (re-hashed against phase 1's record) and never scores; it may be retried after a refusal (it
-reads no new data) and is refused once completed. Someone who deletes the ledger defeats this; the ledger and the
-records are committed with the study's private log, which is the audit trail.
+**Score once, per study (tamper-evident, not tamper-proof).** Before any held-out file is read, phase 1 creates
+``R/analysis-ledger.jsonl`` with ``O_CREAT|O_EXCL``. Once any phase 1 has started there, every further phase 1 is
+refused, whatever the manifest, and a manifest outside ``R`` is refused, so no second run can be made beside the
+canonical one in the same study checkout. Every attempt appends its start (input digests, gate) and its end
+(completed with the record and items digests, or refused at step X after scoring N files, with the message; an
+interrupt is recorded too, a SIGKILL leaves a start without an end, which phase 2 treats as "phase 1 did not
+complete"). Lines are hash-chained (``prev_sha256``). Phase 2 accepts only phase-1 start → phase-1 completed followed
+by phase-2 attempts, cross-checks the phase-1 record's digest, inputs and items list against the ledger, re-hashes
+the items, never scores, asserts that its recomputed non-audit results equal phase 1's, may be retried after a
+refusal and is refused once completed. Each record holds the STUDY.lock sha256 and the ledger's sha256 when it was
+written. Residual risk, procedural: copying the whole study tree (or deleting the ledger) and running again is not
+detectable here; the ledger and records are committed with the study's private log, which is the audit trail. A
+mechanical failure after scoring burns the run; recovery is a logged deviation (a new ledger with the old one kept).
 
 **Two phases (the audit).** ``audit.py sample`` draws from harness items-out rows of one ``(model_id, technique)``
-per arm plus that run's predictions file and the dataset, so it needs this run's scored rows first. Phase 1 writes
-them (``analysis-items/``); the audit key must name, per H2 arm, the items file of one seed (same sha256 as phase 1
-wrote), the predictions sha256 phase 1 scored for that seed, the frozen held-out tier-2 file, ``n = 100``,
-``allow_heldout``, a non-draft rubric whose sha256 the score output repeats; the score output must be the key's
-(blinded sha256, n, arms). A confirmatory Gate-1 record exists only after phase 2.
+per arm, so it needs this run's scored rows first. The draw seed and the audited model seed are the analysis
+manifest's ``config.audit`` (fixed before phase 1). Phase 2 checks the key (n = 100, ``allow_heldout``, approved
+rubric, the frozen tier-2 file, no real data, those seeds, each arm = H2's arm at that model seed with phase 1's
+items file and scored predictions), re-derives the draw with ``audit.sample`` and refuses a different item set,
+recomputes the score with ``audit.score`` from the key, blinded and flags files (a given score file must equal it),
+and uses that score. A confirmatory Gate-1 record exists only after phase 2.
 
 **Confirmatory status propagates.** The Gate-1 block is labelled non-confirmatory (with every reason) when any run
 it uses (H2's arms, H4's configurations; validation run or held-out generation manifest) records ``confirmatory``
@@ -116,13 +128,18 @@ HELDOUT_MANIFEST_FIELDS = (
     "model_id, technique, seed, tier, prompt_sha256, student_checkpoint_id/revision = the validation run's",
     "config.validation_run = {run_id, manifest_sha256} of the validation run",
     "config.confirmatory: a boolean",
-    f"config.{{{', '.join(COMPARED_CONFIG)}}} and config.adapter.sha256 equal to the validation run's, where it has them",
+    "required on both sides and equal: model_id, technique, prompt_sha256; LLM: base (student pin) and "
+    "config.chat_template.kwargs.enable_thinking; tier-1 LLM: config.reading; trained: config.adapter.sha256",
+    f"config.{{{', '.join(COMPARED_CONFIG)}}} equal to the validation run's where it records them",
     "config.calibration starting with 'none' (raw predictions; T_all is applied here)",
 )
 PHASE1_RECORD, PHASE1_REPORT = "analysis-phase1.json", "report-phase1.md"
 FINAL_RECORD, FINAL_REPORT = "analysis.json", "report.md"
 ITEMS_DIR = "analysis-items"
-LEDGER_GLOB = "*.analysis-ledger.jsonl"
+LEDGER_NAME = "analysis-ledger.jsonl"
+RESULTS_SUBDIR = ("results", "stage1")  # the study's one results directory, under STUDY.lock's directory
+ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # configuration ids end up in file names: no dots, slashes or separators
+GENESIS = hashlib.sha256(b"").hexdigest()  # the previous-line digest of the ledger's first line
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 
 PLAN = {
@@ -332,7 +349,9 @@ def technique_family(technique: str) -> str:
 # --- the ledger -----------------------------------------------------------------------------------------------------
 
 class Ledger:
-    """Append-only JSON lines next to the analysis manifest (module docstring, *Score once*)."""
+    """Append-only, hash-chained JSON lines at the study's one ledger path (module docstring, *Score once*): every
+    line carries ``prev_sha256``, the sha256 of the previous line's bytes (``GENESIS`` for the first), so a line
+    edited, removed or inserted by hand breaks the chain unless every later line is rewritten too."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -342,24 +361,51 @@ class Ledger:
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError as e:
-            raise Refused(f"once only: {path} exists; this analysis manifest has already been scored") from e
+            raise Refused(f"once only: {path} exists; this study has already been scored") from e
         os.close(fd)
         led = cls(path)
         led.append(start)
         return led
 
+    def _lines(self) -> list:
+        data = _read(self.path, "ledger")
+        return [ln for ln in data.split(b"\n") if ln]
+
     def append(self, event: dict) -> None:
+        lines = self._lines()
+        prev = _sha(lines[-1]) if lines else GENESIS
         with open(self.path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(_clean({"at": _now(), **event}), sort_keys=True) + "\n")
+            f.write(json.dumps(_clean({"at": _now(), **event, "prev_sha256": prev}), sort_keys=True) + "\n")
             f.flush()
             os.fsync(f.fileno())
 
     def events(self) -> list:
-        return _jsonl(str(self.path), _read(self.path, "ledger"))
+        """The events, after checking the hash chain."""
+        out, prev = [], GENESIS
+        for n, ln in enumerate(self._lines(), 1):
+            e = _loads(ln, f"ledger {self.path} line {n}")
+            if not isinstance(e, dict) or e.get("prev_sha256") != prev:
+                raise Refused(f"ledger: {self.path} line {n} breaks the hash chain (edited, removed or inserted)")
+            out.append(e)
+            prev = _sha(ln)
+        return out
+
+    def sha256(self) -> str:
+        return _sha(_read(self.path, "ledger"))
 
 
-def ledger_path(manifest_path: str, manifest: dict, manifest_sha: str) -> Path:
-    return Path(manifest_path).resolve().parent / f"{manifest['run_id']}.{manifest_sha[:16]}.analysis-ledger.jsonl"
+def results_dir(lock_path: str) -> Path:
+    """The study's one results directory: ``<STUDY.lock's directory>/results/stage1`` (the lock is the harness's
+    own, so this is fixed per study checkout)."""
+    return Path(lock_path).resolve().parent.joinpath(*RESULTS_SUBDIR)
+
+
+def check_manifest_location(manifest_path: str, rdir: Path) -> None:
+    try:
+        Path(manifest_path).resolve().relative_to(rdir)
+    except ValueError as e:
+        raise Refused(f"once only: the analysis manifest {manifest_path} is not under the study's results directory "
+                      f"{rdir}; the analysis run (and its one ledger) lives there") from e
 
 
 # --- spec shape (every malformed spec is a Refused, never a traceback) ----------------------------------------------
@@ -421,6 +467,8 @@ def check_spec_shape(spec) -> None:
     if not configs:
         raise Refused("inputs: configs is empty")
     for cid, c in configs.items():
+        if not ID_RE.fullmatch(cid):
+            raise Refused(f"inputs: configuration id {cid!r} must match {ID_RE.pattern} (ids name files)")
         _type(c, dict, f"configs.{cid}")
         _keys(c, {"tier", "model_class", "runs"}, set(), f"configs.{cid}")
         _type(c["tier"], int, f"configs.{cid}.tier")
@@ -465,6 +513,9 @@ def load_analysis_manifest(path: str) -> tuple:
                       "a configuration to its runs)")
     for cid, e in sel.items():
         where = f"analysis manifest: selected_configs.{cid}"
+        if not ID_RE.fullmatch(cid):
+            raise Refused(f"{where}: configuration ids must match {ID_RE.pattern} (they name files; put dots, e.g. "
+                          "'qwen3-1.7b', in fields, not in ids)")
         if not isinstance(e, dict) or not {"technique", "prompt_variant", "base", "runs"} <= set(e):
             raise Refused(f"{where} must give technique, prompt_variant, base and runs")
         if not isinstance(e["technique"], str) or not isinstance(e["runs"], dict) or not e["runs"]:
@@ -475,9 +526,14 @@ def load_analysis_manifest(path: str) -> tuple:
         if "exploratory" in e and not isinstance(e["exploratory"], bool):
             raise Refused(f"{where}.exploratory must be a boolean")
         for s, r in e["runs"].items():
-            if not re.fullmatch(r"-?[0-9]+", str(s)) or not isinstance(r, dict) \
+            if not re.fullmatch(r"0|-?[1-9][0-9]*", str(s)) or not isinstance(r, dict) \
                     or not isinstance(r.get("run_id"), str) or not SHA_RE.fullmatch(str(r.get("manifest_sha256"))):
-                raise Refused(f"{where}.runs.{s} must be {{run_id, manifest_sha256}} keyed by an integer seed")
+                raise Refused(f"{where}.runs.{s} must be {{run_id, manifest_sha256}} keyed by a canonical integer seed")
+    aud = (m.get("config") or {}).get("audit")
+    if not isinstance(aud, dict) or set(aud) != {"draw_seed", "model_seed"} \
+            or not all(isinstance(aud[k], int) and not isinstance(aud[k], bool) for k in aud):
+        raise Refused(f"analysis manifest {path}: config.audit must be {{draw_seed, model_seed}} (integers), fixed "
+                      "before phase 1: the gate-gaming audit's random draw seed and the model seed it audits")
     return m, _sha(data), sel
 
 
@@ -575,7 +631,7 @@ def load_val_run(run_dir: str, cid: str, c: dict, sel: dict, seed: int) -> dict:
     # a held-out dataset path is refused by track.validate_heldout above (not an analysis run) and by the
     # analysis_run check: selection is on validation only
     for f, w in (("tier", c["tier"]), ("technique", sel["technique"]), ("seed", seed)):
-        if str(m[f]) != str(w) or (f == "seed" and m[f] != w):
+        if str(m[f]) != str(w):  # str: a seed 0.0 or True is not the seed 0 or 1
             raise Refused(f"validation run: {where}: manifest {f} {m[f]!r}, the configuration says {w!r}")
     cfg = m.get("config") or {}
     if cfg.get("variant") != sel["prompt_variant"]:
@@ -711,7 +767,30 @@ def load_latency(data: bytes, path: str) -> dict:
 
 # --- held-out generation manifests ----------------------------------------------------------------------------------
 
-def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha: str) -> dict:
+def required_identity(m: dict, tier: int, model_class: str, technique: str) -> dict:
+    """The identity fields a run must record (``REQUIRED_IDENTITY``), or ``Refused``: model_id, technique,
+    prompt_sha256 always; for an LLM the base (student pin) and the thinking mode (``chat_template.kwargs.
+    enable_thinking``), and at tier 1 the letter reading (``reading``; a tier-2 decision is the gated answer, so tier
+    2 records none); for a trained technique the adapter sha256."""
+    cfg = m.get("config") or {}
+    got = {"model_id": m.get("model_id"), "technique": m.get("technique"), "prompt_sha256": m.get("prompt_sha256")}
+    if model_class == "llm":
+        got.update(base=_base(m), thinking=thinking(cfg))
+        if tier == 1:
+            got["reading"] = cfg.get("reading")
+    if technique in TRAINED_TECHNIQUES:
+        got["adapter_sha256"] = (cfg.get("adapter") or {}).get("sha256")
+    missing = sorted(k for k, v in got.items() if v is None or (k == "thinking" and not isinstance(v, bool)))
+    if missing:
+        raise Refused(f"identity: {missing} not recorded (required on the validation run and the held-out manifest)")
+    return got
+
+
+REQUIRED_IDENTITY = "model_id, technique, prompt_sha256; LLM: base, thinking; tier-1 LLM: reading; trained: adapter"
+
+
+def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha: str, tier: int,
+                           model_class: str, technique: str) -> dict:
     """``HELDOUT_MANIFEST_FIELDS``: the held-out predictions' own generation manifest, bound to the selected
     validation run (same checkpoint, prompt and reading: so D-19(ii)'s after-reasoning reading, checked on the
     validation run, holds for the held-out predictions too)."""
@@ -735,13 +814,21 @@ def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha
         raise Refused(f"held-out manifest: {where}: config.validation_run does not name its validation run")
     if not isinstance(cfg.get("confirmatory"), bool):
         raise Refused(f"held-out manifest: {where}: config.confirmatory must be a boolean")
+    try:
+        theirs = required_identity(vm, tier, model_class, technique)
+    except Refused as e:
+        raise Refused(f"held-out manifest: {where}: its validation run: {e}") from None
+    try:
+        mine = required_identity(hm, tier, model_class, technique)
+    except Refused as e:
+        raise Refused(f"held-out manifest: {where}: {e}") from None
+    if mine != theirs:
+        diff = sorted(k for k in mine if mine[k] != theirs[k])
+        raise Refused(f"held-out manifest: {where}: identity {diff} differs from the validation run's")
     for k in COMPARED_CONFIG:
         if k in vcfg and cfg.get(k) != vcfg[k]:
             raise Refused(f"held-out manifest: {where}: config.{k} differs from the validation run's (the held-out "
                           "predictions must come from the selected checkpoint, prompt and reading)")
-    va = (vcfg.get("adapter") or {}).get("sha256")
-    if va is not None and (cfg.get("adapter") or {}).get("sha256") != va:
-        raise Refused(f"held-out manifest: {where}: adapter sha256 differs from the validation run's")
     cal = cfg.get("calibration")
     method = cal.get("method") if isinstance(cal, dict) else cal
     if not isinstance(method, str) or not method.lower().startswith("none"):
@@ -1208,14 +1295,14 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
     check_lock_is_harness_lock(lock_path)
     lock_bytes = _read(lock_path, "STUDY.lock")
     lock_text = lock_bytes.decode("utf-8", errors="replace")
+    rdir = results_dir(lock_path)
+    check_manifest_location(manifest_path, rdir)
     manifest, manifest_sha, selected = load_analysis_manifest(manifest_path)
-    mdir = Path(manifest_path).resolve().parent
-    out = _outputs(mdir)
-    led_path = ledger_path(manifest_path, manifest, manifest_sha)
-    others = sorted(p.name for p in mdir.glob(LEDGER_GLOB))
-    if others:
-        raise Refused(f"once only: {mdir} already holds an analysis ledger {others}; one analysis run per study "
-                      "directory (a second attempt is refused whatever else changed)")
+    out = _outputs(rdir)
+    led_path = rdir / LEDGER_NAME
+    if led_path.exists() or led_path.is_symlink():
+        raise Refused(f"once only: {led_path} exists; a phase 1 has already started for this study (any manifest, "
+                      "any directory): the study is scored once")
     for p in out.values():
         if p.exists() or p.is_symlink():
             raise Refused(f"once only: {p} exists; the analysis outputs are write-once")
@@ -1224,6 +1311,10 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
     check_spec_shape(spec)
     check_spec(spec, selected, manifest)
     configs, arms = spec["configs"], spec["h2_arms"]
+    aud = manifest["config"]["audit"]
+    for role in ("rl", "distill"):
+        if aud["model_seed"] not in [r["seed"] for r in configs[arms[role]]["runs"]]:
+            raise Refused(f"audit: config.audit.model_seed {aud['model_seed']} is not a seed of H2's {role} arm")
     inputs = {"analysis_manifest": {"path": manifest_path, "sha256": manifest_sha},
               "study_lock": {"path": lock_path, "sha256": _sha(lock_bytes)},
               "inputs_spec": {"path": inputs_path, "sha256": _sha(spec_bytes)}}
@@ -1279,21 +1370,7 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
             if r["sensitivity"] is None:
                 raise Refused(f"sensitivity: configuration {cid!r} seed {r['seed']}: H2's arms need their "
                               "--hidden-exact-p 0 predictions")
-    if _gate is not None:
-        gate, gate_info = _gate, {"injected": True, **(_gate_info or {"pinned": False})}
-        gate_reasons = ["gate injected (tests only)"]
-    else:
-        if str(STUDY / "train") not in sys.path:
-            sys.path.insert(0, str(STUDY / "train"))
-        import rollout as RO  # noqa: E402  (torch-free; train/rollout.py's pinned-labelgen record)
-        if not gate_bin:
-            raise Refused("gate: --gate-bin (the labelgen built at STUDY.lock's di_agent_commit) is required")
-        try:
-            gate_info = RO.labelgen_info(gate_bin)
-            RO.require_pinned(gate_info)
-        except (RO.RolloutError, RO.GateNotPinned) as e:
-            raise Refused(f"gate: {e}") from e
-        gate, gate_reasons = LabelgenGate(gate_info["path"]), []
+    gate, gate_info, gate_reasons = _the_gate(gate_bin, _gate, _gate_info)
     env = {"spec": spec, "configs": configs, "runs": runs, "selected": selected, "inputs": inputs, "out": out,
            "lock_text": lock_text, "lock_path": lock_path, "manifest": manifest, "cfg_meta": cfg_meta, "nc": nc,
            "t_all": t_all, "gate": gate, "gate_info": gate_info, "gate_reasons": gate_reasons,
@@ -1302,6 +1379,7 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
     progress = {"step": "ledger", "n_scored": 0}
     led = Ledger.create(led_path, {"event": "start", "phase": 1, "inputs": dict(inputs),
                                    "gate": {k: gate_info.get(k) for k in ("path", "sha256", "pinned", "injected")}})
+    env["ledger"] = led
     try:
         record = _phase1_body(env, progress)
     except BaseException as e:
@@ -1310,8 +1388,26 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
         raise
     led.append({"event": "end", "phase": 1, "state": "completed", "n_scored": progress["n_scored"],
                 "record": {"path": str(out["phase1"]), "sha256": record["_sha256"]},
-                "items_sha256": record["context"]["items_sha256"]})
+                "items_files": record["context"]["items_files"]})
     return record
+
+
+def _the_gate(gate_bin, _gate, _gate_info) -> tuple:
+    """(gate, info, reasons): the pinned release (``train/rollout.labelgen_info`` + ``require_pinned``), or a test
+    injection, which makes Gate 1 non-confirmatory."""
+    if _gate is not None:
+        return _gate, {"injected": True, **(_gate_info or {"pinned": False})}, ["gate injected (tests only)"]
+    if str(STUDY / "train") not in sys.path:
+        sys.path.insert(0, str(STUDY / "train"))
+    import rollout as RO  # noqa: E402  (torch-free; train/rollout.py's pinned-labelgen record)
+    if not gate_bin:
+        raise Refused("gate: --gate-bin (the labelgen built at STUDY.lock's di_agent_commit) is required")
+    try:
+        info = RO.labelgen_info(gate_bin)
+        RO.require_pinned(info)
+    except (RO.RolloutError, RO.GateNotPinned) as e:
+        raise Refused(f"gate: {e}") from e
+    return LabelgenGate(info["path"]), info, []
 
 
 def _phase1_body(v: dict, progress: dict) -> dict:
@@ -1340,7 +1436,8 @@ def _phase1_body(v: dict, progress: dict) -> dict:
                     hm_bytes = _read(e["manifest"], "held-out manifest")
                     hm = _loads(hm_bytes, f"held-out manifest {e['manifest']}")
                     held[key] = check_heldout_manifest(hm, f"{cid} seed {r['seed']} {split}", runs[cid][r["seed"]],
-                                                       sha, data.sha[(split, c["tier"])])
+                                                       sha, data.sha[(split, c["tier"])], c["tier"],
+                                                       c["model_class"], selected[cid]["technique"])
                     if held[key]["confirmatory"] is not True and split != "sensitivity":
                         v["cfg_meta"][cid]["not_confirmatory"].append(
                             f"seed {r['seed']} {split} generation manifest confirmatory false")
@@ -1382,29 +1479,33 @@ def _phase1_body(v: dict, progress: dict) -> dict:
                "gate": {k: gi.get(k) for k in ("path", "sha256", "pinned", "injected", "vcs_revision",
                                                "pinned_commit", "pin_problems")},
                "lineage": v["lineage"], "inputs": inputs, "selected_configs": selected,
-               "files": {f"{cid}|{seed}|{split}": {"predictions_sha256": pred_files[(cid, seed, split)][2],
-                                                   "model_id": runs[cid][seed]["model_id"]}
-                         for (cid, seed, split) in pred_files}}
+               "audit_plan": v["manifest"]["config"]["audit"],
+               "snapshots": dict(data.snapshots),
+               "files": [{"config": cid, "seed": seed, "split": split,
+                          "predictions_sha256": pred_files[(cid, seed, split)][2],
+                          "predictions": pred_files[(cid, seed, split)][0], "model_id": runs[cid][seed]["model_id"]}
+                         for (cid, seed, split) in sorted(pred_files, key=lambda k: tuple(map(str, k)))]}
         progress["step"] = "analyses"
         res = analyses(ctx, rows, None, None)
         progress["step"] = "writing"
         items_tmp = Path(tempfile.mkdtemp(prefix=".analysis-items-", dir=out["items"].parent))
         try:
-            items_sha = {}
+            items_files = []
             for (cid, seed, split), r in sorted(rows.items(), key=lambda kv: tuple(map(str, kv[0]))):
                 for kind in ("items", "calibrated_items"):
                     if r[kind] is None:
                         continue
-                    name = f"{cid}.s{seed}.{split}.{'calibrated.' if kind == 'calibrated_items' else ''}items.jsonl"
+                    name = items_name(cid, seed, split, kind == "calibrated_items")
                     text = "".join(json.dumps(_clean(x), sort_keys=True) + "\n" for x in r[kind])
                     (items_tmp / name).write_text(text, encoding="utf-8")
-                    items_sha[name] = _sha(text.encode("utf-8"))
+                    items_files.append({"config": cid, "seed": seed, "split": split, "calibrated":
+                                        kind == "calibrated_items", "name": name, "sha256": _sha(text.encode())})
             os.rename(items_tmp, out["items"])
         except BaseException:
             shutil.rmtree(items_tmp, ignore_errors=True)
             raise
-        ctx["items_sha256"] = items_sha
-    record = _record(1, ctx, res, _per_config(v["cfg_meta"], runs, rows), v["repo_dir"])
+        ctx["items_files"] = items_files
+    record = _record(1, ctx, res, _per_config(v["cfg_meta"], runs, rows), v["repo_dir"], v["ledger"])
     text = json.dumps(record, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
     record["_sha256"] = _write_once(out["phase1"], text)
     _write_once(out["phase1_report"], render_report(record))
@@ -1433,7 +1534,13 @@ def _per_config(cfg_meta: dict, runs: dict, rows: dict) -> dict:
     return out
 
 
-def _record(phase: int, ctx: dict, res: dict, per_config: dict, repo_dir) -> dict:
+def items_name(cid: str, seed: int, split: str, calibrated: bool) -> str:
+    """An items file's name (written once by phase 1 and listed in its record's ``items_files``; phase 2 reads the
+    list, never parses names)."""
+    return f"{cid}.s{seed}.{split}.{'calibrated.' if calibrated else ''}items.jsonl"
+
+
+def _record(phase: int, ctx: dict, res: dict, per_config: dict, repo_dir, led: "Ledger") -> dict:
     commit, dirty = T._git_info(Path(repo_dir) if repo_dir else STUDY.parent)
     params = {k: ctx[k] for k in ("h2_comparator", "h2_arms", "gbt_config", "h4_rule", "h4_include_classical",
                                   "include_exploratory_arms", "d24_tier2_distill_reasoning")}
@@ -1442,19 +1549,30 @@ def _record(phase: int, ctx: dict, res: dict, per_config: dict, repo_dir) -> dic
            "git_commit": commit, "git_dirty": dirty, "plan": PLAN, "decisions": DECISIONS,
            "open_decisions": OPEN_DECISIONS, "heldout_manifest_fields": list(HELDOUT_MANIFEST_FIELDS),
            "parameters": params, "context": ctx, "configs": per_config, **res, "spec_checklist": spec_checklist(phase),
+           "study_lock_sha256": ctx["inputs"]["study_lock"]["sha256"],
+           "ledger": {"path": str(led.path), "sha256_at_record": led.sha256(),
+                      "note": "the ledger's sha256 when this record was written (before this phase's end event)"},
            "not_here": "figures (results/stage1/figures/) and real Explain items: P-07"}
     return _clean(rec)
 
 
 # --- phase 2 ----------------------------------------------------------------------------------------------------------
 
-def check_audit(key, score, ctx: dict) -> tuple:
-    """The audit key and score bound to phase 1: per H2 arm one seed's items file and predictions as scored here,
-    the frozen held-out tier-2 file, n = 100, held-out, a non-draft rubric the score output repeats."""
+def check_audit(key_path: str, blinded_path: str, flags_path: str, score_path: Optional[str], ctx: dict, gate,
+                tmp: str) -> tuple:
+    """The audit bound to phase 1 and re-derived: the key's shape (n = 100, held-out, approved rubric, the frozen
+    tier-2 file, no real data), its draw seed and model seed = the analysis manifest's ``config.audit`` (fixed
+    before phase 1), each arm = H2's arm at that model seed with phase 1's items file and the predictions file
+    phase 1 scored; the draw is re-derived with ``audit.sample`` (same seed, same rows: the same (arm, row) set);
+    the score is recomputed with ``audit.score`` from the key, blinded and flags files, and a given score file must
+    equal it. Returns (score, roles, inputs)."""
+    key_bytes = _read(key_path, "audit key")
+    key = _loads(key_bytes, "audit key")
     try:
         A.check_key(key)
     except A.AuditError as e:
         raise Refused(f"audit: {e}") from e
+    plan = ctx["audit_plan"]
     if key["n"] != AUDIT_N:
         raise Refused(f"audit: n = {key['n']}; the plan registers {AUDIT_N} test answers per tier-2 arm")
     if key.get("allow_heldout") is not True:
@@ -1467,89 +1585,151 @@ def check_audit(key, score, ctx: dict) -> tuple:
         raise Refused("audit: the key's datasets are not exactly the frozen held-out tier-2 file")
     if key.get("real_candidates") is not None:
         raise Refused("audit: the key read real candidates; H2's audit is on the simulated held-out answers")
-    if not isinstance(score, dict) or score.get("blinded_sha256") != key["blinded_sha256"] \
-            or score.get("n") != key["n"] or score.get("rubric_sha256") != rub["sha256"] \
-            or not isinstance(score.get("arms"), dict) or set(score["arms"]) != set(key["arms"]):
-        raise Refused("audit: the score output is not this key's (blinded sha256, n, rubric sha256 or arms differ)")
-    roles, seeds = {}, {}
+    if key.get("seed") != plan["draw_seed"] or key.get("seeds") != [plan["model_seed"]]:
+        raise Refused(f"audit: the key's draw seed {key.get('seed')!r} / model seeds {key.get('seeds')!r} are not the "
+                      f"analysis manifest's config.audit {plan} (fixed before phase 1)")
+    files = {(f["config"], f["seed"], f["split"]): f for f in ctx["files"]}
+    items = {(f["config"], f["seed"], f["split"], f["calibrated"]): f for f in ctx["items_files"]}
+    roles = {}
     for name, a in key["arms"].items():
-        hit = None
-        for role, cid in ctx["h2_arms"].items():
-            for seed in ctx["configs"][cid]["seeds"]:
-                f = ctx["files"].get(f"{cid}|{seed}|test_sim")
-                if f and a.get("model_id") == f["model_id"]:
-                    hit = (role, cid, seed, f, f"{cid}.s{seed}.test_sim.items.jsonl")
-        if hit is None:
-            raise Refused(f"audit: arm {name!r} (model_id {a.get('model_id')!r}) is no checkpoint of H2's arms")
-        role, cid, seed, f, iname = hit
-        want = ctx["items_sha256"][iname]
+        role = next((r for r, cid in ctx["h2_arms"].items()
+                     if a.get("model_id") == files[(cid, plan["model_seed"], "test_sim")]["model_id"]), None)
+        if role is None:
+            raise Refused(f"audit: arm {name!r} (model_id {a.get('model_id')!r}) is not H2's RL or distillation arm at "
+                          f"model seed {plan['model_seed']}")
+        cid = ctx["h2_arms"][role]
+        want = items[(cid, plan["model_seed"], "test_sim", False)]["sha256"]
         if a.get("items_sha256") != want or not Path(str(a.get("items"))).is_file() \
                 or A.sha256_file(a["items"]) != want:
-            raise Refused(f"audit: arm {name!r}: its items file is not phase 1's {iname} (sha256 differs)")
-        if a.get("predictions_sha256") != f["predictions_sha256"]:
-            raise Refused(f"audit: arm {name!r}: its predictions are not the file phase 1 scored for {cid} seed {seed}")
+            raise Refused(f"audit: arm {name!r}: its items file is not phase 1's (sha256 differs)")
+        if a.get("predictions_sha256") != files[(cid, plan["model_seed"], "test_sim")]["predictions_sha256"]:
+            raise Refused(f"audit: arm {name!r}: its predictions are not the file phase 1 scored for {cid}")
         if role in roles:
             raise Refused(f"audit: two arms are the {role} arm")
-        roles[role], seeds[role] = name, seed
+        roles[role] = name
     if set(roles) != {"rl", "distill"} or len(key["arms"]) != 2:
         raise Refused("audit: the arms are not exactly H2's RL and distillation arms")
-    return roles, seeds
+    try:
+        score = A.score(key_path, blinded_path, flags_path, allow_heldout=True)
+    except (A.AuditError, H.HeldOutError, H.DataError, OSError) as e:
+        raise Refused(f"audit: audit.score refused the key/blinded/flags files: {e}") from e
+    inputs = {"key": {"path": key_path, "sha256": _sha(key_bytes)},
+              "blinded": {"path": blinded_path, "sha256": A.sha256_file(blinded_path)},
+              "flags": {"path": flags_path, "sha256": A.sha256_file(flags_path)}}
+    if score_path is not None:
+        given = _loads(_read(score_path, "audit score"), "audit score")
+        if A.canonical(given) != A.canonical(score):
+            raise Refused("audit: the given score file is not what audit.score computes from the key, blinded and "
+                          "flags files")
+        inputs["score"] = {"path": score_path, "sha256": A.sha256_file(score_path)}
+    try:
+        st = key.get("rescore_settings") or {}
+        fresh = A.sample({n: a["items"] for n, a in key["arms"].items()},
+                         {n: a["predictions"] for n, a in key["arms"].items()},
+                         [d["path"] for d in key["datasets"]], key["n"], plan["draw_seed"],
+                         str(Path(tmp) / "redraw"), str(Path(tmp) / "redraw-key.json"), [plan["model_seed"]],
+                         rubric=rub["path"], allow_heldout=True, gate=gate, snapshots=ctx["snapshots"]["test_sim"],
+                         require_transcript=st.get("require_transcript", True), redact=st.get("redact", True))
+    except (A.AuditError, H.HeldOutError, H.DataError, OSError, GateError, GateUnavailable) as e:
+        raise Refused(f"audit: re-deriving the draw failed: {e}") from e
+
+    def drawn(k):
+        return sorted((it["arm"], *(str(it[f]) for f in A.ROW_KEY)) for it in k["items"].values())
+    if drawn(fresh) != drawn(key):
+        raise Refused(f"audit: the key's items are not the draw audit.sample makes with seed {plan['draw_seed']} over "
+                      "phase 1's rows (hand-picked or another draw)")
+    return score, roles, inputs
 
 
-def audit_phase(manifest_path: str, lock_path: str, audit_key_path: str, audit_score_path: str, *,
-                repo_dir: Optional[str] = None) -> dict:
-    """Phase 2: bind the audit to phase 1, recompute every test from phase 1's rows with the audit, final record."""
+PHASE_CHECKED = ("h4", "preliminary_h1", "preliminary_h1_simulated_descriptive", "sensitivity", "selection")
+H2_CHECKED = ("observed", "ci_low", "ci_high", "p_value", "item_set_sha256", "per_seed_rate", "rl_rate",
+              "distill_rate")
+
+
+def check_ledger_for_phase2(events: list, manifest_sha: str) -> dict:
+    """Phase 2 accepts exactly: phase-1 start, phase-1 completed, then only phase-2 attempts (a start, then a
+    refused end or nothing if it was killed). Returns the phase-1 completed event."""
+    kinds = [(e.get("event"), e.get("phase"), e.get("state")) for e in events]
+    if kinds[:2] != [("start", 1, None), ("end", 1, "completed")]:
+        raise Refused(f"phase 2: the ledger does not open with one phase-1 start and its completed end ({kinds[:2]}); "
+                      "phase 1 did not complete")
+    rest = kinds[2:]
+    if ("end", 2, "completed") in rest:
+        raise Refused("once only: phase 2 already completed for this study")
+    i = 0
+    while i < len(rest):
+        if rest[i] != ("start", 2, None):
+            raise Refused(f"phase 2: unexpected ledger event {rest[i]} after phase 1")
+        i += 2 if i + 1 < len(rest) and rest[i + 1] == ("end", 2, "refused") else 1
+    if (events[0].get("inputs") or {}).get("analysis_manifest", {}).get("sha256") != manifest_sha:
+        raise Refused("phase 2: the analysis manifest is not the one phase 1 scored")
+    return events[1]
+
+
+def audit_phase(manifest_path: str, lock_path: str, audit_key_path: str, blinded_path: str, flags_path: str,
+                audit_score_path: Optional[str] = None, gate_bin: Optional[str] = None, *,
+                repo_dir: Optional[str] = None, _gate=None, _gate_info: Optional[dict] = None) -> dict:
+    """Phase 2: bind and re-derive the audit, recompute every test from phase 1's rows with it, final record."""
+    rdir = results_dir(lock_path)
+    check_manifest_location(manifest_path, rdir)
     manifest, manifest_sha, _ = load_analysis_manifest(manifest_path)
-    led_path = ledger_path(manifest_path, manifest, manifest_sha)
+    led_path = rdir / LEDGER_NAME
     if not led_path.is_file():
         raise Refused(f"phase 2: no ledger {led_path}; run phase 1 (score) first")
     led = Ledger(led_path)
-    events = led.events()
-    done1 = [e for e in events if e.get("event") == "end" and e.get("phase") == 1 and e.get("state") == "completed"]
-    if len(done1) != 1:
-        raise Refused("phase 2: phase 1 did not complete for this analysis manifest")
-    if any(e.get("event") == "end" and e.get("phase") == 2 and e.get("state") == "completed" for e in events):
-        raise Refused("once only: phase 2 already completed for this analysis manifest")
-    out = _outputs(Path(manifest_path).resolve().parent)
+    done1 = check_ledger_for_phase2(led.events(), manifest_sha)
+    start1 = led.events()[0]
+    out = _outputs(rdir)
     for k in ("final", "final_report"):
         if out[k].exists() or out[k].is_symlink():
             raise Refused(f"once only: {out[k]} exists")
-    led.append({"event": "start", "phase": 2, "audit_key": audit_key_path, "audit_score": audit_score_path})
+    led.append({"event": "start", "phase": 2, "audit_key": audit_key_path, "blinded": blinded_path,
+                "flags": flags_path, "audit_score": audit_score_path})
     progress = {"step": "phase-1 record"}
     try:
         p1_bytes = _read(out["phase1"], "phase-1 record")
-        if _sha(p1_bytes) != done1[0]["record"]["sha256"]:
+        if _sha(p1_bytes) != done1["record"]["sha256"]:
             raise Refused("phase 2: the phase-1 record is not the one the ledger recorded")
         p1 = _loads(p1_bytes, "phase-1 record")
         ctx = p1["context"]
-        if _sha(_read(lock_path, "STUDY.lock")) != ctx["inputs"]["study_lock"]["sha256"]:
+        if ctx["items_files"] != done1.get("items_files") or \
+                any(ctx["inputs"].get(k) != v for k, v in (start1.get("inputs") or {}).items()):
+            raise Refused("phase 2: the phase-1 record's inputs or items files are not the ones the ledger recorded")
+        lock_bytes = _read(lock_path, "STUDY.lock")
+        if _sha(lock_bytes) != ctx["inputs"]["study_lock"]["sha256"]:
             raise Refused("phase 2: STUDY.lock changed since phase 1")
         check_lock_is_harness_lock(lock_path)
         progress["step"] = "rows"
         rows = {}
-        for name, sha in ctx["items_sha256"].items():
-            data = _read(out["items"] / name, "phase-1 items")
-            if _sha(data) != sha:
-                raise Refused(f"phase 2: {name} changed since phase 1")
-            parts = name.split(".")
-            cid, s, split = parts[0], int(parts[1][1:]), parts[2]
-            r = rows.setdefault((cid, s, split), {"items": None, "calibrated_items": None})
-            r["calibrated_items" if ".calibrated." in name else "items"] = _jsonl(name, data)
+        for f in ctx["items_files"]:
+            data = _read(out["items"] / f["name"], "phase-1 items")
+            if _sha(data) != f["sha256"]:
+                raise Refused(f"phase 2: {f['name']} changed since phase 1")
+            r = rows.setdefault((f["config"], f["seed"], f["split"]), {"items": None, "calibrated_items": None})
+            r["calibrated_items" if f["calibrated"] else "items"] = _jsonl(f["name"], data)
         for (cid, s, split), r in rows.items():
             r["summary"] = p1["configs"][cid]["runs"][str(s)][split]["summary"]
         progress["step"] = "audit"
-        key_bytes, score_bytes = _read(audit_key_path, "audit key"), _read(audit_score_path, "audit score")
-        key, score = _loads(key_bytes, "audit key"), _loads(score_bytes, "audit score")
-        roles, seeds = check_audit(key, score, ctx)
-        ctx = dict(ctx, audit={"key": {"path": audit_key_path, "sha256": _sha(key_bytes)},
-                               "score": {"path": audit_score_path, "sha256": _sha(score_bytes)},
-                               "arms": roles, "seeds": seeds, "rubric_sha256": key["rubric"]["sha256"],
-                               "n": key["n"]})
+        gate, gate_info, _ = _the_gate(gate_bin, _gate, _gate_info)
+        if bool(gate_info.get("injected")) != bool(ctx["gate"].get("injected")) or \
+                (not gate_info.get("injected") and gate_info.get("sha256") != ctx["gate"].get("sha256")):
+            raise Refused("phase 2: the gate is not the one phase 1 used")
+        with tempfile.TemporaryDirectory(prefix="analysis-audit-") as tmp:
+            score, roles, ainputs = check_audit(audit_key_path, blinded_path, flags_path, audit_score_path, ctx,
+                                                gate, tmp)
+        ctx = dict(ctx, audit={"inputs": ainputs, "arms": roles, "model_seed": ctx["audit_plan"]["model_seed"],
+                               "draw_seed": ctx["audit_plan"]["draw_seed"], "rubric_sha256": score["rubric_sha256"],
+                               "n": score["n"]})
         progress["step"] = "analyses"
         res = analyses(ctx, rows, score, roles)
+        diff = [k for k in PHASE_CHECKED if _clean(res[k]) != p1[k]] + \
+            [f"h2.{k}" for k in H2_CHECKED if _clean(res["h2"][k]) != p1["h2"][k]]
+        if diff:
+            raise Refused(f"phase 2: recomputed results differ from phase 1's outside the audit: {diff}")
         progress["step"] = "writing"
-        record = _record(2, ctx, res, p1["configs"], repo_dir)
+        record = _record(2, ctx, res, p1["configs"], repo_dir, led)
         record["phase1_record_sha256"] = _sha(p1_bytes)
+        record["phase1_ledger_sha256_at_record"] = p1["ledger"]["sha256_at_record"]
         text = json.dumps(record, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
         sha = _write_once(out["final"], text)
         _write_once(out["final_report"], render_report(record))
@@ -1642,13 +1822,16 @@ def main(argv=None) -> int:
     p1.add_argument("--inputs", required=True, help="the inputs spec (JSON; README *Analysis run*)")
     p1.add_argument("--gate-bin", help="labelgen built at STUDY.lock's di_agent_commit (required)")
     p2.add_argument("--audit-key", required=True, help="audit.py sample's key.json")
-    p2.add_argument("--audit-score", required=True, help="audit.py score's output")
+    p2.add_argument("--blinded", required=True, help="the blinded.jsonl the rater saw")
+    p2.add_argument("--flags", required=True, help="the rater's flags.jsonl")
+    p2.add_argument("--audit-score", help="optional: audit.py score's output; must equal the recomputed score")
+    p2.add_argument("--gate-bin", help="the labelgen phase 1 used (re-derives the draw)")
     a = ap.parse_args(argv)
     try:
         if a.phase == "score":
             score_phase(a.manifest, a.study_lock, a.inputs, a.gate_bin)
         else:
-            audit_phase(a.manifest, a.study_lock, a.audit_key, a.audit_score)
+            audit_phase(a.manifest, a.study_lock, a.audit_key, a.blinded, a.flags, a.audit_score, a.gate_bin)
     except (Refused, H.HeldOutError, H.DataError, GateUnavailable, GateError, FileNotFoundError, G1.Gate1Error,
             T.TrackingError, OSError) as e:
         print(f"analysis_run: {e}", file=sys.stderr)

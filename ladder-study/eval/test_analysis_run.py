@@ -217,6 +217,8 @@ class Study:
             cfg["confirmatory"] = cid not in self.nonconfirmatory
             cfg["not_confirmatory_because"] = [] if cfg["confirmatory"] else ["budget overran"]
             cfg["chat_template"] = {"kwargs": {"enable_thinking": False}}
+            if tier == 1:
+                cfg["reading"] = "first-token"
         if tech in AR.TRAINED_TECHNIQUES:
             cfg["lineage"] = {"budget": {"cap_gpu_hours": 12.0, "overran": False},
                               "warm_start": ({"technique": "distill-answer" if cid in self.distill_warm else "sft",
@@ -275,7 +277,7 @@ class Study:
     def heldout_manifest(self, cid, seed, split, pred_path, edit=None) -> str:
         vm = self.run_manifest(cid, seed)
         vcfg = vm["config"]
-        cfg = {k: vcfg[k] for k in ("variant", "chat_template", "adapter") if k in vcfg}
+        cfg = {k: vcfg[k] for k in ("variant", "chat_template", "adapter", "reading") if k in vcfg}
         cfg.update(predictions_sha256=sha(pred_path), calibration="none: raw", confirmatory=True,
                    validation_run={"run_id": vm["run_id"],
                                    "manifest_sha256": sha(Path(self.runs[(cid, seed)]) / "manifest.json")})
@@ -312,12 +314,17 @@ class Study:
         self.calibrated = self.root / "results" / "calibrated.json"
         self.calibrated.write_text(json.dumps({"task": "1.9", "rows": rows}, sort_keys=True))
 
-    def write_manifest(self, comparator=COMPARATOR, datasets=None):
+    def write_manifest(self, comparator=COMPARATOR, datasets=None, audit_plan=None, where=None):
         self.mdir = self.root / "results" / "stage1"
-        self.manifest = self.mdir / "manifest.json"
+        self.manifest = Path(where) if where else self.mdir / "manifest.json"
+        self.manifest.parent.mkdir(parents=True, exist_ok=True)
         if self.manifest.exists():
             self.manifest.unlink()
-        cfg = {"task": "1.10"} if comparator is None else {"task": "1.10", "h2_comparator": comparator}
+        cfg = {"task": "1.10", "audit": {"draw_seed": 7, "model_seed": 0}}
+        if comparator is not None:
+            cfg["h2_comparator"] = comparator
+        if audit_plan is not None:
+            cfg["audit"] = audit_plan
         with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
             m = T.create_manifest(run_id="stage1-analysis", repo_dir=REPO,
                                   dataset_paths=datasets if datasets is not None else list(self.paths.values()),
@@ -363,8 +370,7 @@ class Study:
                                   _gate=kw.pop("gate", self.gate), **kw)
 
     def ledger(self) -> list:
-        (p,) = list(self.mdir.glob(AR.LEDGER_GLOB))
-        return [json.loads(x) for x in p.read_text().splitlines()]
+        return [json.loads(x) for x in (self.mdir / AR.LEDGER_NAME).read_text().splitlines()]
 
     # -- the audit, drawn with audit.py from phase 1's items --
     def draw_audit(self, n=100, seed_of=None, tag="a"):
@@ -387,11 +393,12 @@ class Study:
         score = A.score(str(key), str(out / "blinded.jsonl"), str(flags), allow_heldout=True)
         sp = self.root / "audit" / f"score-{tag}.json"
         sp.write_text(json.dumps(score, sort_keys=True))
-        return str(key), str(sp)
+        return {"key": str(key), "blinded": str(out / "blinded.jsonl"), "flags": str(flags), "score": str(sp)}
 
-    def audit(self, key, score):
+    def audit(self, aud, **kw):
         with self.lock_patch():
-            return AR.audit_phase(str(self.manifest), str(self.lock), key, score, repo_dir=str(REPO))
+            return AR.audit_phase(str(self.manifest), str(self.lock), aud["key"], aud["blinded"], aud["flags"],
+                                  aud.get("score"), repo_dir=str(REPO), _gate=kw.pop("gate", self.gate), **kw)
 
 
 
@@ -404,8 +411,8 @@ class TestEndToEnd(unittest.TestCase):
         cls._td = tempfile.TemporaryDirectory()
         cls.st = Study(Path(cls._td.name)).build()
         cls.p1 = cls.st.score()
-        cls.key, cls.score = cls.st.draw_audit()
-        cls.p2 = cls.st.audit(cls.key, cls.score)
+        cls.aud = cls.st.draw_audit()
+        cls.p2 = cls.st.audit(cls.aud)
         cls.disk1 = json.loads((cls.st.mdir / AR.PHASE1_RECORD).read_text())
         cls.disk2 = json.loads((cls.st.mdir / AR.FINAL_RECORD).read_text())
         cls.report = (cls.st.mdir / AR.FINAL_REPORT).read_text()
@@ -431,7 +438,11 @@ class TestEndToEnd(unittest.TestCase):
         a = self.disk2["h2"]["audit"]
         self.assertEqual(a["n"], 100)
         self.assertEqual(a["arms"]["rl"]["technique"], "grpo")
-        self.assertEqual(self.disk2["context"]["audit"]["seeds"], {"rl": 0, "distill": 0})
+        self.assertEqual((self.disk2["context"]["audit"]["model_seed"], self.disk2["context"]["audit"]["draw_seed"]),
+                         (0, 7))
+        self.assertIn("flags", self.disk2["context"]["audit"]["inputs"])
+        self.assertEqual(self.disk2["ledger"]["path"], str((self.st.mdir / AR.LEDGER_NAME).resolve()))
+        self.assertEqual(self.disk2["study_lock_sha256"], sha(self.st.lock))
         self.assertEqual(self.disk2["phase1_record_sha256"], sha(self.st.mdir / AR.PHASE1_RECORD))
 
     def test_phase2_recomputes_the_same_numbers(self):
@@ -449,10 +460,17 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("inputs", ev[0])
 
     def test_rerun_refused_whatever_else(self):
-        with self.assertRaisesRegex(AR.Refused, "already holds an analysis ledger"):
+        with self.assertRaisesRegex(AR.Refused, "a phase 1 has already started for this study"):
             self.st.score()
         with self.assertRaisesRegex(AR.Refused, "phase 2 already completed"):
-            self.st.audit(self.key, self.score)
+            self.st.audit(self.aud)
+
+    def test_ledger_chain(self):
+        lines = (self.st.mdir / AR.LEDGER_NAME).read_bytes().split(b"\n")[:-1]
+        prev = AR.GENESIS
+        for ln in lines:
+            self.assertEqual(json.loads(ln)["prev_sha256"], prev)
+            prev = hashlib.sha256(ln).hexdigest()
 
     def test_gate1_ran_on_registered_configuration(self):
         h2, g = self.disk2["h2"], self.disk2["gate1"]
@@ -556,7 +574,7 @@ class TestVariant(unittest.TestCase):
                        h4_include_classical=True, nonconfirmatory=("t1-zeroshot",),
                        distill_warm=("t2-grpo-d",)).build()
         cls.p1 = cls.st.score()
-        cls.key, cls.score = cls.st.draw_audit()
+        cls.aud = cls.st.draw_audit()
 
     @classmethod
     def tearDownClass(cls):
@@ -586,16 +604,15 @@ class TestVariant(unittest.TestCase):
 
     # -- phase-2 guards (each refusal is recorded; phase 2 may be retried) --
     def edited(self, which, fn, tag):
-        src = self.key if which == "key" else self.score
-        d = json.loads(Path(src).read_text())
+        d = json.loads(Path(self.aud[which]).read_text())
         fn(d)
         p = self.st.root / "audit" / f"{which}-{tag}.json"
         p.write_text(json.dumps(d))
-        return (str(p), self.score) if which == "key" else (self.key, str(p))
+        return dict(self.aud, **{which: str(p)})
 
-    def refused2(self, contains, key, score):
+    def refused2(self, contains, aud, **kw):
         with self.assertRaises(AR.Refused) as cm:
-            self.st.audit(key, score)
+            self.st.audit(aud, **kw)
         self.assertIn(contains, str(cm.exception))
         self.assertEqual(self.st.ledger()[-1]["state"], "refused")
 
@@ -604,50 +621,96 @@ class TestVariant(unittest.TestCase):
             k["n"] = 99
             for arm in k["arms"]:  # one item fewer per arm, so the key's shape still checks
                 del k["items"][next(b for b, it in sorted(k["items"].items()) if it["arm"] == arm)]
-        self.refused2("audit: n = 99", *self.edited("key", f, "n"))
+        self.refused2("audit: n = 99", self.edited("key", f, "n"))
 
     def test_audit_draft_rubric(self):
-        self.refused2("rubric is a draft", *self.edited("key", lambda k: k["rubric"].update(draft=True), "draft"))
+        self.refused2("rubric is a draft", self.edited("key", lambda k: k["rubric"].update(draft=True), "draft"))
 
     def test_audit_not_heldout(self):
         self.refused2("not drawn with --allow-heldout",
-                      *self.edited("key", lambda k: k.update(allow_heldout=False), "ah"))
+                      self.edited("key", lambda k: k.update(allow_heldout=False), "ah"))
 
     def test_audit_dataset(self):
         self.refused2("datasets are not exactly the frozen held-out tier-2 file",
-                      *self.edited("key", lambda k: k["datasets"][0].update(sha256="0" * 64), "ds"))
+                      self.edited("key", lambda k: k["datasets"][0].update(sha256="0" * 64), "ds"))
 
     def test_audit_predictions_bound(self):
         self.refused2("its predictions are not the file phase 1 scored",
-                      *self.edited("key", lambda k: k["arms"]["rl"].update(predictions_sha256="0" * 64), "ps"))
+                      self.edited("key", lambda k: k["arms"]["rl"].update(predictions_sha256="0" * 64), "ps"))
 
     def test_audit_items_bound(self):
         self.refused2("its items file is not phase 1's",
-                      *self.edited("key", lambda k: k["arms"]["d"].update(items_sha256="0" * 64), "is"))
+                      self.edited("key", lambda k: k["arms"]["d"].update(items_sha256="0" * 64), "is"))
 
     def test_audit_arm_checkpoint(self):
-        self.refused2("is no checkpoint of H2's arms",
-                      *self.edited("key", lambda k: k["arms"]["d"].update(model_id="other"), "mid"))
+        self.refused2("is not H2's RL or distillation arm at model seed 0",
+                      self.edited("key", lambda k: k["arms"]["d"].update(model_id="other"), "mid"))
 
     def test_audit_two_rl_arms(self):
         def f(k):
             k["arms"]["d"] = dict(k["arms"]["rl"])
-        self.refused2("two arms are the rl arm", *self.edited("key", f, "two"))
+        self.refused2("two arms are the rl arm", self.edited("key", f, "two"))
 
     def test_audit_real_candidates(self):
         self.refused2("read real candidates",
-                      *self.edited("key", lambda k: k.update(real_candidates={"path": "x", "sha256": "y"}), "rc"))
+                      self.edited("key", lambda k: k.update(real_candidates={"path": "x", "sha256": "y"}), "rc"))
 
-    def test_audit_score_not_key(self):
-        self.refused2("the score output is not this key's",
-                      *self.edited("score", lambda s: s.update(blinded_sha256="0" * 64), "bl"))
+    def test_audit_score_edited(self):
+        def f(sc):
+            sc["arms"]["rl"]["grounded_correct_rate_flagged_as_fail"] = 0.01
+        self.refused2("the given score file is not what audit.score computes", self.edited("score", f, "sc"))
+
+    def test_audit_score_optional_but_recomputed(self):
+        """Without a score file phase 2 still recomputes it (refused here for another reason, after the score)."""
+        aud = self.edited("key", lambda k: k.update(seed=8), "seed")
+        self.refused2("the key's draw seed 8", dict(aud, score=None))
+
+    def test_audit_flags_bound(self):
+        flags = self.st.root / "audit" / "flags-bad.jsonl"
+        lines = Path(self.aud["flags"]).read_text().splitlines()[:-1]
+        flags.write_text("\n".join(lines) + "\n")
+        self.refused2("audit.score refused", dict(self.aud, flags=str(flags), score=None))
+
+    def test_audit_model_seed_declared(self):
+        self.refused2("model seeds",
+                      self.edited("key", lambda k: k.update(seeds=[1]), "ms"))
+
+    def test_audit_hand_picked_items(self):
+        """Swap one drawn row for an undrawn row of the same arm: audit.score accepts it, the re-derived draw not."""
+        rows = {json.loads(x)["item_id"] for x in Path(json.loads(Path(self.aud["key"]).read_text())["arms"]["rl"]
+                                                        ["items"]).read_text().splitlines()}
+
+        def f(k):
+            drawn = {it["item_id"] for it in k["items"].values() if it["arm"] == "rl"}
+            b = next(b for b, it in sorted(k["items"].items()) if it["arm"] == "rl")
+            k["items"][b]["item_id"] = sorted(rows - drawn)[0]
+        aud = self.edited("key", f, "hp")
+        aud["score"] = None
+        self.refused2("not the draw audit.sample makes", aud)
+
+    def test_phase2_results_must_equal_phase1(self):
+        orig = AR.analyses
+
+        def drift(ctx, rows, audit, arms):
+            res = orig(ctx, rows, audit, arms)
+            res["h4"]["tier1"]["tau"] = -1.0
+            return res
+        with mock.patch.object(AR, "analyses", side_effect=drift):
+            self.refused2("recomputed results differ from phase 1's outside the audit: ['h4']", self.aud)
+
+    def test_phase2_gate_must_be_phase1s(self):
+        sys.path.insert(0, str(AR.STUDY / "train"))
+        import rollout
+        info = {"path": "/x", "sha256": "0" * 64, "pinned": True, "pin_problems": []}
+        with mock.patch.object(rollout, "labelgen_info", return_value=info):
+            self.refused2("the gate is not the one phase 1 used", self.aud, gate=None, gate_bin="/x")
 
     def test_phase1_items_changed(self):
         p = self.st.mdir / AR.ITEMS_DIR / "t1-gbt.s0.real.items.jsonl"
         orig = p.read_bytes()
         try:
             p.write_bytes(orig + b"\n")
-            self.refused2("changed since phase 1", self.key, self.score)
+            self.refused2("changed since phase 1", self.aud)
         finally:
             p.write_bytes(orig)
 
@@ -655,7 +718,7 @@ class TestVariant(unittest.TestCase):
         orig = self.st.lock.read_bytes()
         try:
             self.st.lock.write_bytes(orig + b"# edit\n")
-            self.refused2("STUDY.lock changed since phase 1", self.key, self.score)
+            self.refused2("STUDY.lock changed since phase 1", self.aud)
         finally:
             self.st.lock.write_bytes(orig)
 
@@ -664,7 +727,7 @@ class TestVariant(unittest.TestCase):
         orig = p.read_bytes()
         try:
             p.write_bytes(orig + b" ")
-            self.refused2("phase-1 record is not the one the ledger recorded", self.key, self.score)
+            self.refused2("phase-1 record is not the one the ledger recorded", self.aud)
         finally:
             p.write_bytes(orig)
 
@@ -899,7 +962,7 @@ class TestGuards(StudyCase):
         self.st.spec["h4_rule"] = "bonferroni"
         self.st.save_spec()
         self.refused("inputs: h4_rule must be one of")
-        self.assertEqual(list(self.st.mdir.glob(AR.LEDGER_GLOB)), [])  # refused before any held-out read
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())  # refused before any held-out read
 
     def test_h4_include_classical_required(self):
         del self.st.spec["h4_include_classical"]
@@ -1053,7 +1116,7 @@ class TestGuards(StudyCase):
         with self.st.lock_patch():
             with self.assertRaisesRegex(AR.Refused, "gate: "):
                 AR.score_phase(str(self.st.manifest), str(self.st.lock), str(self.st.inputs), str(fake))
-        self.assertEqual(list(self.st.mdir.glob(AR.LEDGER_GLOB)), [])  # refused before any held-out read
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())  # refused before any held-out read
 
     def test_latency_needs_task22_file(self):
         bad = self.st.root / "lat.json"
@@ -1083,11 +1146,11 @@ class TestGuards(StudyCase):
 
     def test_heldout_manifest_reading(self):
         self.hm("t2-grpo", 2, "test_sim", lambda c: c.update(chat_template={"kwargs": {"enable_thinking": True}}))
-        self.refused("config.chat_template differs from the validation run's")
+        self.refused("identity ['thinking'] differs from the validation run's")
 
     def test_heldout_manifest_adapter(self):
         self.hm("t2-grpo", 2, "real", lambda c: c.update(adapter={"sha256": "0" * 64}))
-        self.refused("adapter sha256 differs")
+        self.refused("identity ['adapter_sha256'] differs from the validation run's")
 
     def test_heldout_manifest_confirmatory_field(self):
         self.hm("t1-sft", 0, "test_sim", lambda c: c.pop("confirmatory"))
@@ -1122,6 +1185,12 @@ class TestGuards(StudyCase):
         with mock.patch.object(AR, "analyses", side_effect=lambda ctx, *a: (_ for _ in ()).throw(
                 AR.Refused("reasons " + json.dumps(ctx["configs"]["t2-distill"]["not_confirmatory"])))):
             self.refused("seed 3 test_sim generation manifest confirmatory false")
+
+    def test_heldout_manifest_template_compared(self):
+        def f(c):
+            c["chat_template"] = dict(c["chat_template"], chat_template_sha256="0" * 64)
+        self.hm("t2-grpo", 2, "test_sim", f)
+        self.refused("config.chat_template differs from the validation run's")
 
     def test_heldout_manifest_identity(self):
         p = Path(self.st.hms[("t1-sft", 2, "real")])
@@ -1171,6 +1240,158 @@ class TestGuards(StudyCase):
         self.st.save_spec()
         self.refused("D-24: 't2-distill' seed 0 validation: d24 'a' (thinking off)")
 
+    def test_heldout_manifest_seed_type(self):
+        p = Path(self.st.hms[("t1-sft", 0, "real")])
+        m = json.loads(p.read_text())
+        m["seed"] = 0.0
+        p.write_text(json.dumps(m))
+        self.refused("seed 0.0 is not the validation run's 0")
+
+    def test_heldout_manifest_reading_compared(self):
+        self.hm("t1-sft", 1, "test_sim", lambda c: c.update(reading="after-reasoning"))
+        self.refused("identity ['reading'] differs from the validation run's")
+
+    def test_identity_required_on_heldout_side(self):
+        self.hm("t1-sft", 1, "test_sim", lambda c: c.pop("reading"))
+        self.refused("identity: ['reading'] not recorded")
+
+    def test_identity_required_on_validation_side(self):
+        for s in SEEDS5:
+            forge_run(self.st, "t2-grpo", s, lambda m: m["config"].pop("chat_template"))
+        self.refused("its validation run: identity: ['thinking'] not recorded")
+
+    def capture_reasons(self):
+        def grab(ctx, *a):
+            raise AR.Refused("reasons " + json.dumps({c: m["not_confirmatory"] for c, m in ctx["configs"].items()}))
+        with mock.patch.object(AR, "analyses", side_effect=grab):
+            with self.assertRaises(AR.Refused) as cm:
+                self.st.score()
+        msg = str(cm.exception)
+        self.assertTrue(msg.startswith("reasons "), msg)
+        return json.loads(msg[len("reasons "):])
+
+    def test_real_heldout_nonconfirmatory_recorded(self):
+        self.hm("t2-grpo", 1, "real", lambda c: c.update(confirmatory=False))
+        self.assertIn("seed 1 real generation manifest confirmatory false", self.capture_reasons()["t2-grpo"])
+
+    def test_classical_confirmatory_false_recorded(self):
+        forge_run(self.st, "t1-gbt", 0, lambda m: m["config"].update(confirmatory=False))
+        self.assertEqual(self.capture_reasons()["t1-gbt"], ["seed 0 validation run confirmatory False"])
+
+    def test_classical_without_field_accepted(self):
+        self.assertEqual(self.capture_reasons()["t1-gbt"], [])
+
+    def test_d24_a_reason_recorded(self):
+        for s in SEEDS5:
+            forge_run(self.st, "t2-distill", s, lambda m: m.update(technique="distill-reasoning"),
+                      lambda sm: [g.update(technique="distill-reasoning") for g in sm["groups"]], rebind=False)
+        self.st.write_selected(edit=lambda s: s["t2-distill"].update(technique="distill-reasoning"))
+        self.st.write_manifest(comparator="distill-reasoning")
+        for s in SEEDS5:
+            for sp in AR.SPLITS:
+                pp = self.st.preds[("t2-distill", s, sp)]
+                write_jsonl(Path(pp), [dict(x, technique="distill-reasoning") for x in H.read_jsonl(pp)])
+                self.st.hms[("t2-distill", s, sp)] = self.st.heldout_manifest("t2-distill", s, sp, pp)
+        self.st.write_spec()
+        self.st.spec.update(h2_comparator="distill-reasoning", d24_tier2_distill_reasoning="a")
+        self.st.save_spec()
+        self.assertIn("D-24 (a): tier-2 distill-reasoning scored thinking off, not confirmatory",
+                      self.capture_reasons()["t2-distill"])
+
+    def test_d24_b_checks_heldout_confirmatory(self):
+        def tech(m):
+            m["technique"] = "distill-reasoning"
+            m["config"]["chat_template"] = {"kwargs": {"enable_thinking": True}}
+        for s in SEEDS5:
+            forge_run(self.st, "t2-distill", s, tech,
+                      lambda sm: [g.update(technique="distill-reasoning") for g in sm["groups"]], rebind=False)
+        self.st.write_selected(edit=lambda s: s["t2-distill"].update(technique="distill-reasoning"))
+        self.st.write_manifest(comparator="distill-reasoning")
+        for s in SEEDS5:
+            for sp in AR.SPLITS:
+                self.st.hms[("t2-distill", s, sp)] = self.st.heldout_manifest(
+                    "t2-distill", s, sp, self.st.preds[("t2-distill", s, sp)],
+                    (lambda c: c.update(confirmatory=False)) if (s, sp) == (3, "real") else None)
+        self.st.write_spec()
+        self.st.spec.update(h2_comparator="distill-reasoning", d24_tier2_distill_reasoning="b")
+        self.st.save_spec()
+        self.refused("D-24: 't2-distill' seed 3 real: d24 'b'")
+
+    def test_checkpoint_under_two_configs(self):
+        mid = self.st.model_id("t1-gbt", 0)
+        forge_run(self.st, "t1-zeroshot", 0, lambda m: m.update(model_id=mid),
+                  lambda sm: sm["groups"][0].update(model_id=mid))
+        self.refused(f"{mid!r} is under")
+
+    def test_config_id_pattern(self):
+        self.st.write_selected(edit=lambda s: s.update({"t1-qwen3-1.7b": s.pop("t1-zeroshot")}))
+        self.st.write_manifest()
+        self.refused("configuration ids must match")
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())
+
+    def test_spec_config_id_pattern(self):
+        self.st.spec["configs"]["t1/zeroshot"] = self.st.spec["configs"].pop("t1-zeroshot")
+        self.st.save_spec()
+        self.refused("configuration id 't1/zeroshot' must match")
+
+    def test_canonical_seed_key(self):
+        self.st.write_selected(edit=lambda s: s["t1-gbt"].update(runs={"00": s["t1-gbt"]["runs"]["0"]}))
+        self.st.write_manifest()
+        self.refused("keyed by a canonical integer seed")
+
+    def test_audit_plan_required(self):
+        m = json.loads(self.st.manifest.read_text())
+        del m["config"]["audit"]
+        self.st.manifest.write_text(json.dumps(m))
+        self.refused("config.audit must be {draw_seed, model_seed}")
+
+    def test_audit_model_seed_is_an_h2_seed(self):
+        self.st.write_manifest(audit_plan={"draw_seed": 7, "model_seed": 9})
+        self.refused("config.audit.model_seed 9 is not a seed of H2's rl arm")
+
+    def test_gate_binary_rehashed_after_scoring(self):
+        sys.path.insert(0, str(AR.STUDY / "train"))
+        import rollout
+        binp = self.st.root / "labelgen"
+        binp.write_bytes(b"pinned build")
+        info = {"path": str(binp), "sha256": sha(binp), "pinned": True, "pin_problems": []}
+        orig = AR.score_file
+
+        def touch(*a, **kw):
+            out = orig(*a, **kw)
+            binp.write_bytes(b"swapped")
+            return out
+        with mock.patch.object(rollout, "labelgen_info", return_value=info), \
+                mock.patch.object(AR, "LabelgenGate", return_value=self.st.gate), \
+                mock.patch.object(AR, "score_file", side_effect=touch), self.st.lock_patch():
+            with self.assertRaisesRegex(AR.Refused, r"changed while the run read them: \['gate binary'\]"):
+                AR.score_phase(str(self.st.manifest), str(self.st.lock), str(self.st.inputs), str(binp))
+
+    def test_snapshots_rehashed_after_scoring(self):
+        orig = AR.score_file
+        extra = self.st.snapdirs["test_sim"] / "late.json"
+
+        def touch(*a, **kw):
+            out = orig(*a, **kw)
+            extra.write_text("{}")
+            return out
+        with mock.patch.object(AR, "score_file", side_effect=touch):
+            self.refused("['snapshots.test_sim']")
+
+    def test_snapshot_root_symlink(self):
+        real = self.st.snapdirs["sensitivity"]
+        moved = real.parent / "snapshots-real"
+        real.rename(moved)
+        real.symlink_to(moved)
+        self.refused("snapshots: ")
+
+    def test_latency_task_field(self):
+        bad = self.st.root / "lat.json"
+        bad.write_text(json.dumps({"task": "2.1", "ratios": {"rpi4": 200.0, "jetson_8gb": 300.0}}))
+        self.st.spec["h1_latency_results"] = str(bad)
+        self.st.save_spec()
+        self.refused("is not a Task 2.2 results file")
+
     # once only and the ledger
     def test_predictions_listed_twice(self):
         self.run_cfg("t1-zeroshot")["real"] = dict(self.run_cfg("t1-zeroshot")["test_sim"])
@@ -1190,17 +1411,46 @@ class TestGuards(StudyCase):
         self.assertEqual(ev[1]["step"], "analyses")
         self.assertEqual(ev[1]["n_scored"], 51)
         self.assertIn("boom after scoring", ev[1]["error"])
-        self.refused("already holds an analysis ledger")
+        self.refused("a phase 1 has already started for this study")
         self.assertFalse((self.st.mdir / AR.ITEMS_DIR).exists())
 
-    def test_second_manifest_in_same_dir_refused(self):
+    def test_one_ledger_per_study_any_manifest(self):
         with mock.patch.object(AR, "analyses", side_effect=AR.Refused("stop")):
             self.refused("stop")
-        self.st.write_manifest(comparator=COMPARATOR)  # same content, new file: still one ledger per directory
-        m = json.loads(self.st.manifest.read_text())
-        m["run_id"] = "stage1-analysis-2"
-        self.st.manifest.write_text(json.dumps(m))
-        self.refused("already holds an analysis ledger")
+        self.st.write_manifest(where=self.st.mdir / "again" / "manifest.json")  # another manifest, another directory
+        self.st.spec["h4_include_classical"] = True
+        self.st.save_spec()
+        self.refused("a phase 1 has already started for this study")
+
+    def test_manifest_outside_results_dir(self):
+        self.st.write_manifest(where=self.st.root / "results" / "stage1-again" / "manifest.json")
+        self.refused("is not under the study's results directory")
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())
+
+    def test_interrupt_is_recorded(self):
+        with mock.patch.object(AR, "analyses", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.st.score()
+        self.assertEqual(self.st.ledger()[-1]["state"], "refused")
+        self.assertIn("KeyboardInterrupt", self.st.ledger()[-1]["error"])
+
+    def test_phase2_refuses_forged_completion(self):
+        with mock.patch.object(AR, "analyses", side_effect=AR.Refused("stop")):
+            self.refused("stop")
+        led = AR.Ledger(self.st.mdir / AR.LEDGER_NAME)
+        led.append({"event": "end", "phase": 1, "state": "completed", "record": {"sha256": "0" * 64}})  # chained
+        with self.st.lock_patch():
+            with self.assertRaisesRegex(AR.Refused, "does not open with one phase-1 start and its completed end"):
+                AR.audit_phase(str(self.st.manifest), str(self.st.lock), "k", "b", "f", _gate=self.st.gate)
+
+    def test_phase2_refuses_broken_chain(self):
+        with mock.patch.object(AR, "analyses", side_effect=AR.Refused("stop")):
+            self.refused("stop")
+        p = self.st.mdir / AR.LEDGER_NAME
+        p.write_text(p.read_text() + json.dumps({"event": "end", "phase": 1, "state": "completed"}) + "\n")
+        with self.st.lock_patch():
+            with self.assertRaisesRegex(AR.Refused, "breaks the hash chain"):
+                AR.audit_phase(str(self.st.manifest), str(self.st.lock), "k", "b", "f", _gate=self.st.gate)
 
     def test_input_changed_while_read(self):
         target = self.st.preds[("t1-gbt", 0, "real")]
@@ -1361,7 +1611,7 @@ class TestCLI(StudyCase):
         err = io.StringIO()
         with self.st.lock_patch(), contextlib.redirect_stderr(err):
             rc = AR.main(["audit", "--manifest", str(self.st.manifest), "--study-lock", str(self.st.lock),
-                          "--audit-key", "k", "--audit-score", "s"])
+                          "--audit-key", "k", "--blinded", "b", "--flags", "f"])
         self.assertEqual(rc, 2)
         self.assertIn("run phase 1 (score) first", err.getvalue())
 
