@@ -66,7 +66,9 @@ only in ``reasoning`` fields; a ``<think>`` tag in any content is refused.
   on; reasoning is required in the trace. So the student learns "reasoning, then the
   letter", which is what D-19(ii)'s evaluation reads (the letter right after the reasoning
   ends, ``train/score_checkpoint.py``); an unreadable completion is dropped and counted,
-  as before (lead decision, P-09 round 3).
+  as before (lead decision, P-09 round 3). The data report records the rule as
+  ``tier1_reasoning_target: "letter"`` (``TIER1_REASONING_TARGET``); the scorer treats a
+  tier-1 reasoning run without it as not confirmatory (a run trained before the rule).
 * ``reasoning``, tier 2: the full assistant contents and their reasoning
   (``reasoning_content``), thinking on.
 
@@ -105,6 +107,9 @@ THINK_TAG = "<think>"
 # The tools a tier-2 episode is offered are its record's toolserver registry's, pinned in
 # STUDY.lock by name (``pilot/tier2_llm.schemas`` asks ``labelgen tools -schemas`` for them).
 REGISTRY_TOOLS = {"review": "tier2_tools", "explain": "explain_served_from_snapshots"}
+# The rule that builds the tier-1 reasoning arm's target, recorded in the data report: the
+# reasoning, then the letter ``parse_letter`` reads from the completion.
+TIER1_REASONING_TARGET = "letter"
 
 
 class TraceError(ValueError):
@@ -423,6 +428,8 @@ def build(cfg: TrainConfig, explain_prompt: str | None = None, lock_path=None,
     kept, rep = select(read_traces(cfg.teacher_traces, read_hashes), records, cfg, teacher)
     if cfg.tier == 1:
         convs = [tier1_conversation(t, records[t["item_id"]], cfg.distill_variant) for t in kept]
+        if cfg.distill_variant == "reasoning":
+            rep["tier1_reasoning_target"] = TIER1_REASONING_TARGET
     else:
         convs = [tier2_conversation(t, records[t["item_id"]], cfg.distill_variant, explain_prompt) for t in kept]
     return convs, rep, teacher

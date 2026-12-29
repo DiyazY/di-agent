@@ -119,7 +119,9 @@ The samples file also has the sampler's record, ``<samples>.sampling.json``
 ``source_adapter_sha256``, ``seed``, ``tier``, ``gpu_hours``, ``gate_pinned`` (tier 2:
 must be true -- the gate is frozen at the pinned release; tier 1: null, no gate) and the
 generation settings; it must match the bytes read and goes into the manifest's
-``data.sampling`` with the ledger's totals.
+``data.sampling`` with the ledger's totals. At tier 2 the manifest also records
+``data.gate_pinned: true``, as ``sft.py`` and ``grpo.py`` do (``train/score_checkpoint.py``
+reads it; a tier-2 DPO run without it is not confirmatory).
 
 Prompts are rebuilt from the record by the evaluation's own code, as in ``distill.py``.
 Loss: standard (sigmoid) DPO, ``-log σ(β·((π_c − ρ_c) − (π_r − ρ_r)))``, with π / ρ the
@@ -773,6 +775,8 @@ def build(cfg: TrainConfig, explain_prompt: str | None = None,
                           f"{left} GPU-h: no DPO step fits")
     raw_pairs, rep = select_pairs(samples, records, cfg, warm.adapter_sha256, tokenizer)
     rep["sampling"], rep["sampling_ledger"] = sampling, ledger
+    if cfg.tier == 2:  # read_sampling_record refused anything but true: recorded as sft/grpo record theirs
+        rep["gate_pinned"] = sampling["gate_pinned"]
     pairs = [PreferencePair(_item_key(c), conversation(c, records[c["item_id"]], explain_prompt),
                             conversation(r, records[r["item_id"]], explain_prompt)) for c, r in raw_pairs]
     rep["reference"] = "the frozen warm start; log-probabilities precomputed before step 1 inside the run's budget"

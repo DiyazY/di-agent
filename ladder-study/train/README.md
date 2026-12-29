@@ -447,15 +447,24 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python train/score_checkpoint.py --run <tier-2 
   `base.injected` is false (a missing `base` record is not evidence) and this runner loaded the pin too (never with
   an injected model), the student is `student_1_7b`, the run did not train on mps (an mps run is scored as a smoke
   run), `git_dirty` and `budget.overran` are false, a DPO/GRPO run records its warm start, no training dataset
-  changed since read, a tier-2 `sft`/`grpo` run records `data.gate_pinned: true` (missing = not pinned; DPO refuses
-  unpinned tier-2 samples at load and distill has no gate step, so they record none), the scoring gate is pinned
+  changed since read, a tier-2 `sft`/`grpo`/`dpo` run records `data.gate_pinned: true` (missing = not pinned; DPO
+  refuses tier-2 samples whose sampling record is not `gate_pinned: true` and records it; distill has no gate step
+  and records none), a tier-1 distill-reasoning run records `data.tier1_reasoning_target: "letter"` (distill.py's
+  marker of the rule that built its target; missing or another value = not confirmatory: a run trained before the
+  arm trained the letter after the reasoning), the scoring gate is pinned
   (tier 2), and it is not a tier-2 distill run (either variant: the traces carry no labelgen provenance, "trace
   gate provenance not recorded"; T-04's trace generator must record it). A DPO/GRPO run's warm-start SFT parent is
-  read from the warm-start record's `run_dir` (valid finished `sft` manifest, not moved, adapter hashing to the
-  record's `adapter_sha256`; refused otherwise) and must meet the same record conditions (base not injected, clean
+  read from the warm-start record's `run_dir` (valid finished `sft` manifest, not moved, its `run_id` and own
+  `training.adapter_sha256` equal to the record's, a well-formed `device` record when it has one, adapter hashing
+  to the record's `adapter_sha256`; refused otherwise) and must meet the same record conditions (base not injected, clean
   tree, no overrun, not mps, no dataset changed, tier-2 gate pinned); its status is in
   `config.lineage.warm_start_parent`. The reasons it
   is not are in `config.not_confirmatory_because`; `--require-confirmatory` refuses such a run before model work.
+- **Not detectable: manifests edited after training.** The training manifest and the warm-start parent's manifest
+  are read as they are at scoring time; nothing binds them to what the runs wrote (the warm-start record carries no
+  parent manifest sha256), so a manifest edited afterwards (say `git_dirty` flipped to `false`) cannot be told from
+  the files. The scorer records the sha256 of each manifest as it read it (`config.lineage.manifest_sha256`,
+  `config.lineage.warm_start_parent.manifest_sha256`), so a later edit is visible against that record.
 - **Refused** (exit 2, nothing written): the verification failures above; a val file at another tier than the run
   (tier mismatch), or not `<split>/tier<tier>/val.jsonl`; test, held-out or real paths and records (`prompting.py`'s
   predicates); training data that no longer hash to the training manifest or share a scenario with val; an existing

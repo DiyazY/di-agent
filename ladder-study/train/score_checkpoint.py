@@ -81,13 +81,17 @@ says ``injected: false``; a missing record means not confirmatory) and this runn
 injected); the student is ``student_1_7b`` (plan: "Stage-1 size: 1.7B for every LLM technique"); the run did not
 train on mps (an mps run is allowed and scored as a smoke run: its hours are not CSC GPU-hours,
 ``loop.MPS_BUDGET_NOTE``); ``git_dirty`` false; ``budget.overran`` false; a DPO/GRPO run records its warm start; the
-training manifest lists no dataset changed since read; a tier-2 ``sft``/``grpo`` run records ``data.gate_pinned:
-true`` (missing = not pinned; DPO refuses unpinned tier-2 samples when it loads them and distill has no gate step
-of its own, so neither records the field); at tier 2 the scoring gate is the pinned release; not a tier-2 distill
+training manifest lists no dataset changed since read; a tier-2 ``sft``/``grpo``/``dpo`` run records
+``data.gate_pinned: true`` (missing = not pinned; DPO refuses tier-2 samples whose sampling record is not
+``gate_pinned: true`` and records the field; distill has no gate step of its own and records none); a tier-1
+``distill``-``reasoning`` run records ``data.tier1_reasoning_target: "letter"`` (``TIER1_REASONING_TARGET``: the
+rule that built its target, distill.py; a run without it, or with another value, was not shown to train the shape
+D-19(ii) reads); at tier 2 the scoring gate is the pinned release; not a tier-2 distill
 run (either variant: the traces' ``gate_passed`` carries no labelgen provenance; the trace generator, T-04, must
 record it); not a tier-2 distill-reasoning run (D-19(ii) is tier 1 only). A DPO/GRPO run's warm-start SFT parent is
 read from its warm-start record's ``run_dir`` (``verify_warm_start_parent``: a valid finished ``sft`` manifest, read
-from where it was written, whose adapter hashes to the record's ``adapter_sha256``; refused otherwise) and must meet
+from where it was written, whose ``run_id`` and ``training.adapter_sha256`` are the record's, with a well-formed
+``device`` record when it has one, whose adapter hashes to the record's ``adapter_sha256``; refused otherwise) and must meet
 the same record conditions (``provenance_reasons``: base not injected, clean tree, no overrun, not mps, no dataset
 changed since read, tier-2 gate pinned); its status is in ``lineage.warm_start_parent``. The
 verification above is a precondition (a failure refuses the run). ``--require-confirmatory`` refuses a run that
@@ -143,12 +147,14 @@ CONFIRMATORY_RULE = (
     "true only when: the training run loaded the pinned base itself (its manifest's base.injected is false; a "
     "missing record is not evidence) and this runner loaded the pin too (not injected); student is "
     f"{CONFIRMATORY_STUDENT}; the run did not train on mps; its git tree was clean; its budget did not overrun; a "
-    "dpo/grpo run records its warm start; no training dataset changed since read; a tier-2 sft/grpo run records "
-    "data.gate_pinned true; at tier 2 the scoring gate is the pinned release; not a tier-2 distill run (trace gate "
+    "dpo/grpo run records its warm start; no training dataset changed since read; a tier-2 sft/grpo/dpo run records "
+    "data.gate_pinned true; a tier-1 distill-reasoning run records data.tier1_reasoning_target 'letter'; at tier 2 the scoring gate is the pinned release; not a tier-2 distill run (trace gate "
     "provenance not recorded; distill-reasoning also: D-19(ii) decides the tier-1 reading only); a dpo/grpo run's "
     "warm-start SFT parent meets the same record conditions (base, clean tree, no overrun, not mps, no dataset "
     "changed, tier-2 gate). The training run's full verification is a precondition (else refused)")
-GATE_RECORDING = ("sft", "grpo")  # the techniques that run labelgen while building their data and record gate_pinned
+GATE_RECORDING = ("sft", "grpo", "dpo")  # the techniques that record data.gate_pinned at tier 2 (sft/grpo run labelgen
+# while building their data; dpo refuses samples whose sampling record is not gate_pinned true and records that)
+TIER1_REASONING_TARGET = "letter"  # distill.py's data.tier1_reasoning_target: the rule D-19(ii)'s reading assumes
 # D-19(ii) (2026-12-28, backlog, verbatim): "the reasoning-distilled tier-1 model is evaluated with thinking on, the
 # letter read after the reasoning ends, reported as its own condition."
 THINKING_ON = {"enable_thinking": True}  # as distill._thinking("reasoning") trained it
@@ -264,8 +270,10 @@ def verify_training_run(run_dir: str | os.PathLike) -> TrainedRun:
 
 def verify_warm_start_parent(m: dict, where: str) -> Optional[dict]:
     """A DPO/GRPO run's warm-start SFT run, read from its warm-start record's ``run_dir``: a valid manifest with no
-    held-out dataset, a finished ``sft`` run read from the directory it records, whose ``adapter/`` hashes to the
-    warm-start record's ``adapter_sha256`` (refused otherwise). None for other techniques, or when there is no
+    held-out dataset, a finished ``sft`` run read from the directory it records, whose ``run_id`` and own
+    ``training.adapter_sha256`` are the warm-start record's, whose ``device`` record (when there is one) is well formed
+    (``loop.device_record_problem``), and whose ``adapter/`` hashes to the warm-start record's ``adapter_sha256``
+    (refused otherwise). None for other techniques, or when there is no
     warm-start record (``confirmatory_status`` then says so)."""
     ws = m.get("warm_start")
     if m["technique"] not in C.WARM_STARTED or not isinstance(ws, dict):
@@ -284,6 +292,17 @@ def verify_warm_start_parent(m: dict, where: str) -> Optional[dict]:
         raise Refused(f"{pwhere}: a {pm['status']} {pm['technique']!r} run; a warm start is a finished sft run")
     if pm.get("run_dir") != str(pdir.resolve()):
         raise Refused(f"{pwhere}: its manifest records run_dir {pm.get('run_dir')!r}; a copied or moved run is refused")
+    if pm["run_id"] != ws.get("run_id"):
+        raise Refused(f"{pwhere}: its manifest's run_id {pm['run_id']!r} is not the warm-start record's run_id "
+                      f"{ws.get('run_id')!r}; the record names another run")
+    if (pm.get("training") or {}).get("adapter_sha256") != ws["adapter_sha256"]:
+        raise Refused(f"{pwhere}: its manifest's training.adapter_sha256 "
+                      f"{(pm.get('training') or {}).get('adapter_sha256')!r} is not the warm-start record's "
+                      f"adapter_sha256 ({ws['adapter_sha256']!r}); the record and the parent disagree on its checkpoint")
+    if "device" in pm:
+        why = L.device_record_problem(pm["device"])
+        if why:
+            raise Refused(f"{pwhere}: its manifest's device record {pm['device']!r} is malformed: {why}")
     adir = pdir / L.ADAPTER_DIR
     try:
         now = L.adapter_sha256(adir)
@@ -312,6 +331,12 @@ def confirmatory_status(run: TrainedRun, injected: bool, scoring_gate_pinned: Op
     if run.tier == 2 and m["technique"] == "distill":
         why.append("a tier-2 distill run: trace gate provenance not recorded (the teacher traces' gate_passed carries "
                    "no labelgen sha256 or pin; T-04 must record it)")
+    target = (m.get("data") or {}).get("tier1_reasoning_target") if isinstance(m.get("data"), dict) else None
+    if (run.tier == 1 and m["technique"] == "distill" and (m.get("config") or {}).get("distill_variant") == "reasoning"
+            and target != TIER1_REASONING_TARGET):
+        why.append(f"a tier-1 distill-reasoning run whose data report does not record the reasoning-arm target rule "
+                   f"(data.tier1_reasoning_target {target!r}, not {TIER1_REASONING_TARGET!r}): trained before the arm "
+                   "trained the letter after the reasoning, or by another rule, so not the shape D-19(ii) reads")
     if run.tier == 2 and (m.get("config") or {}).get("distill_variant") == "reasoning":
         why.append("a tier-2 distill-reasoning run: D-19(ii) decides the tier-1 reading only; scored thinking off "
                    "pending a decision")
@@ -322,7 +347,7 @@ def confirmatory_status(run: TrainedRun, injected: bool, scoring_gate_pinned: Op
 
 def provenance_reasons(m: dict, who: str = "the training run") -> list:
     """The conditions on one training manifest's own record: a runner-loaded base, a clean tree, no overrun, not
-    mps, no dataset changed since read, a tier-2 sft/grpo run's pinned gate."""
+    mps, no dataset changed since read, a tier-2 sft/grpo/dpo run's pinned gate."""
     why = []
     base = m.get("base")
     if not isinstance(base, dict) or "injected" not in base:
