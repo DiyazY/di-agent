@@ -105,6 +105,11 @@ it is opened), must still hash to its manifest's record, and must share no scena
 (``prompting._plan`` / ``_write``): predictions, in-memory harness evaluation and manifest are computed before
 anything is written; an existing run directory or index is refused before model work; a refusal is
 ``prompting.Refused`` (CLI exit 2, a message, nothing written).
+
+Held-out mode (P-07b, ``score_heldout``): one frozen held-out file scored with a selected scored run's checkpoint
+(re-verified from its ``lineage.run_dir``: same manifest and adapter sha256) and configuration (reading, decoding,
+reasoning cap, chat template, prompt; tier 2 also explain prompt, labelgen, registries); guards and output shape in
+``train/heldout.py``. ``confirmatory`` = ``confirmatory_status`` now AND the validation run's.
 """
 
 from __future__ import annotations

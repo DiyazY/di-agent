@@ -118,6 +118,13 @@ Guards (both tiers; house style of ``train/classical.py``)
   the pinned default student loaded by the runner; with an injected model (tests) it is false, and the
   student checkpoint id is the model's ``config._name_or_path`` (or null) with a null revision. ``<out>/prompting-tier<tier>-<student>.json`` indexes the
   invocation.
+
+Held-out mode (P-07b, ``run_heldout``; ``--validation-run`` ``--analysis-manifest`` ``--heldout`` ``--heldout-split``)
+---------------------------------------------------------------------------------------------------------------
+Scores one frozen held-out file with a selected Task 1.2 validation run's configuration for the analysis run: guards
+and output shape in ``train/heldout.py``; variant, shots (re-selected from the recorded train file), decoding, chat
+template, student and prompt come from the validation run and a differing value is refused. Tier-1 runs record
+``reading: "first-token"`` (``READING``), which the analysis run requires of a tier-1 LLM.
 """
 
 from __future__ import annotations

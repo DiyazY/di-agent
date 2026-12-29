@@ -90,6 +90,13 @@ What this runner does
   ``<out>/classical-<models>-seed<seed>.json`` indexes one invocation; an existing run directory or index
   is refused. No latency is written into predictions (it would break byte determinism); RPi4/Jetson
   latency and memory are P-03.
+
+* **Confirmatory and prompt (P-07b).** Every run records ``config.confirmatory`` (``CONFIRMATORY_RULE``: true only
+  for ``classical-temperature``, the rule the index has always used) and a ``prompt_sha256`` of the feature
+  definition (``feature_text``), both of which ``eval/analysis_run.py`` reads.
+* **Held-out mode (P-07b, ``run_heldout``).** One frozen held-out tier-1 file scored with a selected raw or
+  temperature run's saved model (``score_saved``), raw p (the analysis run applies T_all); guards and output shape
+  in ``train/heldout.py``.
 """
 
 from __future__ import annotations

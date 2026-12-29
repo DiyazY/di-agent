@@ -99,6 +99,24 @@ Out of scope: the `prompting-constrained` tier-1 variant (P-03 measures the conf
 row per item, warm-up rows flagged), `manifest.json` (`track`), and outside a real-set run `predictions.jsonl`,
 `harness_summary.json` and, for the LLM, `server.log`.
 
+## Task 2.2 results file
+
+```sh
+python ladder-study/deploy/tier1-latency/latency.py ratios --rpi4-gbt <dir> --rpi4-llm <dir> \
+    --jetson-gbt <dir> --jetson-llm <dir> --out results/stage2/tier1_latency.json
+```
+
+From four saved `<out>` directories (GBT and the selected tier-1 LLM on each machine) it writes the file
+`eval/analysis_run.py` reads as `h1_latency_results`: `{"task": "2.2", "ratios": {"rpi4": x, "jetson_8gb": y}, ...}`,
+ratio = LLM median latency per decision / GBT median latency per decision on the same machine (plan H1: GBT "at
+>=100x lower median latency per decision on the same edge machine"; `stats.h1_verdict` holds at ratio >= 100). Each
+directory's `summary.json` must equal its manifest's config and `latency.jsonl` must hash to the manifest's
+`latency_jsonl_sha256` and give the summary's median again; GBT is the LightGBM classical arm, the LLM the llm arm;
+GBT and LLM of one machine share a host (uname node, machine, CPU model), the two machines do not; all four measured
+the same items file. `confirmatory` is true only when all four results are confirmatory under the rules above and
+each is a `--real-set-run` (Task 2.2: "over the real set"); otherwise `not_confirmatory_because` lists why. Every
+input's sha256 (summary, manifest, latency rows) is recorded; an existing `--out` is never overwritten.
+
 ## Tests
 
 ```sh
