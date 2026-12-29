@@ -22,6 +22,8 @@ FAMILIES = ("saturation", "twin")
 N_SCEN = 3   # scenarios per family
 N_ITEMS = 10  # items per scenario
 QUICK = 400  # resamples for tests that do not go through gate1
+SHA = "a" * 64          # the frozen held-out file's digest in these tests
+SHA_SENS = "b" * 64     # the --hidden-exact-p 0 set's
 
 
 def row(technique, seed, family, scen, item, gate=True, correct=True, kind="tier2", action=None, model=None):
@@ -31,7 +33,7 @@ def row(technique, seed, family, scen, item, gate=True, correct=True, kind="tier
          "gate_passed": gate, "correct": correct, "grounded_correct": gate and correct}
     if kind == "tier2":
         r["action"] = action or ("confirm" if correct else "reject")
-        r["constant_correct"] = {"reject": item % 2 == 0, "confirm_from": item % 2 == 1, "confirm_to": False}
+        r["constant_correct"] = {"reject": item % 4 == 0, "confirm_from": item % 2 == 1, "confirm_to": False}
     else:
         r["item_id"] = f"{family}-{scen}/explain/t{item}"
         r["template"] = f"t{item % 2}"
@@ -59,16 +61,42 @@ D_ROWS = arm("distill-answer", distill_mid)
 
 def h2(rl=None, d=None, **kw):
     kw.setdefault("distill_technique", "distill-answer")
+    kw.setdefault("heldout_sha256", SHA)
     kw.setdefault("n_resamples", QUICK)
     return G.h2_test(RL_ROWS if rl is None else rl, D_ROWS if d is None else d, **kw)
 
 
-def tier(t, tau, p):
-    return h4.H4TierResult(tier=t, metric="m", configs=[], sim={}, real={}, tau=tau, p_value=p, exact=None)
-
-
 def h4s(p1, p2, tau1=0.8, tau2=0.8):
-    return {1: tier(1, tau1, p1), 2: tier(2, tau2, p2)}
+    """Planted (tau, p) per tier for the private decision rule ``G._decide``."""
+    return {1: (tau1, p1), 2: (tau2, p2)}
+
+
+CONFIGS = [f"c{i}" for i in range(6)]
+
+
+def t1_rows(errors):
+    """10 tier-1 rows of one stratum, 5 positive, the first ``errors`` predictions flipped."""
+    return [{"y_true": j % 2, "y_pred": (j % 2) ^ int(j < errors), "p_causal": float((j % 2) ^ int(j < errors)),
+             "h1_stratum": "s1"} for j in range(10)]
+
+
+def real_h4(agree1=True, agree2=True):
+    """Real h4.h4_tier results on 6 configurations: same ranking on both sides (tau 1, exact p = 1/720) or the
+    real ranking reversed (p = 1)."""
+    def order(i, agree):
+        return i if agree else 5 - i
+    t1 = h4.h4_tier({c: {0: t1_rows(i)} for i, c in enumerate(CONFIGS)},
+                    {c: {0: t1_rows(order(i, agree1))} for i, c in enumerate(CONFIGS)}, tier=1, target={"s1": 1.0})
+    t2 = h4.h4_tier({c: {0: [{"grounded_correct": j < i} for j in range(6)]} for i, c in enumerate(CONFIGS)},
+                    {c: {0: [{"grounded_correct": j < order(i, agree2)} for j in range(6)]}
+                     for i, c in enumerate(CONFIGS)}, tier=2)
+    return {1: t1, 2: t2}
+
+
+def gate(h2r, h4r=None, **kw):
+    kw.setdefault("distill_technique", h2r.distill_technique if isinstance(h2r, G.H2Result) else "distill-answer")
+    kw.setdefault("expected_heldout_sha256", SHA)
+    return G.gate1(h2r, real_h4() if h4r is None else h4r, **kw)
 
 
 class TestH2Statistic(unittest.TestCase):
@@ -99,12 +127,21 @@ class TestH2Statistic(unittest.TestCase):
         self.assertGreaterEqual(r.ci_high, 0)
         self.assertFalse(r.unadjusted_holds)
 
+    def test_ties_at_zero_count_against_h2(self):
+        # discrete rates: under a zero effect many resamples are exactly 0; they count on the null side (<= 0)
+        r = h2(d=arm("distill-answer", rl_good), n_resamples=2000)
+        s = r.bootstrap.samples
+        self.assertGreater(int(np.sum(s == 0)), 100)
+        self.assertEqual(r.p_greater, (1 + np.sum(s <= 0)) / (1 + s.size))
+        self.assertGreater(r.p_greater, (1 + np.sum(s < 0)) / (1 + s.size))
+
     def test_negative_effect_refuted(self):
         r = h2(rl=arm("grpo", distill_mid), d=arm("distill-answer", rl_good))
         self.assertAlmostEqual(r.observed, -0.40, places=12)
         self.assertLess(r.ci_high, 0)
         self.assertFalse(r.unadjusted_holds)
-        self.assertGreater(r.p_value, 0.99)
+        self.assertGreater(r.p_greater, 0.5)
+        self.assertEqual(r.p_value, 1.0)  # min(1, 2 p_greater): capped
 
     def test_p_is_inversion_of_two_sided_interval(self):
         b = self.full.bootstrap
@@ -162,9 +199,8 @@ class TestGate1Holm(unittest.TestCase):
     def setUpClass(cls):
         cls.base = h2(n_resamples=S.N_RESAMPLES)
 
-    def g(self, p_h2, p1, p2, tau1=0.8, tau2=0.8, rule="d13"):
-        r = dataclasses.replace(self.base, p_value=p_h2)
-        out = G.gate1(r, h4s(p1, p2, tau1, tau2), h4_rule=rule)
+    def g(self, p_h2, p1, p2, tau1=0.8, tau2=0.8, rule="d13", boot=None):
+        out = G._decide(p_h2, boot or self.base.bootstrap, h4s(p1, p2, tau1, tau2), h4_rule=rule)
         self.assertEqual([out.p_adjusted["H2"], out.p_adjusted["H4"]], S.holm([p_h2, max(p1, p2)]))
         return out
 
@@ -243,15 +279,55 @@ class TestGate1Holm(unittest.TestCase):
         self.assertEqual(out.h4["verdict"], "refuted")
         self.assertTrue(out.real_testbed_scope)
 
-    def test_real_computation_bound_agrees(self):
-        out = G.gate1(self.base, h4s(0.001, 0.002))
+    def test_boundaries_are_strict(self):
+        # H2 alone at exactly alpha/2 at step 1: adjusted p = alpha, not < alpha
+        out = self.g(0.025, 0.3, 0.3)
+        self.assertEqual(out.p_adjusted["H2"], 0.05)
+        self.assertEqual(out.h2["verdict"], "refuted")
+        # H2 at exactly alpha at step 2
+        out = self.g(0.05, 0.01, 0.01)
+        self.assertEqual(out.h2["alpha_effective"], 0.05)
+        self.assertEqual(out.h2["verdict"], "refuted")
+        # H4 at exactly alpha/2: Holm does not reject it at step 1, so H2 is never tested at alpha
+        out = self.g(0.03, 0.025, 0.025)
+        self.assertIsNone(out.h2["alpha_effective"])
+        self.assertEqual(out.h2["verdict"], "refuted")
+        self.assertEqual(out.h4["tiers"][1]["verdict"], "refuted")  # d13: p >= alpha/2 refutes
+
+    def test_tie_goes_to_h2_first(self):
+        out = self.g(0.02, 0.02, 0.02)
+        self.assertEqual(out.h2["alpha_effective"], 0.025)
         self.assertEqual(out.h2["verdict"], "holds")
+
+    def test_reported_bound_is_the_holm_level_quantile(self):
+        s = np.random.default_rng(3).normal(0.1, 0.05, 10_000)  # continuous, so neighbouring quantiles differ
+        boot = S.BootstrapResult(0.1, s, *np.quantile(s, [0.025, 0.975]), 0.05)
+        for args, a_eff in (((0.001, 0.3, 0.3), 0.025), ((0.04, 0.001, 0.001), 0.05)):
+            out = self.g(*args, boot=boot)
+            self.assertEqual(out.h2["alpha_effective"], a_eff)
+            self.assertAlmostEqual(out.h2["lower_bound"], float(np.quantile(s, a_eff / 2)), places=12)
+            self.assertNotAlmostEqual(out.h2["lower_bound"], float(np.quantile(s, a_eff)), places=6)
+            self.assertAlmostEqual(out.h2["holds_level"], 1 - a_eff)
+
+    def test_bound_agrees_reports_disagreement(self):
+        neg = h2(rl=arm("grpo", distill_mid), d=arm("distill-answer", rl_good))
+        out = self.g(0.001, 0.3, 0.3, boot=neg.bootstrap)  # a planted p that its samples do not support
+        self.assertEqual(out.h2["verdict"], "holds")
+        self.assertFalse(out.h2["bound_holds"])
+        self.assertFalse(out.h2["bound_agrees"])
+
+    def test_real_computation_bound_agrees(self):
+        out = gate(self.base)
+        self.assertEqual(out.h2["verdict"], "holds")
+        self.assertEqual(out.h4["verdict"], "holds")
+        self.assertTrue(out.real_testbed_scope)
+        self.assertEqual(out.h4["tiers"][2]["p_raw"], 1 / 720)
         self.assertTrue(out.h2["bound_agrees"])
         self.assertGreater(out.h2["lower_bound"], 0)
         self.assertFalse(out.h2["favours_distillation"])
         self.assertIn("H4: α/2", out.rules["multiplicity"])
         neg = h2(rl=arm("grpo", distill_mid), d=arm("distill-answer", rl_good), n_resamples=S.N_RESAMPLES)
-        out = G.gate1(neg, h4s(0.001, 0.002))
+        out = gate(neg)
         self.assertEqual(out.h2["verdict"], "refuted")
         self.assertTrue(out.h2["favours_distillation"])
         self.assertTrue(out.h2["bound_agrees"])
@@ -304,6 +380,17 @@ class TestRefusals(unittest.TestCase):
 
     def test_two_checkpoints_one_seed(self):
         self.refused("seed 0 has two checkpoints", rl=self.edited(1, model_id="other"))
+
+    def test_one_checkpoint_for_two_seeds(self):
+        rows = [dict(r, model_id="m-grpo-0") if r["seed"] == 1 else r for r in RL_ROWS]
+        self.refused("is scored under seeds 0 and 1", rl=rows)
+
+    def test_one_checkpoint_in_both_arms(self):
+        d = [dict(r, model_id=f"m-grpo-{r['seed']}") for r in D_ROWS]
+        self.refused("appear in both arms", d=d)
+
+    def test_heldout_sha256_required(self):
+        self.refused("heldout_sha256 must be a lowercase hex sha256", heldout_sha256="abc")
 
     def test_item_two_scenarios(self):
         rows = [dict(r) for r in RL_ROWS]
@@ -365,35 +452,109 @@ class TestRefusals(unittest.TestCase):
         bad = {**AUDIT, "arms": {**AUDIT["arms"], "rl": {**AUDIT["arms"]["rl"], "technique": "sft"}}}
         self.refused("has technique 'sft', the rl arm is 'grpo'", audit=bad, audit_arms={"rl": "rl", "distill": "d"})
         self.refused("not an audit.score result", audit={}, audit_arms={"rl": "rl", "distill": "d"})
+        none = {**AUDIT, "arms": {**AUDIT["arms"], "d": {k: v for k, v in AUDIT["arms"]["d"].items() if k != "technique"}}}
+        self.refused("records no technique", audit=none, audit_arms={"rl": "rl", "distill": "d"})
 
 
 class TestGate1Refusals(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.base = h2(n_resamples=S.N_RESAMPLES)
+        cls.h4 = real_h4()
 
     def refused(self, msg, h2r=None, h4r=None, **kw):
         with self.assertRaises(G.Gate1Error) as cm:
-            G.gate1(self.base if h2r is None else h2r, h4s(0.01, 0.01) if h4r is None else h4r, **kw)
+            gate(self.base if h2r is None else h2r, self.h4 if h4r is None else h4r, **kw)
         self.assertIn(msg, str(cm.exception))
+        return str(cm.exception)
 
-    def test_exploratory_refused(self):
-        self.refused("exploratory", h2r=dataclasses.replace(self.base, analysis=G.SENSITIVITY))
+    def test_base_is_confirmatory(self):
+        self.assertTrue(self.base.confirmatory)
+        self.assertEqual(self.base.not_confirmatory_because, [])
+        self.assertEqual(self.base.seed, G.BOOTSTRAP_SEED)
+        self.assertEqual((self.base.min_seeds, self.base.require_all_families, self.base.heldout_sha256),
+                         (5, True, SHA))
 
-    def test_resamples_refused(self):
-        self.refused("used 400 resamples", h2r=h2())
+    def knob(self, msg, **kw):
+        kw.setdefault("n_resamples", S.N_RESAMPLES)
+        r = h2(**kw)
+        self.assertFalse(r.confirmatory)
+        self.assertTrue(any(msg in w for w in r.not_confirmatory_because), r.not_confirmatory_because)
+        e = self.refused(msg, h2r=r)
+        self.assertIn("not the registered (confirmatory) configuration", e)
+
+    def test_each_registered_knob(self):
+        self.knob("analysis 'sensitivity_hidden_exact_p0' is exploratory", analysis=G.SENSITIVITY)
+        self.knob("rl_technique 'dpo' is not 'grpo'", rl=[dict(r, technique="dpo") for r in RL_ROWS],
+                  rl_technique="dpo")
+        self.knob("pairing 'matched' is a sensitivity design", pairing="matched")
+        self.knob("RL arm has 4 seeds", rl=[r for r in RL_ROWS if r["seed"] != 4], min_seeds=4)
+        self.knob("distillation arm has 4 seeds", d=[r for r in D_ROWS if r["seed"] != 4], min_seeds=4)
+        self.knob("min_seeds 4 < 5", min_seeds=4)
+        self.knob("require_all_families=False", require_all_families=False)
+        self.knob("are not every held-out family", rl=[r for r in RL_ROWS if r["family"] == "twin"],
+                  d=[r for r in D_ROWS if r["family"] == "twin"], require_all_families=False)
+        self.knob("alpha 0.1 is not 0.05", alpha=0.1)
+        self.knob("400 resamples; the plan registers 10000", n_resamples=QUICK)
+        self.knob("bootstrap seed 1 is not the module's fixed BOOTSTRAP_SEED", seed=1)
+
+    def test_comparator_must_be_the_declared_one(self):
+        self.refused("compares against 'distill-answer'; the declared comparator is 'distill-reasoning'",
+                     distill_technique="distill-reasoning")
+        self.refused("distill_technique must be one of", distill_technique="distill")
+
+    def test_d24_note_on_distill_reasoning(self):
+        r = h2(d=[dict(x, technique="distill-reasoning") for x in D_ROWS], distill_technique="distill-reasoning",
+               n_resamples=S.N_RESAMPLES)
+        self.assertEqual(gate(r).notes, [G.D24_NOTE])
+        self.assertEqual(gate(self.base).notes, [])
+
+    def test_heldout_digest(self):
+        self.refused("not the frozen held-out file " + SHA_SENS, expected_heldout_sha256=SHA_SENS)
+        sens = h2(heldout_sha256=SHA_SENS, n_resamples=S.N_RESAMPLES)  # sensitivity rows labelled primary
+        self.assertTrue(sens.confirmatory)
+        self.refused("computed on held-out file " + SHA_SENS, h2r=sens)
+        self.refused("expected_heldout_sha256 must be a lowercase hex sha256", expected_heldout_sha256="A" * 64)
+
+    def test_stored_numbers_are_recomputed(self):
+        for f, v in (("p_value", 0.0001), ("p_greater", 0.00005), ("ci_low", 0.5), ("ci_high", 0.9)):
+            self.refused(f"h2_result.{f} = {v!r} does not follow from its bootstrap samples",
+                         h2r=dataclasses.replace(self.base, **{f: v}))
+        self.refused("h2_result.observed = 0.9 differs", h2r=dataclasses.replace(self.base, observed=0.9))
+        self.refused("is not a stats.BootstrapResult", h2r=dataclasses.replace(self.base, bootstrap=None))
+        short = dataclasses.replace(self.base.bootstrap, samples=self.base.bootstrap.samples[:100])
+        self.refused("holds 100 samples, not 10000", h2r=dataclasses.replace(self.base, bootstrap=short))
+
+    def test_digest_binds_everything_else(self):
+        self.refused("digest does not match", h2r=dataclasses.replace(self.base, n_items=1))
+        # a forged sample set with its numbers recomputed consistently still fails the digest
+        b = self.base.bootstrap
+        s = b.samples + 0.5
+        forged_b = dataclasses.replace(b, samples=s)
+        pg = S.p_value_greater(s, 0.0)
+        lo, hi = (float(v) for v in np.quantile(s, [0.025, 0.975]))
+        forged = dataclasses.replace(self.base, bootstrap=forged_b, p_greater=pg, p_value=min(1.0, 2 * pg),
+                                     ci_low=lo, ci_high=hi)
+        self.refused("digest does not match", h2r=forged)
 
     def test_not_h2result(self):
         self.refused("must be an H2Result", h2r={"p_value": 0.01})
 
     def test_h4_tiers(self):
-        self.refused("must map tiers 1 and 2", h4r={2: tier(2, 0.8, 0.01)})
-        self.refused("is not the tier-1 h4.H4TierResult", h4r={1: tier(2, 0.8, 0.01), 2: tier(2, 0.8, 0.01)})
-        self.refused("are not a valid p and tau", h4r={1: tier(1, 0.8, float("nan")), 2: tier(2, 0.8, 0.01)})
+        t1, t2 = self.h4[1], self.h4[2]
+        self.refused("must map tiers 1 and 2", h4r={2: t2})
+        self.refused("is not the tier-1 h4.H4TierResult", h4r={1: t2, 2: t2})
+        self.refused("ranks by 'brier'; the registered tier-1 metric is 'macro_f1' (D-17)",
+                     h4r={1: dataclasses.replace(t1, metric="brier"), 2: t2})
+        self.refused("ranks by 'm'; the registered tier-2 metric", h4r={1: t1, 2: dataclasses.replace(t2, metric="m")})
+        self.refused("has no reweighting target", h4r={1: dataclasses.replace(t1, target=None), 2: t2})
+        self.refused("carries a reweighting target", h4r={1: t1, 2: dataclasses.replace(t2, target={"s1": 1.0})})
+        self.refused("has no exact permutation result", h4r={1: t1, 2: dataclasses.replace(t2, exact=None)})
+        self.refused("are not a valid p and tau", h4r={1: dataclasses.replace(t1, p_value=float("nan")), 2: t2})
+        self.refused("p/tau differ from its exact test's", h4r={1: t1, 2: dataclasses.replace(t2, p_value=0.0001)})
 
-    def test_bad_arguments(self):
+    def test_bad_h4_rule(self):
         self.refused("h4_rule must be one of", h4_rule="bonferroni")
-        self.refused("alpha must be in (0, 1)", alpha=0)
 
 
 # --- secondaries on a tiny hand-checked example --------------------------------------------------------------------
@@ -404,7 +565,8 @@ def tiny_review(technique, spec):
             for (f, c, i, g, k, a) in items]
 
 
-# Two seeds x 4 items: saturation-0 items 0, 1; twin-0 items 2, 3. constant_correct: reject on even items.
+# Two seeds x 4 items: saturation-0 items 0, 1; twin-0 items 2, 3. constant_correct: reject on item 0 only
+# (item % 4 == 0), confirm_from on odd items.
 TINY_RL = tiny_review("grpo", {
     0: [("saturation", 0, 0, True, True, "reject"), ("saturation", 0, 1, False, True, "confirm"),
         ("twin", 0, 2, True, False, "defer"), ("twin", 0, 3, True, True, "confirm")],
@@ -414,7 +576,7 @@ TINY_D = tiny_review("distill-reasoning", {
     0: [("saturation", 0, 0, True, False, "defer"), ("saturation", 0, 1, True, True, "confirm"),
         ("twin", 0, 2, False, False, "undecided"), ("twin", 0, 3, True, False, "reject")],
     1: [("saturation", 0, 0, True, True, "reject"), ("saturation", 0, 1, False, False, "defer"),
-        ("twin", 0, 2, True, False, "confirm"), ("twin", 0, 3, True, False, "reject")]})
+        ("twin", 0, 2, True, True, "confirm"), ("twin", 0, 3, True, False, "reject")]})
 
 AUDIT = {"seed": 7, "n": 100, "criteria": ["padded", "irrelevant"], "rubric_sha256": "ab",
          "arms": {"rl": {"model_id": "m", "technique": "grpo", "n": 100, "grounded_correct_rate": 0.6,
@@ -436,7 +598,8 @@ class TestSecondaries(unittest.TestCase):
                  for s in (0, 1) for f in FAMILIES for i in range(2)]
         ex_d = [row("distill-reasoning", s, f, 0, i, gate=i == 0, correct=True, kind="explain")
                 for s in (0, 1) for f in FAMILIES for i in range(2)]
-        cls.r = G.h2_test(TINY_RL, TINY_D, distill_technique="distill-reasoning", min_seeds=2, n_resamples=200,
+        cls.r = G.h2_test(TINY_RL, TINY_D, distill_technique="distill-reasoning", heldout_sha256=SHA, min_seeds=2,
+                          n_resamples=200,
                           rl_explain_rows=ex_rl, distill_explain_rows=ex_d,
                           audit=AUDIT, audit_arms={"rl": "rl", "distill": "d"})
 
@@ -450,17 +613,18 @@ class TestSecondaries(unittest.TestCase):
         self.assertEqual(rl["defer_rate"], 2 / 8)
         self.assertEqual(rl["undecided_rate"], 0.0)
         self.assertEqual(rl["actions"], {"confirm": 4, "defer": 2, "reject": 2})
-        # constant reject correct on even items: 4 of 8 rows; confirm_from on odd items: 4 of 8
-        self.assertEqual(rl["constant_reject_accuracy"], 0.5)
+        # constant reject correct on item 0: 2 of 8 rows; confirm_from on odd items: 4 of 8 (the majority decision)
+        self.assertEqual(rl["constant_reject_accuracy"], 0.25)
         self.assertEqual(rl["majority_baseline"]["accuracy"], 0.5)
-        # distillation grounded-correct: seed 0 item 1; seed 1 item 0 -> 2 / 8
-        self.assertEqual(self.r.distill_rate, 0.25)
+        self.assertEqual(rl["majority_baseline"]["decision"], "confirm_from")
+        # distillation grounded-correct: seed 0 item 1; seed 1 items 0, 2 -> 3 / 8
+        self.assertEqual(self.r.distill_rate, 0.375)
         self.assertEqual(d["gate_pass_rate"], 6 / 8)
-        self.assertEqual(d["decision_accuracy"], 2 / 8)
+        self.assertEqual(d["decision_accuracy"], 3 / 8)
         self.assertEqual(d["defer_rate"], 2 / 8)
         self.assertEqual(d["undecided_rate"], 1 / 8)
-        self.assertEqual(self.r.observed, 0.25)
-        self.assertEqual(self.r.per_seed_rate, {"rl": {0: 0.5, 1: 0.5}, "distill": {0: 0.25, 1: 0.25}})
+        self.assertEqual(self.r.observed, 0.125)
+        self.assertEqual(self.r.per_seed_rate, {"rl": {0: 0.5, 1: 0.5}, "distill": {0: 0.25, 1: 0.5}})
 
     def test_per_family_by_hand(self):
         pf = self.r.secondaries["review"]["per_family"]
@@ -469,9 +633,10 @@ class TestSecondaries(unittest.TestCase):
         self.assertEqual(pf["saturation"]["rl"]["grounded_correct_rate"], 0.75)
         self.assertEqual(pf["saturation"]["distill"]["grounded_correct_rate"], 0.5)
         self.assertEqual(pf["saturation"]["difference"]["observed"], 0.25)
-        # twin: RL s0 i3 -> 1/4; distill none -> 0
+        # twin: RL s0 i3 -> 1/4; distill s1 i2 -> 1/4: difference 0, unlike saturation's 0.25 and the overall 0.125
         self.assertEqual(pf["twin"]["rl"]["grounded_correct_rate"], 0.25)
-        self.assertEqual(pf["twin"]["distill"]["grounded_correct_rate"], 0.0)
+        self.assertEqual(pf["twin"]["distill"]["grounded_correct_rate"], 0.25)
+        self.assertEqual(pf["twin"]["difference"]["observed"], 0.0)
         self.assertEqual(pf["twin"]["rl"]["defer_rate"], 0.5)
         self.assertEqual(pf["twin"]["distill"]["gate_pass_rate"], 0.75)
 
