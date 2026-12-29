@@ -1429,6 +1429,14 @@ class Task22Ratios(Tmp):
         self.hosts["jetson_8gb"]["mem"] = 16 * 2 ** 30
         self.refused("is not an 8 GB Jetson's", self.inputs())
 
+    def test_jetson_identity(self):
+        self.hosts["jetson_8gb"]["dt"] = "Some ARM Board"
+        self.refused("is not a Jetson", self.inputs())
+
+    def test_gbt_run_selected_once(self):
+        a = self.analysis_manifest(lambda s: s.update({"t1-gbt2": dict(s["t1-gbt"])}), name="a4")
+        self.refused("is not a selected classical configuration's run", self.inputs(), analysis=a)
+
     def test_same_host_per_machine_and_two_hosts(self):
         self.refused("come from different hosts", self.inputs(**{"rpi4_t1-sft": self.result(
             "r", "llm", [500.0], dict(HOSTS["rpi4"], node="pi2"), gguf=self.GGUF["t1-sft"])}))

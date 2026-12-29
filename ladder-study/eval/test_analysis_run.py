@@ -1083,6 +1083,20 @@ class TestGuards(StudyCase):
         set_datasets(self.st, "t1-gbt", 0, [bigger])
         self.refused(f"its predictions answer {len(self.st.val1)} of the {len(self.st.val1) + 1} items")
 
+    def test_validation_predictions_empty(self):
+        rd = Path(self.st.runs[("t1-gbt", 0)])
+        (rd / "predictions.jsonl").write_text("")
+        empty = sha(rd / "predictions.jsonl")
+        forge_run(self.st, "t1-gbt", 0, edit_summary=lambda s: s.update(predictions_sha256=empty))
+        self.refused("its predictions file names no item")
+
+    def test_train_file_that_is_a_frozen_file(self):
+        tr = self.train_file()
+        set_datasets(self.st, "t1-gbt", 0, [tr, self.st.val1_path])
+        self.st.paths[("sensitivity", 1)] = tr
+        self.st.write_lock()
+        self.refused("run's dataset is a frozen held-out file")
+
     def test_train_files_must_agree_within_a_tier(self):
         other = write_jsonl(self.st.root / "split5" / "tier1" / "train.jsonl",
                             [t1rec("tz", "linear", s, j) for s in range(4) for j in range(5)])

@@ -1006,7 +1006,8 @@ class TestHeldoutMode(Split):
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(PR.T, "_git_info",
                                                                           return_value=self.TC.FAKE_GIT):
             self.assertEqual(PR.main(argv, model=model, tokenizer=tok), 0)
-        for extra in (["--tier", "1"], ["--variants", "zeroshot"], ["--student", "student_0_6b"]):
+        for extra in (["--tier", "1"], ["--variants", "zeroshot"], ["--student", "student_0_6b"],
+                      ["--max-new-tokens", "7"]):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 PR.main(argv + extra, model=model, tokenizer=tok)
 

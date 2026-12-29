@@ -712,6 +712,9 @@ class HeldoutMode(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             C.main(["--validation-run", self.temp, "--analysis-manifest", self.analysis, "--heldout", self.test,
                     "--heldout-split", "test_sim", "--out", out, "--models", "lgbm"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            C.main(["--validation-run", self.temp, "--analysis-manifest", self.analysis, "--heldout", self.test,
+                    "--heldout-split", "test_sim", "--out", out, "--seed", "3"])
 
     # the guards (train/heldout.py and classical-specific), one refusal each
     def test_needs_the_analysis_manifest(self):
@@ -788,6 +791,55 @@ class HeldoutMode(unittest.TestCase):
                 self.refused("its manifest.json changed while the run scored")
         finally:
             mp.write_bytes(orig_bytes)
+
+    def forged_temp(self, edit, name):
+        import shutil
+        d = self.root / name
+        shutil.copytree(self.temp, d)
+        mp = d / "manifest.json"
+        m = json.loads(mp.read_text())
+        edit(m)
+        mp.write_text(json.dumps(m))
+        return str(d), analysis_fixture(self.root, {"t1-gbt": [str(d)]}, [self.test], name=f"a-{name}")
+
+    def test_validation_run_must_not_be_an_analysis_run(self):
+        d, a = self.forged_temp(lambda m: m.update(analysis_run=True, selected_configs=["x"]), "as-analysis")
+        self.refused("analysis_run True; the configuration comes from a finished validation run", run=d, analysis=a)
+
+    def test_classical_model_id_bound(self):
+        d, a = self.forged_temp(lambda m: m.update(model_id="lr-names"), "model-id")
+        self.refused("model 'lr' / model_id 'lr-names'", run=d, analysis=a)
+
+    def test_validation_runs_own_confirmatory_field(self):
+        d, a = self.forged_temp(lambda m: m["config"].update(confirmatory=False), "conf-false")
+        with mock.patch.object(C.T, "_git_info", return_value=FAKE_GIT):
+            res = C.run_heldout(d, a, self.test, "test_sim", self.out())
+        why = json.loads(Path(res["manifest"]).read_text())["config"]["not_confirmatory_because"]
+        self.assertEqual(why, ["the validation run records confirmatory False"])
+
+    def test_validation_run_versions_recorded(self):
+        d, a = self.forged_temp(lambda m: m["config"]["versions"].pop("scipy"), "no-scipy")
+        self.refused("generation: the validation run records no version of ['scipy']", run=d, analysis=a)
+
+    def test_heldout_file_changed_while_scoring(self):
+        p = write_jsonl(self.root / "heldout6" / "test" / "tier1" / "test.jsonl", self.test_recs)
+        a = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [p], name="changed-scoring")
+        orig = C.score_saved
+
+        def touch(rd, recs, cfg=None):
+            Path(p).write_text(Path(p).read_text() + "\n")
+            return orig(rd, recs, cfg)
+        with mock.patch.object(C, "score_saved", side_effect=touch):
+            self.refused("changed while the run read it", path=p, analysis=a)
+
+    def test_predictions_must_answer_every_item_once(self):
+        import heldout as HO
+        held = {"path": self.test, "real": False, "real_candidates": None, "records": [{"id": "a"}, {"id": "b"}]}
+        for preds in ([{"item_id": "a"}], [{"item_id": "a"}, {"item_id": "a"}], [{"item_id": "a"}, {"item_id": "c"}]):
+            with self.assertRaises(HO.HeldoutRefused) as cm:
+                HO.guard_predictions(held, preds)
+            self.assertIn("do not answer every scored item exactly once", str(cm.exception))
+        HO.guard_predictions(held, [{"item_id": "b"}, {"item_id": "a"}])
 
     def test_output_directory_never_replaced(self):
         import heldout as HO
