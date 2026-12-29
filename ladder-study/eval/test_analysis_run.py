@@ -1345,21 +1345,39 @@ class TestGuards(StudyCase):
         rec = self.st.score()
         self.assertIn("seed 0 validation run confirmatory None", rec["configs"]["t1-gbt"]["not_confirmatory"])
 
-    def test_latency_file_needs_its_confirmatory_flag(self):
+    def latency_file(self, **over):
+        rec = {"task": "2.2", "ratios": {"rpi4": 200.0, "jetson_8gb": 120.0},
+               "ratios_by_arm": {"rpi4": {"t1-sft": 300.0, "t1-zeroshot": 200.0},
+                                 "jetson_8gb": {"t1-sft": 120.0, "t1-zeroshot": 150.0}},
+               "confirmatory": True, "not_confirmatory_because": [],
+               "analysis_manifest": {"path": str(self.st.manifest), "sha256": sha(self.st.manifest)}}
+        rec.update(over)
+        rec = {k: v for k, v in rec.items() if v is not None}
         lat = self.st.root / "lat.json"
-        lat.write_text(json.dumps({"task": "2.2", "ratios": {"rpi4": 200.0, "jetson_8gb": 300.0}}))
+        lat.write_text(json.dumps(rec))
         self.st.spec["h1_latency_results"] = str(lat)
         self.st.save_spec()
+
+    def test_latency_file_needs_its_confirmatory_flag(self):
+        self.latency_file(confirmatory=None)
         self.refused("records no boolean confirmatory")
 
-    def test_latency_file_not_confirmatory_is_carried(self):
-        lat = self.st.root / "lat.json"
-        lat.write_text(json.dumps({"task": "2.2", "ratios": {"rpi4": 200.0, "jetson_8gb": 300.0},
-                                   "confirmatory": False, "not_confirmatory_because": ["rpi4 llm: not a --real-set-run"]}))
-        self.st.spec["h1_latency_results"] = str(lat)
-        self.st.save_spec()
+    def test_latency_file_bound_to_this_analysis_manifest(self):  # round 3, N1(b)
+        self.latency_file(analysis_manifest={"path": "/tmp/x/manifest.json", "sha256": "0" * 64})
+        self.refused("was made against analysis manifest '0000")
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())
+
+    def test_latency_file_needs_every_tier1_llm_arm(self):  # round 3, N1(a)
+        self.latency_file(ratios_by_arm={"rpi4": {"t1-sft": 300.0}, "jetson_8gb": {"t1-sft": 120.0}})
+        self.refused("H1 needs one for every tier-1 LLM arm ['t1-sft', 't1-zeroshot']")
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())
+
+    def test_latency_file_per_arm_ratios_reach_h1_verdict(self):  # round 3, N1(a)
+        self.latency_file(confirmatory=False, not_confirmatory_because=["rpi4 llm: not a --real-set-run"])
         rec = self.st.score()
         h1 = json.loads((self.st.mdir / AR.PHASE1_RECORD).read_text())["preliminary_h1"]
+        self.assertEqual(h1["h1_verdict"]["latency"]["given"]["rpi4"], {"t1-sft": 300.0, "t1-zeroshot": 200.0})
+        self.assertEqual(h1["h1_verdict"]["latency"]["ratios"], {"rpi4": 200.0, "jetson_8gb": 120.0})
         self.assertIs(h1["latency_confirmatory"], False)
         self.assertEqual(h1["latency_not_confirmatory_because"], ["rpi4 llm: not a --real-set-run"])
         self.assertIn("The Task 2.2 latency file is not confirmatory", (self.st.mdir / AR.PHASE1_REPORT).read_text())
@@ -1452,7 +1470,7 @@ class TestGuards(StudyCase):
 
     def test_latency_file_machines(self):
         bad = self.st.root / "lat.json"
-        bad.write_text(json.dumps({"task": "2.2", "ratios": {"rpi4": 200.0}}))
+        bad.write_text(json.dumps({"task": "2.2", "ratios_by_arm": {"rpi4": {"t1-sft": 200.0}}}))
         self.st.spec["h1_latency_results"] = str(bad)
         self.st.save_spec()
         self.refused("is not a Task 2.2 results file")

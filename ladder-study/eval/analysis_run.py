@@ -826,20 +826,28 @@ def load_name_cells(data: bytes, path: str) -> dict:
     return {"mixed": set(d["mixed"]), "seen": set(d["cells"])}
 
 
-def load_latency(data: bytes, path: str) -> dict:
-    """A Task 2.2 latency results file (``deploy/tier1-latency/latency.py ratios``): ``{"task": "2.2", "ratios":
-    {"rpi4": x, "jetson_8gb": y}, "confirmatory": bool, "not_confirmatory_because": [...]}`` (a ratio per machine,
-    the minimum over the measured LLM arms, or ``{arm: ratio}``); free values in the spec are not accepted. The file's
-    ``confirmatory`` flag is required and carried into the preliminary H1 view (never dropped)."""
+def load_latency(data: bytes, path: str, manifest_sha: Optional[str] = None) -> dict:
+    """A Task 2.2 latency results file (``deploy/tier1-latency/latency.py ratios``): ``{"task": "2.2",
+    "ratios_by_arm": {"rpi4": {config_id: ratio}, "jetson_8gb": {...}}, "confirmatory": bool,
+    "not_confirmatory_because": [...], "analysis_manifest": {"sha256": ...}, ...}``; free values in the spec are not
+    accepted. The file must have been made against THIS analysis manifest (``manifest_sha``); its per-arm ratios go to
+    ``stats.h1_verdict`` (which requires one per tier-1 LLM arm, H1 row "for every X"), so no minimum over a chosen
+    subset can stand in for them; its ``confirmatory`` flag is required and carried into the preliminary H1 view."""
     d = _loads(data, f"latency results {path}")
-    if not isinstance(d, dict) or d.get("task") != "2.2" or not isinstance(d.get("ratios"), dict) \
-            or set(d["ratios"]) != set(S.H1_MACHINES):
-        raise Refused(f"latency: {path} is not a Task 2.2 results file with ratios for {list(S.H1_MACHINES)}")
+    by_arm = d.get("ratios_by_arm") if isinstance(d, dict) else None
+    if not isinstance(d, dict) or d.get("task") != "2.2" or not isinstance(by_arm, dict) \
+            or set(by_arm) != set(S.H1_MACHINES) or not all(isinstance(v, dict) and v for v in by_arm.values()):
+        raise Refused(f"latency: {path} is not a Task 2.2 results file with per-arm ratios (ratios_by_arm) for "
+                      f"{list(S.H1_MACHINES)}")
+    if manifest_sha is not None and (d.get("analysis_manifest") or {}).get("sha256") != manifest_sha:
+        raise Refused(f"latency: {path} was made against analysis manifest "
+                      f"{(d.get('analysis_manifest') or {}).get('sha256')!r}, not this one ({manifest_sha[:12]}...); "
+                      "its arms are bound to this analysis run's selected configurations")
     why = d.get("not_confirmatory_because", [])
     if not isinstance(d.get("confirmatory"), bool) or not isinstance(why, list):
         raise Refused(f"latency: {path} records no boolean confirmatory (and not_confirmatory_because list); the "
                       "file's confirmatory status is part of H1's latency condition")
-    return {"ratios": d["ratios"], "confirmatory": d["confirmatory"], "not_confirmatory_because": why}
+    return {"ratios": by_arm, "confirmatory": d["confirmatory"], "not_confirmatory_because": why}
 
 
 # --- held-out generation manifests ----------------------------------------------------------------------------------
@@ -1426,7 +1434,13 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
     latency = None
     if spec["h1_latency_results"] is not None:
         data = _read(spec["h1_latency_results"], "latency results")
-        latency = load_latency(data, spec["h1_latency_results"])
+        latency = load_latency(data, spec["h1_latency_results"], manifest_sha)
+        llm1 = sorted(cid for cid, c in configs.items() if c["tier"] == 1 and c["model_class"] == "llm")
+        for m, arms_m in latency["ratios"].items():
+            if sorted(arms_m) != llm1:
+                raise Refused(f"latency: {spec['h1_latency_results']}: {m} has ratios for {sorted(arms_m)}; H1 needs one "
+                              f"for every tier-1 LLM arm {llm1} (\"for every X ... latency ratio >= 100 on both "
+                              "machines\")")
         inputs["h1_latency_results"] = {"path": spec["h1_latency_results"], "sha256": _sha(data)}
     include_expl = spec.get("include_exploratory_arms", False)
     cfg_meta = {}
