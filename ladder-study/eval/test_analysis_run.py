@@ -1367,6 +1367,10 @@ class TestGuards(StudyCase):
         self.refused("was made against analysis manifest '0000")
         self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())
 
+    def test_latency_file_per_arm_shape(self):
+        self.latency_file(ratios_by_arm={"rpi4": 200.0, "jetson_8gb": {"t1-sft": 1.0, "t1-zeroshot": 2.0}})
+        self.refused("is not a Task 2.2 results file with per-arm ratios")
+
     def test_latency_file_needs_every_tier1_llm_arm(self):  # round 3, N1(a)
         self.latency_file(ratios_by_arm={"rpi4": {"t1-sft": 300.0}, "jetson_8gb": {"t1-sft": 120.0}})
         self.refused("H1 needs one for every tier-1 LLM arm ['t1-sft', 't1-zeroshot']")
