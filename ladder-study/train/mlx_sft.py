@@ -377,6 +377,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversat
     if not data:
         raise ValueError("no training data")
     MF.check_read_hashes(cfg, read_hashes)
+    base = L.base_record(cfg, model)
     out = Path(out_dir)
     if (out / MF.MANIFEST_NAME).exists() or (out / L.ADAPTER_DIR).exists():
         raise FileExistsError(f"{out} holds a run already; a run is never overwritten")
@@ -441,6 +442,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence[L.Conversat
             m["hardware"] = {**(m.get("hardware") or {}), **hardware()}
             m["versions"] = versions()
             m["student_snapshot"] = snapshot  # None when a model was injected (tests)
+            m["base"] = base  # loop.base_record: the pinned student fetched here, or an injected model
             path = MF.write_run_manifest(out, m)
         except Exception as merr:
             if error is None:

@@ -40,28 +40,47 @@ tier 1 is ``prompting``'s ``zeroshot`` path: ``LocalModel`` (top-10 letter proba
 Explain prompts the rollouts, GRPO and the gold trajectories use). As a check, the sha256 of
 ``distill.prompt_text(tier, explain)`` -- what every technique's main records as its ``prompt_sha256`` -- must equal
 the training manifest's: a different explain prompt, or a changed decider prompt, is refused. Greedy, thinking off
-(``enable_thinking=False``), template flags and the template's sha256 recorded. A ``distill`` arm of variant
-``reasoning`` was trained with thinking on; it is scored with thinking off, as di-agent's decision tier runs it
-(the letter rule reads the first generated token), and the manifest says so (``thinking_note``).
+(``enable_thinking=False``), template flags and the template's sha256 recorded (``reading: "first-token"``).
+At tier 2 the tool names per registry the training run recorded (``data.registries``) must equal those offered
+here; the labelgen sha256 is compared and recorded. What is and is not compared is in ``config.sent_vs_trained``.
+
+Tier-1 ``distill`` of variant ``reasoning`` (trained with thinking on): decision D-19(ii) (2026-12-28, verbatim)
+"the reasoning-distilled tier-1 model is evaluated with thinking on, the letter read after the reasoning ends,
+reported as its own condition". ``AfterReasoningBackend`` (``AFTER_REASONING_RULE``): thinking-on generation
+prompt, greedy reasoning until ``</think>`` or ``--reasoning-cap`` tokens (default ``REASONING_CAP`` = 2048,
+``REASONING_CAP_WHY``), then the same top-10 letter rule at the position after ``</think>`` and the chat template's
+separator (``reader_setup``: the text the template renders between ``</think>`` and a final turn's content). No
+``</think>`` within the cap: no letter mass, scored 0.5 by the harness's low-mass rule, counted in
+``config.reasoning``. Recorded as ``reading: "after-reasoning"`` with thinking on, the cap and the separator; the
+technique stays ``distill-reasoning``. Confirmatory follows the normal rule (the decided reading). A tier-2
+distill-reasoning run is scored thinking off and is not confirmatory (D-19(ii) decides tier 1 only).
 
 Predictions: tier 1 as ``prompting``'s ``prompting-zeroshot`` records and tier 2 as its ``prompting-cite``
 records, but ``technique`` = the arm (``arm_technique``: the training technique, ``sft`` | ``dpo`` | ``grpo``, and
 for distillation ``distill-answer`` | ``distill-reasoning``, as ``loop.default_run_id`` names the arm, so the two
 distillation arms never share a harness group) and ``seed`` = the training run's seed (the model seed, SCHEMA.md).
-``model_id`` is the student repo (the injected identity in tests). Run id ``<training run_id>-val``; outputs
+``model_id`` is the student repo (the injected identity in tests) + ``+<training run_id>@<adapter sha256[:12]>``,
+so two checkpoints of one arm and seed never share a ``(model_id, technique, seed)`` group (the harness and
+calibrate take any non-empty model_id; calibrate checks it equals the manifest's); ``config.checkpoint_id`` is
+``<run_id>@<full adapter sha256>``. Run id ``<training run_id>-val``; outputs
 ``<out>/<run id>/{predictions.jsonl, summary.json, manifest.json}`` and the index ``<out>/score-<run id>.json``.
 
 Manifest ``config``: everything ``prompting`` records for the variant, plus ``lineage``: the training run's run_id,
 run_dir, manifest sha256 (of its bytes as read), technique, distill_variant, tier, seed, student, adapter_sha256,
-gpu_hours, budget, device, git commit, datasets (paths and sha256 from its manifest), prompt_sha256,
-teacher_version_id and ``warm_start`` record (or null). ``confirmatory`` and the reasons it is not.
+gpu_hours, budget, device, git commit (and ``scoring_git_commit``, this run's; not required equal), datasets
+(paths and sha256 from its manifest), prompt_sha256, teacher_version_id, ``warm_start`` record (or null), ``base``
+record and ``generation`` (GRPO's ``max_new_tokens`` etc. when recorded). ``confirmatory`` and the reasons it is not.
 
 ``confirmatory`` (the training manifest does not record one; decided here, ``confirmatory_status``): true only when
-all hold -- the base was loaded by this runner from the pin (not injected); the student is ``student_1_7b`` (plan:
-"Stage-1 size: 1.7B for every LLM technique"); the run did not train on mps (an mps run is allowed and scored as a
-smoke run: its hours are not CSC GPU-hours, ``loop.MPS_BUDGET_NOTE``); a DPO/GRPO run records its warm start; the
-training manifest lists no dataset changed since read; a tier-2 SFT run's gold trajectories were built with the
-pinned labelgen (its ``data.gate_pinned`` is not false); at tier 2 the scoring gate is the pinned release. The
+all hold -- the training run loaded the pinned base itself (its manifest's ``base`` record, ``loop.base_record``,
+says ``injected: false``; a missing record means not confirmatory) and this runner loaded the pin too (not
+injected); the student is ``student_1_7b`` (plan: "Stage-1 size: 1.7B for every LLM technique"); the run did not
+train on mps (an mps run is allowed and scored as a smoke run: its hours are not CSC GPU-hours,
+``loop.MPS_BUDGET_NOTE``); ``git_dirty`` false; ``budget.overran`` false; a DPO/GRPO run records its warm start; the
+training manifest lists no dataset changed since read; a tier-2 ``sft``/``grpo`` run records ``data.gate_pinned:
+true`` (missing = not pinned; DPO refuses unpinned tier-2 samples when it loads them and distill has no gate step
+of its own, so neither records the field); at tier 2 the scoring gate is the pinned release; not a tier-2
+distill-reasoning run. The
 verification above is a precondition (a failure refuses the run). ``--require-confirmatory`` refuses a run that
 would not be confirmatory, before any model work, naming the reasons.
 
@@ -109,13 +128,33 @@ CONFIRMATORY_STUDENT = PR.DEFAULT_STUDENT  # plan: "Stage-1 size: 1.7B for every
 CALIBRATION = "none"
 CALIBRATION_NOTE = ("raw model probabilities (tier 1: letter probabilities; tier 2 is scored by its gated answer); "
                     "P-06 (Task 1.9) temperature-scales every tier-1 model on val")
-THINKING_NOTE = ("distill-reasoning was trained with thinking on; scored with thinking off as di-agent's decision "
-                 "tier runs (the letter rule reads the first generated token)")
 CONFIRMATORY_RULE = (
-    "true only when: the base is the STUDY.lock pin loaded by this runner (not injected); student is "
-    f"{CONFIRMATORY_STUDENT}; the run did not train on mps; a dpo/grpo run records its warm start; no training "
-    "dataset changed since read; a tier-2 SFT run's gold trajectories used the pinned labelgen; at tier 2 the "
-    "scoring gate is the pinned release. The training run's full verification is a precondition (else refused)")
+    "true only when: the training run loaded the pinned base itself (its manifest's base.injected is false; a "
+    "missing record is not evidence) and this runner loaded the pin too (not injected); student is "
+    f"{CONFIRMATORY_STUDENT}; the run did not train on mps; its git tree was clean; its budget did not overrun; a "
+    "dpo/grpo run records its warm start; no training dataset changed since read; a tier-2 sft/grpo run records "
+    "data.gate_pinned true; at tier 2 the scoring gate is the pinned release; not a tier-2 distill-reasoning run "
+    "(D-19(ii) decides the tier-1 reading only). The training run's full verification is a precondition (else "
+    "refused)")
+GATE_RECORDING = ("sft", "grpo")  # the techniques that run labelgen while building their data and record gate_pinned
+# D-19(ii) (2026-12-28, backlog, verbatim): "the reasoning-distilled tier-1 model is evaluated with thinking on, the
+# letter read after the reasoning ends, reported as its own condition."
+THINKING_ON = {"enable_thinking": True}  # as distill._thinking("reasoning") trained it
+THINK_END = "</think>"
+REASONING_CAP = 2048
+REASONING_CAP_WHY = ("2x the per-turn generation cap the study already uses (config.GRPO_DEFAULTS max_new_tokens "
+                     "1024, prompting's TIER2_MAX_NEW_TOKENS): a tier-1 decision's reasoning is one turn; a run that "
+                     "has not closed its reasoning by then has no letter (counted)")
+READING_AFTER_REASONING = "after-reasoning"
+AFTER_REASONING_RULE = (
+    "D-19(ii): chat template with enable_thinking=True and the generation prompt; greedy (argmax) generation, "
+    "KV-cached (prompting.GreedyPolicy) until the </think> token, an end-of-turn token, or the reasoning cap; with "
+    "</think> generated, the decision position is right after </think> followed by the template's separator (the "
+    "text the chat template renders between </think> and the answer content of a final assistant turn with "
+    "reasoning, tokenized alone, as distill.py's targets contain it); there, tier1_llm.letter_probs on the top-10 "
+    "of log_softmax(logits, fp32), as the thinking-off rule. No </think> within the cap (or end of turn first): no "
+    "letter mass (option mass 1e-12 -> the harness's low-mass rule scores 0.5). Undirected: the orientation call "
+    "the same way; option mass = min of the two")
 
 
 @dataclass(frozen=True)
@@ -216,6 +255,18 @@ def confirmatory_status(run: TrainedRun, injected: bool, scoring_gate_pinned: Op
     why = []
     if injected:
         why.append("the base model was injected (tests), not the STUDY.lock pin loaded by this runner")
+    base = m.get("base")
+    if not isinstance(base, dict) or "injected" not in base:
+        why.append("the training manifest has no base record (base.injected): no evidence the pinned weights were "
+                   "the ones trained")
+    elif base["injected"] is not False:
+        why.append("the training run trained an injected base model (base.injected true), not the pin it loads")
+    if m.get("git_dirty") is not False:
+        why.append(f"the training run's git tree was dirty (git_dirty {m.get('git_dirty')!r}): its code is not a "
+                   "commit")
+    if (m.get("budget") or {}).get("overran") is not False:
+        why.append(f"the training run's budget overran or does not say (budget.overran "
+                   f"{(m.get('budget') or {}).get('overran')!r}): not a matched-budget arm")
     if run.student != CONFIRMATORY_STUDENT:
         why.append(f"student {run.student} is not the Stage-1 size {CONFIRMATORY_STUDENT}")
     if run.trained_on == "mps":
@@ -224,10 +275,14 @@ def confirmatory_status(run: TrainedRun, injected: bool, scoring_gate_pinned: Op
         why.append(f"a {m['technique']} run without a warm_start record")
     if m.get("datasets_changed_since_read"):
         why.append(f"training datasets changed since read: {m['datasets_changed_since_read']}")
-    if (m.get("data") or {}).get("gate_pinned") is False:
-        why.append("the training data were built with an unpinned labelgen (data.gate_pinned false)")
+    if run.tier == 2 and m["technique"] in GATE_RECORDING and (m.get("data") or {}).get("gate_pinned") is not True:
+        why.append(f"the training data were not shown to be built with the pinned labelgen (data.gate_pinned "
+                   f"{(m.get('data') or {}).get('gate_pinned')!r}, unpinned labelgen or not recorded)")
     if scoring_gate_pinned is False:
         why.append("the scoring gate is not the pinned labelgen release")
+    if run.tier == 2 and (m.get("config") or {}).get("distill_variant") == "reasoning":
+        why.append("a tier-2 distill-reasoning run: D-19(ii) decides the tier-1 reading only; scored thinking off "
+                   "pending a decision")
     return not why, why
 
 
@@ -279,7 +334,10 @@ def lineage(run: TrainedRun) -> dict:
             "git_commit": m["git_commit"], "git_dirty": m["git_dirty"],
             "datasets": [{"path": d["path"], "sha256": d["sha256"]} for d in m["datasets"]],
             "prompt_sha256": m["prompt_sha256"], "teacher_version_id": m["teacher_version_id"],
-            "warm_start": m.get("warm_start")}
+            "warm_start": m.get("warm_start"), "base": m.get("base"),
+            "generation": {k: m["config"].get(k) for k in ("max_new_tokens", "grpo_group_size", "grpo_temperature")
+                           if m["config"].get(k) is not None} or None,
+            "scoring_git_commit": None}  # filled from the scored manifest (track.create_manifest's git_commit)
 
 
 def load_adapter(model, run: TrainedRun):
@@ -296,6 +354,98 @@ def load_adapter(model, run: TrainedRun):
 def recheck_adapter(run: TrainedRun) -> None:
     if L.adapter_sha256(run.adapter_dir) != run.adapter_sha256:
         raise Refused(f"{run.adapter_dir}: the adapter changed while the run was scored")
+
+
+def compare_tools(run: TrainedRun, offered: dict, lg: dict) -> dict:
+    """Tier 2: the tool names per registry the training run recorded (``data.registries``: sft's gold trajectories,
+    grpo's rollouts) must equal what this run offers, for every registry both name (refused otherwise). The labelgen
+    binary's sha256 is compared and recorded, not required equal (the pin decides the gate)."""
+    data = run.manifest.get("data") or {}
+    trained = data.get("registries") if isinstance(data.get("registries"), dict) else None
+    out = {"tool_names": "not recorded by the training run" if trained is None else "equal"}
+    if trained is not None:
+        for reg in sorted(set(trained) & set(offered)):
+            if sorted(trained[reg]) != sorted(offered[reg]):
+                raise Refused(f"training run {run.run_dir}: registry {reg!r} offered tools {sorted(trained[reg])} in "
+                              f"training, {sorted(offered[reg])} here; the model is scored as it was trained")
+        out["registries_compared"] = sorted(set(trained) & set(offered))
+    tsha = (data.get("labelgen") or {}).get("sha256") if isinstance(data.get("labelgen"), dict) else None
+    out["labelgen_sha256_training"] = tsha
+    out["labelgen_same_as_training"] = None if tsha is None else tsha == lg["sha256"]
+    return out
+
+
+NOT_COMPARED = ("the chat template text (training manifests record no template sha256; this run's is in "
+                "config.chat_template)", "prompts.letter_prompt's layout and, at tier 2, the tool-schema JSON beyond "
+                "the names, the budget turn and the call budgets (in this run's prompt_sha256, not recorded by "
+                "training)", "the tokenizer files (loaded from the same pin)",
+                "code between the two commits (lineage.git_commit vs lineage.scoring_git_commit, recorded, not "
+                "required equal)")
+
+
+def reader_setup(tokenizer) -> tuple[int, list, str]:
+    """D-19(ii): (the ``</think>`` token id, the separator's token ids, the separator text). The separator is what
+    the chat template renders between ``</think>`` and the content of a final assistant turn with reasoning (as
+    distill.py's targets contain it). Refused unless ``</think>`` is one token and the separator tokenizes the
+    same alone as before an option letter."""
+    ids = list(tokenizer(THINK_END, add_special_tokens=False)["input_ids"])
+    if len(ids) != 1 or tokenizer.decode(ids, skip_special_tokens=False) != THINK_END:
+        raise Refused(f"{THINK_END!r} is not one token of this tokenizer ({ids}); the after-reasoning reading needs it")
+    sentinel = "LETTERSENTINEL"
+    text = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "u"}, {"role": "assistant", "content": sentinel, "reasoning_content": "r"}],
+        tokenize=False, add_generation_prompt=False, **THINKING_ON)
+    i = text.rfind(THINK_END)
+    j = text.find(sentinel, i + len(THINK_END)) if i >= 0 else -1
+    if j < 0:
+        raise Refused(f"the chat template does not render a final assistant turn with reasoning as "
+                      f"{THINK_END!r} followed by its content; the after-reasoning position is undefined")
+    sep = text[i + len(THINK_END):j]
+    enc = (lambda t: list(tokenizer(t, add_special_tokens=False)["input_ids"]) if t else [])
+    sep_ids = enc(sep)
+    for letter in P.LETTERS[:PR.N_LETTERS]:
+        if enc(sep + letter) != sep_ids + enc(letter):
+            raise Refused(f"the separator {sep!r} after {THINK_END!r} merges with option letter {letter!r} when "
+                          "tokenized; the decision position is not a token boundary")
+    return ids[0], sep_ids, sep
+
+
+class AfterReasoningBackend(T1.LogprobsBackend):
+    """D-19(ii)'s reading (``AFTER_REASONING_RULE``): ``LogprobsBackend``'s messages and ``decide``, each question
+    answered after the model's own greedy reasoning."""
+    name = "after-reasoning"
+
+    def __init__(self, local: PR.LocalModel, model_id: str, cap: int):
+        super().__init__(model_id, post=local.post, keep_alive=None, top_logprobs=local.top)
+        self.local, self.cap = local, cap
+        self.end_id, self.sep_ids, self.sep = reader_setup(local.tokenizer)
+        self.policy = PR.GreedyPolicy(local.model, local.tokenizer, cap)
+        self.policy.stop = frozenset(self.policy.stop | {self.end_id})
+
+    def context_ids(self, messages) -> list:
+        tok = self.local.tokenizer
+        text = tok.apply_chat_template(list(messages), tokenize=False, add_generation_prompt=True, **THINKING_ON)
+        return list(tok(text, add_special_tokens=False)["input_ids"])
+
+    def ask(self, state: str, question: str, opts) -> dict:
+        torch = L.torch
+        t = time.perf_counter()
+        ctx = self.context_ids(self._messages(P.letter_prompt(state, question, opts)))
+        gen, _ = self.policy.generate(ctx, 0)  # greedy: the seed is unused
+        ended = bool(gen) and gen[-1] == self.end_id
+        top = []
+        if ended:
+            model = self.local.model
+            ids = ctx + list(gen) + self.sep_ids
+            model.eval()
+            with torch.no_grad():
+                logits = model(input_ids=torch.tensor([ids], device=next(model.parameters()).device)).logits[0, -1]
+            top = self.local.top_tokens(torch.log_softmax(logits.float(), dim=-1).cpu())
+        raw, mass = T1.letter_probs(top, len(opts))
+        probs = {k: (raw[i] / mass if mass else 0.0) for i, (k, _) in enumerate(opts)}
+        return {"probs": probs, "mass": mass, "seconds": time.perf_counter() - t,
+                "answered": top[0]["token"] if top else "", "prompt_tokens": len(ctx),
+                "completion_tokens": len(gen), "reasoning_ended": ended}
 
 
 def run_id_for(run: TrainedRun) -> str:
@@ -317,13 +467,14 @@ def _preflight_out(out: Path, run_id: str) -> None:
 def score(run_dir: str, out_dir: str, *, val: Optional[str] = None, tasks: Optional[str] = None,
           snapshots: Optional[str] = None, labelgen: Optional[str] = None, explain_prompt: Optional[str] = None,
           device: str = "auto", max_new_tokens: int = PR.TIER2_MAX_NEW_TOKENS, require_confirmatory: bool = False,
-          model=None, tokenizer=None, repo_dir=PR.STUDY.parent, allow_unpinned_gate: bool = False) -> dict:
+          reasoning_cap: int = REASONING_CAP, model=None, tokenizer=None, repo_dir=PR.STUDY.parent,
+          allow_unpinned_gate: bool = False) -> dict:
     """Score the checkpoint in ``run_dir`` on val (``val`` at tier 1; ``tasks`` + ``snapshots`` + ``labelgen`` at
     tier 2). ``model``/``tokenizer`` inject the base (tests); ``allow_unpinned_gate`` is ``rollout.require_pinned``'s
     test-only escape hatch (never a flag)."""
     return PR._guarded(lambda: _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, device,
-                                      max_new_tokens, require_confirmatory, model, tokenizer, repo_dir,
-                                      allow_unpinned_gate))
+                                      max_new_tokens, require_confirmatory, reasoning_cap, model, tokenizer,
+                                      repo_dir, allow_unpinned_gate))
 
 
 def _data_path(run: TrainedRun, val, tasks) -> str:
@@ -341,7 +492,7 @@ def _data_path(run: TrainedRun, val, tasks) -> str:
 
 
 def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, device, max_new_tokens,
-           require_confirmatory, model, tokenizer, repo_dir, allow_unpinned_gate) -> dict:
+           require_confirmatory, reasoning_cap, model, tokenizer, repo_dir, allow_unpinned_gate) -> dict:
     if device not in C.DEVICES:
         raise Refused(f"device must be one of {C.DEVICES}, got {device!r}")
     if (model is None) != (tokenizer is None):
@@ -362,7 +513,14 @@ def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, de
                                                                                  explain_prompt, allow_unpinned_gate)
     elif snapshots or labelgen or explain_prompt:
         raise Refused("--snapshots, --labelgen and --explain-prompt are tier-2 arguments; this run is tier 1")
+    after_reasoning = tier == 1 and run.manifest["config"].get("distill_variant") == "reasoning"
+    if after_reasoning and (isinstance(reasoning_cap, bool) or not isinstance(reasoning_cap, int) or reasoning_cap < 1):
+        raise Refused(f"reasoning_cap must be an integer >= 1, got {reasoning_cap!r}")
     train_prompt_sha = check_prompt(run, explain)
+    tools_cmp = None
+    if tier == 2:
+        tools_cmp = compare_tools(run, {r: sorted(t["function"]["name"] for t in PR.RO.offered_tools(labelgen, r))
+                                        for r in registries}, lg)
     injected = model is not None
     confirmatory, not_why = confirmatory_status(run, injected, gate_pinned)
     if require_confirmatory and not confirmatory:
@@ -376,6 +534,10 @@ def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, de
     base, tokenizer, resolved, injected = PR._model(run.student, device, model, tokenizer)
     model = load_adapter(base, run)
     ident = PR.identity(run.student, base, injected)
+    checkpoint_id = f"{run.run_id}@{run.adapter_sha256}"
+    # the predictions' model_id names the checkpoint, so two checkpoints of one arm and seed never share a
+    # (model_id, technique, seed) group in the harness, calibrate or P-07
+    ident = {**ident, "model_id": f"{ident['model_id']}+{run.run_id}@{run.adapter_sha256[:12]}"}
     started, t0 = PR._now(), time.perf_counter()
     common_cfg = {"task": TASK, "tier": tier, "technique": tech, "confirmatory": confirmatory,
                   "confirmatory_rule": CONFIRMATORY_RULE, "not_confirmatory_because": not_why,
@@ -384,25 +546,46 @@ def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, de
                   "seed_dependence": PR.SEED_DEPENDENCE + "; seed = the training run's seed (the model seed)",
                   "versions": PR.versions(), "device": L.device_record(device, resolved, L.base_dtype(base)),
                   "model_injected": injected, "adapter": {"dir": run.adapter_dir, "sha256": run.adapter_sha256,
-                                                          "trainable": False}}
-    if run.manifest["config"].get("distill_variant") == "reasoning":
-        common_cfg["thinking_note"] = THINKING_NOTE
+                                                          "trainable": False},
+                  "checkpoint_id": checkpoint_id,
+                  "sent_vs_trained": {"compared": {"prompt_sha256": "equal (refused otherwise)"},
+                                      "not_compared": list(NOT_COMPARED)}}
     if tier == 1:
         local = PR.LocalModel(model, tokenizer)
-        be = T1.LogprobsBackend(ident["model_id"], post=local.post, keep_alive=None, shots=None,
-                                top_logprobs=PR.TOP_LOGPROBS)
-        preds = [{**PR.tier1_prediction(r, ident["model_id"], tech, be.decide(r)), "seed": run.seed} for r in recs]
+        if after_reasoning:
+            be = AfterReasoningBackend(local, ident["model_id"], reasoning_cap)
+        else:
+            be = T1.LogprobsBackend(ident["model_id"], post=local.post, keep_alive=None, shots=None,
+                                    top_logprobs=PR.TOP_LOGPROBS)
+        decided = [be.decide(r) for r in recs]
+        preds = [{**PR.tier1_prediction(r, ident["model_id"], tech, d), "seed": run.seed} for r, d in zip(recs, decided)]
         seconds = time.perf_counter() - t0
         recheck_adapter(run)
         summary, _ = H.evaluate(H.load_dataset([path]), preds)
         PR.check_scored(summary, len(recs), run_id)
         cfg = {**common_cfg, "variant": "zeroshot", "renderer": sft.RENDERER,
-               "prompt": P.DECIDE_PROMPT + "/" + sft.RENDERER,
-               "decoding": {"greedy": True, "temperature": 0, "max_tokens": 1, "top_logprobs": PR.TOP_LOGPROBS},
-               "chat_template": PR.template_record(tokenizer, False), "letter_rule": PR.LETTER_RULE,
-               "n_val": len(recs)}
+               "prompt": P.DECIDE_PROMPT + "/" + sft.RENDERER, "n_val": len(recs)}
+        if after_reasoning:
+            calls = [c for d in decided for c in d["calls"]]
+            tpl = PR.template_record(tokenizer, False)
+            cfg.update(reading=READING_AFTER_REASONING, decision="D-19(ii)",
+                       decoding={"greedy": True, "temperature": 0, "reasoning_cap": reasoning_cap,
+                                 "reasoning_cap_why": REASONING_CAP_WHY, "top_logprobs": PR.TOP_LOGPROBS},
+                       chat_template={**tpl, "kwargs": dict(THINKING_ON)}, letter_rule=AFTER_REASONING_RULE,
+                       separator={"text": be.sep, "token_ids": be.sep_ids, "think_end_id": be.end_id},
+                       reasoning={"n_calls": len(calls), "n_calls_no_end": sum(not c["reasoning_ended"] for c in calls),
+                                  "n_items_no_letter": sum(any(not c["reasoning_ended"] for c in d["calls"])
+                                                           for d in decided),
+                                  "max_tokens": max((c["completion_tokens"] for c in calls), default=0)})
+            ptext = PR.canonical({**json.loads(PR.tier1_prompt_text("zeroshot", None)),
+                                  "decoding": AFTER_REASONING_RULE, "reasoning_cap": reasoning_cap})
+        else:
+            cfg.update(reading="first-token", decoding={"greedy": True, "temperature": 0, "max_tokens": 1,
+                                                         "top_logprobs": PR.TOP_LOGPROBS},
+                       chat_template=PR.template_record(tokenizer, False), letter_rule=PR.LETTER_RULE)
+            ptext = PR.tier1_prompt_text("zeroshot", None)
         plan = PR._plan(out, run_id, tech, 1, ident, cfg, preds, [path], read_hashes, started, seconds, resolved,
-                        PR.tier1_prompt_text("zeroshot", None), [], repo_dir, None, seed=run.seed)
+                        ptext, [], repo_dir, None, seed=run.seed)
     else:
         snaps = gold.snapshots_digest(snapshots, [t["snapshot_id"] for t in recs])  # before the first episode
         policy = PR.GreedyPolicy(model, tokenizer, max_new_tokens)
@@ -413,6 +596,8 @@ def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, de
         PR.check_snapshots(snapshots, recs, snaps)
         summary, _ = H.evaluate(H.load_dataset([path]), preds, G.LabelgenGate(labelgen), snapshots)
         PR.check_scored(summary, len(recs), run_id)
+        offered = {r: sorted(t["function"]["name"] for t in PR.RO.offered_tools(labelgen, r)) for r in registries}
+        common_cfg["sent_vs_trained"]["compared"]["tools"] = tools_cmp
         cfg = {**common_cfg, "variant": PR.TIER2_VARIANT,
                "prompts": "tier2_llm.task_prompts(cite) via rollout.tier2_prompt",
                "explain_prompt_sha256": hashlib.sha256(explain.encode("utf-8")).hexdigest() if explain else None,
@@ -420,8 +605,7 @@ def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, de
                "chat_template": PR.template_record(tokenizer, True),
                "tool_budget": {"review": P.REASON_MAX_CALLS, "explain": P.EXPLAIN_MAX_CALLS},
                "labelgen": lg, "gate_pinned": gate_pinned,
-               "registries": {r: sorted(t["function"]["name"] for t in PR.RO.offered_tools(labelgen, r))
-                              for r in registries},
+               "registries": offered,
                "snapshots": str(Path(snapshots).resolve()), **snaps, "n_tasks": len(recs),
                "by_task": {k: sum(1 for t in recs if t.get("task", "review") == k) for k in ("review", "explain")}}
 
@@ -432,6 +616,7 @@ def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, de
         plan = PR._plan(out, run_id, tech, 2, ident, cfg, preds, [path], read_hashes, started, seconds, resolved,
                         PR.tier2_prompt_text(explain, labelgen, registries),
                         ["--snapshots", snapshots, "--gate-bin", labelgen], repo_dir, after_scoring, seed=run.seed)
+    plan["manifest"]["config"]["lineage"]["scoring_git_commit"] = plan["manifest"]["git_commit"]
     return PR._write(out, [plan], {"task": TASK, "tier": tier, "training_run": lineage(run)["run_id"],
                                    "training_run_dir": run.run_dir, "datasets": read_hashes, "runs": []},
                      index_name(run_id), len(recs))
@@ -448,13 +633,15 @@ def main(argv=None, **inject) -> int:
     ap.add_argument("--explain-prompt", help="tier 2: the filled explain-v2 prompt the run was trained with")
     ap.add_argument("--max-new-tokens", type=int, default=PR.TIER2_MAX_NEW_TOKENS, help="tier 2: per turn")
     ap.add_argument("--device", default="auto", choices=C.DEVICES)
+    ap.add_argument("--reasoning-cap", type=int, default=REASONING_CAP,
+                    help="tier-1 distill-reasoning (D-19(ii)): the most reasoning tokens before the letter")
     ap.add_argument("--require-confirmatory", action="store_true",
                     help="refuse a run that would not be confirmatory (before any model work)")
     a = ap.parse_args(argv)
     try:
         index = score(a.run, a.out, val=a.val, tasks=a.tasks, snapshots=a.snapshots, labelgen=a.labelgen,
                       explain_prompt=a.explain_prompt, device=a.device, max_new_tokens=a.max_new_tokens,
-                      require_confirmatory=a.require_confirmatory, **inject)
+                      require_confirmatory=a.require_confirmatory, reasoning_cap=a.reasoning_cap, **inject)
     except Refused as e:
         print(f"score_checkpoint: {e}", file=sys.stderr)
         return 2

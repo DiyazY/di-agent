@@ -133,9 +133,10 @@ class TestTier1(Tier1Fixture):
         self.assertTrue((self.root / "scored" / SC.index_name(rd.name)).is_file())
         preds = read_lines(rd / "predictions.jsonl")
         self.assertEqual([p["item_id"] for p in preds], [r["id"] for r in self.val_recs])
+        want_id = f"injected:model+{tm['run_id']}@{tm['training']['adapter_sha256'][:12]}"
         for p in preds:
             self.assertEqual((p["tier"], p["seed"], p["technique"], p["model_id"]),
-                             (1, TRAIN_SEED, "sft", "injected:model"))
+                             (1, TRAIN_SEED, "sft", want_id))
             self.assertNotIn("latency_ms", p)
         # the predictions validate through the harness CLI; the summary binds to the manifest
         self.assertEqual(H.main(["--dataset", self.val, "--predictions", str(rd / "predictions.jsonl"),
@@ -151,8 +152,19 @@ class TestTier1(Tier1Fixture):
         self.assertEqual(cfg["predictions_sha256"], hashlib.sha256((rd / "predictions.jsonl").read_bytes()).hexdigest())
         self.assertEqual(cfg["chat_template"]["kwargs"], {"enable_thinking": False})
         self.assertFalse(cfg["confirmatory"])
-        self.assertIn("injected", " ".join(cfg["not_confirmatory_because"]))
+        why = " ".join(cfg["not_confirmatory_because"])
+        self.assertIn("the base model was injected (tests)", why)
+        self.assertIn("trained an injected base model", why)  # the training run's own base record
+        self.assertEqual(tm["base"], {"injected": True, "name_or_path": None})
+        self.assertEqual((cfg["checkpoint_id"], m["model_id"]),
+                         (f"{tm['run_id']}@{tm['training']['adapter_sha256']}", want_id))
+        self.assertEqual(cfg["reading"], "first-token")
+        self.assertEqual(cfg["sent_vs_trained"]["compared"], {"prompt_sha256": "equal (refused otherwise)"})
+        self.assertTrue(cfg["sent_vs_trained"]["not_compared"])
         lin = cfg["lineage"]
+        self.assertEqual((lin["git_commit"], lin["scoring_git_commit"]), (tm["git_commit"], m["git_commit"]))
+        self.assertEqual(lin["base"], tm["base"])
+        self.assertIsNone(lin["generation"])
         self.assertEqual((lin["run_id"], lin["run_dir"], lin["adapter_sha256"], lin["manifest_sha256"]),
                          (tm["run_id"], str(run.resolve()), tm["training"]["adapter_sha256"],
                           hashlib.sha256((run / "manifest.json").read_bytes()).hexdigest()))
@@ -175,7 +187,7 @@ class TestTier1(Tier1Fixture):
         self.assertEqual(rc, 0)
         res = json.loads((cal_out / "calibrated.json").read_text())
         (crow,) = res["rows"]
-        self.assertEqual((crow["technique"], crow["seed"]), ("sft", TRAIN_SEED))
+        self.assertEqual((crow["model_id"], crow["technique"], crow["seed"]), (want_id, "sft", TRAIN_SEED))
 
     def test_deterministic(self):
         run = self.train_sft()
@@ -270,10 +282,10 @@ class TestTier1Refusals(Tier1Fixture):
         self.refused("scored as it was trained")
 
     def test_test_heldout_and_real_paths(self):
-        for name in ("test.jsonl", "heldout.jsonl"):
+        for name, text in (("test.jsonl", "test, held-out or real path"), ("heldout.jsonl", "is not <split>/tier1/val.jsonl")):
             p = write_jsonl(self.root / "split" / "tier1" / name, self.val_recs)
             with self.subTest(name):
-                self.refused("", val=p)  # a held-out name, or not val.jsonl: refused either way
+                self.refused(text, val=p)
         p = write_jsonl(self.root / "test" / "tier1" / "val.jsonl", self.val_recs)
         self.refused("test, held-out or real path", val=p)
         real = write_jsonl(self.root / "realset" / "tier1" / "val.jsonl", self.val_recs)
@@ -282,10 +294,10 @@ class TestTier1Refusals(Tier1Fixture):
     def test_heldout_and_real_records(self):
         bad = dict(self.val_recs[0], family="twin")
         p = write_jsonl(self.root / "s2" / "tier1" / "val.jsonl", [bad] + self.val_recs[1:])
-        self.refused("", val=p)
+        self.refused("family 'twin' is not a training family", val=p)
         real = dict(self.val_recs[0], source="real")
         p = write_jsonl(self.root / "s3" / "tier1" / "val.jsonl", [real] + self.val_recs[1:])
-        self.refused("real", val=p)
+        self.refused("real records are held out", val=p)
 
     def test_existing_output(self):
         (self.root / "scored" / (json.loads((self.run / "manifest.json").read_text())["run_id"] + "-val")).mkdir(
@@ -308,7 +320,52 @@ class TestTier1Refusals(Tier1Fixture):
 
     def test_require_confirmatory(self):
         e = self.refused("would not be confirmatory", require_confirmatory=True)
-        self.assertIn("injected", str(e))
+        self.assertIn("the base model was injected (tests)", str(e))
+        self.assertIn("trained an injected base model", str(e))
+
+    def test_training_run_without_base_record_or_dirty_or_overran(self):
+        m = json.loads((self.run / "manifest.json").read_text())
+        del m["base"]
+        m["git_dirty"] = True
+        m["budget"] = dict(m["budget"], overran=True)
+        (self.run / "manifest.json").write_text(json.dumps(m))
+        e = self.refused("would not be confirmatory", require_confirmatory=True)
+        for text in ("has no base record", "git tree was dirty", "budget overran"):
+            self.assertIn(text, str(e))
+
+    def test_training_manifest_invalid(self):
+        m = json.loads((self.run / "manifest.json").read_text())
+        del m["seed"]
+        (self.run / "manifest.json").write_text(json.dumps(m))
+        self.refused("missing required fields: seed")
+
+    def test_training_manifest_with_a_heldout_dataset(self):
+        m = json.loads((self.run / "manifest.json").read_text())
+        m["datasets"].append({"path": str(self.root / "test" / "tier1" / "traces.jsonl"), "sha256": "0" * 64})
+        (self.run / "manifest.json").write_text(json.dumps(m))
+        self.refused("held-out dataset paths refused before analysis-run")
+
+    def test_unknown_technique(self):
+        edit_manifest(self.run, technique="lora")
+        self.refused("not a Stage-1 training technique")
+
+    def test_malformed_device_record(self):
+        edit_manifest(self.run, device={"resolved": "mps"})
+        self.refused("device record {'resolved': 'mps'} is malformed")
+
+    def test_train_data_on_a_heldout_path(self):
+        m = json.loads((self.run / "manifest.json").read_text())
+        m["config"]["train_data"] = [str(self.root / "test" / "tier1" / "train.jsonl")]
+        (self.run / "manifest.json").write_text(json.dumps(m))
+        self.refused("is a test, held-out or real path")
+
+    def test_tier2_arguments_on_a_tier1_run(self):
+        for kw in ({"snapshots": "s"}, {"labelgen": "l"}, {"explain_prompt": "e"}):
+            with self.subTest(kw):
+                self.refused("are tier-2 arguments; this run is tier 1", **kw)
+
+    def test_unknown_device(self):
+        self.refused("device must be one of", device="tpu")
 
     def test_adapter_changed_while_scoring(self):
         f = next(p for p in (self.run / L.ADAPTER_DIR).iterdir() if p.is_file())
@@ -324,11 +381,22 @@ class TestTier1Refusals(Tier1Fixture):
         self.assertFalse((self.root / "scored").exists())
 
 
+class TestBaseRecord(unittest.TestCase):
+    def test_loop_base_record(self):
+        cfg = types.SimpleNamespace(student_pin=C.resolve_student("student_1_7b"))
+        pin = cfg.student_pin
+        self.assertEqual(L.base_record(cfg), {"injected": False, "repo": pin.repo, "revision": pin.revision})
+        named = types.SimpleNamespace(config=types.SimpleNamespace(_name_or_path="/local/qwen"))
+        self.assertEqual(L.base_record(cfg, named), {"injected": True, "name_or_path": "/local/qwen"})
+        self.assertEqual(L.base_record(cfg, object()), {"injected": True, "name_or_path": None})
+
+
 class TestConfirmatoryRule(unittest.TestCase):
     def run_(self, **kw):
         m = {"technique": "sft", "tier": 1, "seed": 0, "run_id": "r", "config": {"student": "student_1_7b"},
              "device": {"requested": "cuda", "resolved": "cuda", "class": "cuda-or-cpu", "dtype": "bfloat16"},
-             "datasets_changed_since_read": []}
+             "datasets_changed_since_read": [], "base": {"injected": False, "repo": "Qwen/Qwen3-1.7B", "revision": "x"},
+             "git_dirty": False, "budget": {"overran": False}}
         m.update(kw)
         return SC.TrainedRun("/r", "/r/adapter", m, "0" * 64, "1" * 64, C.resolve_student("student_1_7b"))
 
@@ -340,16 +408,204 @@ class TestConfirmatoryRule(unittest.TestCase):
                  "mps": (self.run_(device={"resolved": "mps"}), False, None),
                  "warm_start": (self.run_(technique="dpo"), False, None),
                  "changed since read": (self.run_(datasets_changed_since_read=["x"]), False, None),
-                 "unpinned labelgen": (self.run_(data={"gate_pinned": False}), False, None),
-                 "scoring gate": (self.run_(), False, False)}
-        for text, args in cases.items():
-            with self.subTest(text):
+                 "gate_pinned False": (self.run_(tier=2, data={"gate_pinned": False}), False, True),
+                 "gate_pinned None": (self.run_(tier=2, data={}), False, True),
+                 "grpo gate_pinned None": (self.run_(tier=2, technique="grpo", warm_start={}), False, True),
+                 "scoring gate": (self.run_(), False, False),
+                 "no base record": (self.run_(base=None), False, None),
+                 "base.injected missing": (self.run_(base={}), False, None),
+                 "trained an injected base": (self.run_(base={"injected": True}), False, None),
+                 "git tree was dirty": (self.run_(git_dirty=True), False, None),
+                 "git_dirty None": (self.run_(git_dirty=None), False, None),
+                 "budget overran": (self.run_(budget={"overran": True}), False, None),
+                 "budget.overran None": (self.run_(budget={}), False, None),
+                 "tier-2 distill-reasoning": (self.run_(tier=2, technique="distill",
+                                                        config={"student": "student_1_7b", "distill_variant": "reasoning"}),
+                                              False, True)}
+        texts = {"gate_pinned False": "data.gate_pinned False", "gate_pinned None": "data.gate_pinned None",
+                 "grpo gate_pinned None": "data.gate_pinned None", "no base record": "has no base record",
+                 "base.injected missing": "has no base record", "git_dirty None": "git_dirty None",
+                 "budget.overran None": "budget.overran None"}
+        for name, args in cases.items():
+            with self.subTest(name):
                 ok, why = SC.confirmatory_status(*args)
                 self.assertFalse(ok)
-                self.assertEqual(len(why), 1)
-                self.assertIn(text, why[0])
+                self.assertEqual(len(why), 1, why)
+                self.assertIn(texts.get(name, name), why[0])
         ok, _ = SC.confirmatory_status(self.run_(technique="grpo", warm_start={"run_id": "s"}), False, None)
         self.assertTrue(ok)
+        # tier-2 runs that record the pinned gate, and techniques that record none (DPO checks its samples' gate when
+        # it loads them; distill has no gate step), are confirmatory
+        self.assertEqual(SC.confirmatory_status(self.run_(tier=2, data={"gate_pinned": True}), False, True), (True, []))
+        self.assertEqual(SC.confirmatory_status(self.run_(tier=2, technique="dpo", warm_start={}), False, True),
+                         (True, []))
+        # the decided D-19(ii) reading: a tier-1 distill-reasoning run follows the normal rule
+        self.assertEqual(SC.confirmatory_status(self.run_(technique="distill", config={
+            "student": "student_1_7b", "distill_variant": "reasoning"}), False, None), (True, []))
+
+    def test_lineage_records_grpo_generation(self):
+        r = self.run_(technique="grpo", config={"student": "student_1_7b", "max_new_tokens": 512, "grpo_group_size": 8,
+                                                "grpo_temperature": 1.0, "distill_variant": None},
+                      git_commit="c", datasets=[], gpu_hours=0.0, prompt_sha256="p", teacher_version_id=None,
+                      student_checkpoint_id="Qwen/Qwen3-1.7B", student_checkpoint_revision="x")
+        self.assertEqual(SC.lineage(r)["generation"], {"max_new_tokens": 512, "grpo_group_size": 8,
+                                                       "grpo_temperature": 1.0})
+
+
+# --- D-19(ii): the tier-1 distill-reasoning reading --------------------------------------
+
+class Markov:
+    """A model whose next-token logits depend on the last input token only (``chain[last][next]``, else ``rest``)."""
+
+    def __init__(self, n_vocab: int, chain: dict, rest: float = -8.0):
+        import torch
+        w = torch.full((n_vocab, n_vocab), rest)
+        for a, row in chain.items():
+            for b, v in row.items():
+                w[a, b] = v
+        self.w = torch.nn.Parameter(w)
+        self.training = False
+
+    def parameters(self):
+        return iter([self.w])
+
+    def eval(self):
+        self.training = False
+        return self
+
+    def train(self, mode=True):
+        self.training = mode
+        return self
+
+    def __call__(self, input_ids, **kw):
+        return types.SimpleNamespace(logits=self.w.detach()[input_ids], cache=None)
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestAfterReasoningReader(unittest.TestCase):
+    def setUp(self):
+        self.tok = tiny_lm.tokenizer_for(["A B C weigh"] + corpus(VAL_RECS[:1]))
+        self.id = self.tok.convert_tokens_to_ids
+
+    def backend(self, chain, cap=6):
+        model = Markov(len(self.tok), {self.id(a): {self.id(b): v for b, v in row.items()} for a, row in chain.items()})
+        return SC.AfterReasoningBackend(PR.LocalModel(model, self.tok), "m", cap)
+
+    def ask(self, be):
+        return be.ask(VAL_RECS[0]["rendering"], P.ACTION_QUESTION, P.ACTION_OPTIONS)
+
+    def test_separator_of_the_template(self):
+        end, sep_ids, sep = SC.reader_setup(self.tok)
+        self.assertEqual((end, sep_ids, sep.strip()), (self.id("</think>"), [], ""))
+
+    def test_letter_read_right_after_the_reasoning_ends(self):
+        import math
+        be = self.backend({"assistant": {"<think>": 5.0}, "<think>": {"weigh": 5.0}, "weigh": {"</think>": 5.0},
+                           "</think>": {"A": 3.0, "B": 1.0, "weigh": 2.0}})
+        got = self.ask(be)
+        self.assertTrue(got["reasoning_ended"])
+        self.assertEqual((got["answered"], got["completion_tokens"]), ("A", 3))  # <think> weigh </think>
+        self.assertAlmostEqual(got["probs"]["confirm"] / got["probs"]["reject"], math.exp(2.0), places=4)
+        self.assertEqual(got["probs"]["defer"], 0.0)
+        self.assertGreater(got["mass"], 0.5)
+        self.assertEqual(got, {**self.ask(be), "seconds": got["seconds"]})  # deterministic
+
+    def test_no_end_within_the_cap_or_end_of_turn_first_has_no_mass(self):
+        for name, chain in (("cap", {"assistant": {"<think>": 5.0}, "<think>": {"weigh": 5.0}, "weigh": {"weigh": 5.0},
+                                     "</think>": {"A": 9.0}}),
+                            ("end of turn", {"assistant": {"<think>": 5.0}, "<think>": {"weigh": 5.0},
+                                             "weigh": {"<|im_end|>": 5.0}, "</think>": {"A": 9.0}})):
+            with self.subTest(name):
+                got = self.ask(self.backend(chain, cap=4))
+                self.assertFalse(got["reasoning_ended"])
+                self.assertEqual((got["mass"], got["probs"]["confirm"], got["answered"]), (0.0, 0.0, ""))
+                pred = PR.tier1_prediction(VAL_RECS[0], "m", "distill-reasoning", {
+                    "actions": got["probs"], "option_mass": got["mass"], "calls": [got]})
+                self.assertEqual(pred["option_mass"], 1e-12)  # the harness's low-mass rule scores it 0.5
+
+    def test_cap_must_be_a_positive_integer(self):
+        with self.assertRaises(PR.RO.RolloutError):
+            self.backend({}, cap=0)
+
+    def test_think_end_must_be_one_token(self):
+        class Tok:
+            def __call__(self, text, add_special_tokens=False):
+                return {"input_ids": [1, 2]}
+        with self.assertRaises(PR.Refused) as cm:
+            SC.reader_setup(Tok())
+        self.assertIn("is not one token", str(cm.exception))
+
+    def test_qwen3_separator(self):
+        pin = C.resolve_student("student_0_6b")
+        try:
+            from transformers import AutoTokenizer
+            tok = AutoTokenizer.from_pretrained(pin.repo, revision=pin.revision, local_files_only=True)
+        except Exception as e:  # noqa: BLE001
+            self.skipTest(f"cached {pin.repo}@{pin.revision} tokenizer not available offline: {type(e).__name__}")
+        end, sep_ids, sep = SC.reader_setup(tok)
+        self.assertEqual((tok.decode([end]), sep, len(sep_ids)), ("</think>", "\n\n", 1))
+
+
+TEACHER = C.read_lock()["teacher_version_id"]
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestAfterReasoningRun(Tier1Fixture):
+    """A toy distill-reasoning checkpoint (traces: reasoning "evidence <signal>", answer the gold letter), scored with
+    D-19(ii)'s reading end to end; P-06 accepts it."""
+    STEPS = 150
+
+    def train_distill(self) -> Path:
+        traces = [{"item_id": r["id"], "tier": 1, "variant": "reasoning", "question": "action",
+                   "completion": "A" if r["label"] == "causal" else "B",
+                   "reasoning": "evidence " + ("strong" if r["label"] == "causal" else "weak"), "gate_passed": None,
+                   "decision_correct": True, "teacher_version_id": TEACHER} for r in self.train_recs]
+        tp = write_jsonl(self.root / "teacher" / "traces.jsonl", traces)
+        cfg = {"technique": "distill", "distill_variant": "reasoning", "teacher_traces": tp, "tier": 1,
+               "student": "student_0_6b", "seed": TRAIN_SEED, "lr": 1e-2, "batch": 4, "lora_r": 4, "lora_alpha": 8,
+               "max_steps": self.STEPS, "cap_gpu_hours": 2.0, "train_data": [self.train]}
+        cp = self.root / "cfg-distill.json"
+        cp.write_text(json.dumps(cfg), encoding="utf-8")
+        out = self.root / "distill"
+        model, tok = self.base()
+        import distill as D
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(D.main(["--config", str(cp), "--out", str(out)], model=model, tokenizer=tok), 0)
+        return out
+
+    def test_end_to_end_deterministic_and_p06_accepts(self):
+        run = self.train_distill()
+        a = self.score(run, "a", reasoning_cap=8)
+        rd = Path(a["runs"][0]["dir"])
+        m = json.loads((rd / "manifest.json").read_text())
+        cfg = m["config"]
+        self.assertEqual((m["technique"], cfg["reading"], cfg["decision"]), ("distill-reasoning", "after-reasoning",
+                                                                             "D-19(ii)"))
+        self.assertEqual(cfg["chat_template"]["kwargs"], {"enable_thinking": True})
+        self.assertEqual(cfg["decoding"]["reasoning_cap"], 8)
+        self.assertEqual(cfg["letter_rule"], SC.AFTER_REASONING_RULE)
+        self.assertEqual(cfg["reasoning"]["n_calls"], len(self.val_recs))
+        self.assertLess(cfg["reasoning"]["n_items_no_letter"], len(self.val_recs))  # the toy model closes its reasoning
+        self.assertNotIn("thinking_note", cfg)
+        self.assertFalse(any("distill" in w for w in cfg["not_confirmatory_because"]))  # the decided reading
+        preds = read_lines(rd / "predictions.jsonl")
+        self.assertEqual({p["technique"] for p in preds}, {"distill-reasoning"})
+        self.assertEqual(H.main(["--dataset", self.val, "--predictions", str(rd / "predictions.jsonl"),
+                                 "--out", str(self.root / "again.json")]), 0)
+        b = self.score(run, "b", reasoning_cap=8)
+        self.assertEqual((rd / "predictions.jsonl").read_bytes(),
+                         (Path(b["runs"][0]["dir"]) / "predictions.jsonl").read_bytes())
+        import calibrate as CAL
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = CAL.main(["--val", self.val, "--run", str(rd), "--out", str(self.root / "calibration")])
+        self.assertEqual(rc, 0)
+
+    def test_reasoning_cap_must_be_a_positive_integer(self):
+        run = self.train_distill()
+        for bad in (0, True, 2.0):
+            with self.subTest(bad):
+                self.assertRefused(lambda: self.score(run, reasoning_cap=bad, model=Untouchable(),
+                                                      tokenizer=Untouchable()), "reasoning_cap must be an integer")
 
 
 # --- tier 2 ----------------------------------------------------------------------------
@@ -440,6 +696,9 @@ class TestTier2(unittest.TestCase):
         self.assertIn("unpinned labelgen", why)  # the training trajectories' gate
         self.assertEqual(cfg["chat_template"]["kwargs"], {"enable_thinking": False})
         self.assertEqual(sorted(cfg["registries"]), ["explain", "review"])
+        tools = cfg["sent_vs_trained"]["compared"]["tools"]
+        self.assertEqual((tools["tool_names"], tools["registries_compared"], tools["labelgen_same_as_training"]),
+                         ("equal", ["explain", "review"], True))
         self.assertEqual(H.main(["--dataset", self.tasks, "--predictions", str(rd / "predictions.jsonl"), "--out",
                                  str(rd / "again.json"), "--snapshots", self.tg.SNAPSHOTS, "--gate-bin", self.bin]), 0)
         # deterministic
@@ -453,8 +712,94 @@ class TestTier2(unittest.TestCase):
         self.assertIn(text, str(cm.exception))
 
     def test_unpinned_gate_refused_without_the_test_hatch(self):
-        self.assertRefused(lambda: self.score(model=Untouchable(), tokenizer=Untouchable()), "")
+        self.assertRefused(lambda: self.score(model=Untouchable(), tokenizer=Untouchable()),
+                           "is not a clean build of STUDY.lock's di_agent_commit")
         self.assertFalse((self.root / "scored").exists())
+
+    def test_tools_differ_from_training(self):
+        m = json.loads((self.run / "manifest.json").read_text())
+        m["data"]["registries"]["review"] = ["get_state"]
+        (self.run / "manifest.json").write_text(json.dumps(m))
+        self.assertRefused(lambda: self.score(allow_unpinned_gate=True, model=Untouchable(), tokenizer=Untouchable()),
+                           "registry 'review' offered tools ['get_state'] in training")
+
+    def test_max_new_tokens_and_needed_arguments(self):
+        for bad in (0, -1, True, 1.5):
+            with self.subTest(bad):
+                self.assertRefused(lambda: self.score(max_new_tokens=bad, allow_unpinned_gate=True, model=Untouchable(),
+                                                      tokenizer=Untouchable()), "max_new_tokens must be an integer")
+        for kw in ({"labelgen": ""}, {"snapshots": ""}):
+            with self.subTest(kw):
+                self.assertRefused(lambda: self.score(allow_unpinned_gate=True, model=Untouchable(),
+                                                      tokenizer=Untouchable(), **kw), "needs --snapshots and --labelgen")
+
+    def during(self, action, where="episodes", **kw):
+        """Score with ``action`` run right after the episodes (``where="episodes"``) or after the harness CLI scored
+        the written predictions (``where="scoring"``); returns the harness CLI calls seen."""
+        calls = []
+        real_preds, real_main = PR.tier2_predictions, H.main
+
+        def preds(*a, **k):
+            out = real_preds(*a, **k)
+            if where == "episodes":
+                action()
+            return out
+
+        def main(argv):
+            calls.append(argv)
+            rc = real_main(argv)
+            if where == "scoring":
+                action()
+            return rc
+
+        with mock.patch.object(PR, "tier2_predictions", side_effect=preds), \
+                mock.patch.object(H, "main", side_effect=main):
+            self.assertRefused(lambda: self.score(allow_unpinned_gate=True, **kw), self._text)
+        self.assertFalse((self.root / "scored").exists())
+        return calls
+
+    def labelgen_copy(self):
+        lg = self.root / "labelgen-copy"
+        shutil.copy2(self.bin, lg)
+        return lg
+
+    def snapshots_copy(self):
+        snaps = self.root / "snaps"
+        shutil.copytree(self.tg.SNAPSHOTS, snaps)
+        return snaps
+
+    def touch(self, f):
+        return lambda: Path(f).write_bytes(Path(f).read_bytes() + b"\n")
+
+    def test_labelgen_changed_during_the_episodes(self):
+        lg = self.labelgen_copy()
+        self._text = "changed during the run"
+        calls = self.during(self.touch(lg), labelgen=str(lg))
+        self.assertEqual(calls, [])  # refused before anything was written or scored by the CLI
+
+    def test_snapshots_changed_during_the_episodes(self):
+        snaps = self.snapshots_copy()
+        self._text = "snapshots under"
+        calls = self.during(self.touch(snaps / (self.val_recs[0]["snapshot_id"] + ".json")), snapshots=str(snaps))
+        self.assertEqual(calls, [])
+
+    def test_labelgen_changed_while_scoring(self):
+        lg = self.labelgen_copy()
+        self._text = "changed during the run"
+        calls = self.during(self.touch(lg), "scoring", labelgen=str(lg))
+        self.assertEqual(len(calls), 1)
+
+    def test_snapshots_changed_while_scoring(self):
+        snaps = self.snapshots_copy()
+        self._text = "snapshots under"
+        calls = self.during(self.touch(snaps / (self.val_recs[0]["snapshot_id"] + ".json")), "scoring",
+                            snapshots=str(snaps))
+        self.assertEqual(len(calls), 1)
+
+    def test_adapter_changed_during_the_episodes(self):
+        f = next(p for p in (self.run / L.ADAPTER_DIR).iterdir() if p.is_file())
+        self._text = "changed while the run was scored"
+        self.assertEqual(self.during(self.touch(f)), [])
 
     def test_explain_prompt_must_be_the_trained_one(self):
         other = self.root / "other.md"
