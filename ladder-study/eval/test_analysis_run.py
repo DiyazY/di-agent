@@ -119,7 +119,7 @@ def tier2_pred(rec: dict, model: str, technique: str, seed: int, acc: float, gro
 
 # id: (tier, technique, model_class, seeds, prompt variant, quality on val, on simulated test, on real)
 CONFIGS = {
-    "t1-gbt": (1, "classical-raw", "classical", [0], None, 1.5, 1.5, 1.4),
+    "t1-gbt": (1, "classical-temperature", "classical", [0], None, 1.5, 1.5, 1.4),
     "t1-sft": (1, "sft", "llm", SEEDS5, "zeroshot", 2.5, 2.5, 2.2),
     "t1-zeroshot": (1, "prompting-zeroshot", "llm", [0], "zeroshot", 0.6, 0.6, 0.5),
     "t2-grpo": (2, "grpo", "llm", SEEDS5, "cite", 0.85, 0.85, 0.8),
@@ -222,6 +222,8 @@ class Study:
                        predictions_resolved=str(pf.resolve()), predictions_sha256=sha(pf))
         sf.write_text(json.dumps(summary, indent=2, sort_keys=True))
         cfg = {"predictions_sha256": sha(pf), "calibration": "none: raw", "variant": variant}
+        if cls == "classical":  # train/classical.py's rule (CONFIRMATORY_RULE)
+            cfg["confirmatory"] = tech == "classical-temperature"
         if cls == "llm":
             cfg["confirmatory"] = cid not in self.nonconfirmatory
             cfg["not_confirmatory_because"] = [] if cfg["confirmatory"] else ["budget overran"]
@@ -971,7 +973,7 @@ class TestGuards(StudyCase):
         self.run_cfg("t1-zeroshot")["run_dir"] = rd
         self.st.save_spec()
         self.st.write_selected(edit=lambda s: s["t1-zeroshot"].update(
-            technique="classical-raw", prompt_variant=None, base=None, runs=dict(s["t1-gbt"]["runs"])))
+            technique="classical-temperature", prompt_variant=None, base=None, runs=dict(s["t1-gbt"]["runs"])))
         self.st.write_manifest()
         self.refused("belongs to one configuration and seed")
 

@@ -53,7 +53,7 @@ and uses that score. A confirmatory Gate-1 record exists only after phase 2.
 
 **Confirmatory status propagates.** The Gate-1 block is labelled non-confirmatory (with every reason) when any run
 it uses (H2's arms, H4's configurations; validation run or held-out generation manifest) records ``confirmatory``
-other than true (a classical run, whose runner records no such field, is accepted and noted), the gate is not the
+other than true (every runner records it, train/classical.py included since P-07b), the gate is not the
 pinned release or was injected, D-24 is ``a`` for an arm it uses, or the audit is pending (phase 1).
 
 STUDY.lock keys read (``LOCK_KEYS``, ``SNAPSHOT_LOCK_KEYS``): ``real_set_candidates_sha256``,
@@ -1386,7 +1386,7 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
         tech = selected[cid]["technique"]
         nc_reasons = []
         for seed, r in sorted(runs[cid].items()):
-            if r["confirmatory"] is not True and not (c["model_class"] == "classical" and r["confirmatory"] is None):
+            if r["confirmatory"] is not True:
                 nc_reasons.append(f"seed {seed} validation run confirmatory {r['confirmatory']!r}"
                                   + (f" ({r['not_confirmatory_because']})" if r["not_confirmatory_because"] else ""))
         if c["tier"] == 2 and tech == "distill-reasoning" and spec.get("d24_tier2_distill_reasoning") == "a":
