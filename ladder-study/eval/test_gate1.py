@@ -142,13 +142,16 @@ class TestH2Statistic(unittest.TestCase):
         scen = [f"sc{i % 4}" for i in range(20)] + [f"sc{i % 4}" for i in range(12)]
         des = G.ArmStratifiedDesign(arms, seeds, scen)
         rng = np.random.default_rng(0)
+        repeated = 0
         for _ in range(200):
             idx = des.sample(rng)
+            repeated += len({seeds[i] for i in idx if arms[i] == "rl"}) < 5  # seeds drawn with replacement
             n_rl = sum(arms[i] == "rl" for i in idx)
             self.assertEqual(n_rl, 5 * 4)
             self.assertEqual(len(idx) - n_rl, 3 * 4)
             self.assertEqual(sorted(scen[i] for i in idx if arms[i] == "rl")[::5],
                              sorted(scen[i] for i in idx if arms[i] == "d")[::3])
+        self.assertGreater(repeated, 150)
         pooled = S.HierarchicalDesign(list(zip(arms, seeds)), scen)
         counts = {sum(arms[i] == "rl" for i in pooled.sample(rng)) for _ in range(200)}
         self.assertGreater(len(counts), 1)
