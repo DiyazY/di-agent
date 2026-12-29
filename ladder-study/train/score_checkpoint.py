@@ -295,10 +295,6 @@ def verify_warm_start_parent(m: dict, where: str) -> Optional[dict]:
     if pm["run_id"] != ws.get("run_id"):
         raise Refused(f"{pwhere}: its manifest's run_id {pm['run_id']!r} is not the warm-start record's run_id "
                       f"{ws.get('run_id')!r}; the record names another run")
-    if (pm.get("training") or {}).get("adapter_sha256") != ws["adapter_sha256"]:
-        raise Refused(f"{pwhere}: its manifest's training.adapter_sha256 "
-                      f"{(pm.get('training') or {}).get('adapter_sha256')!r} is not the warm-start record's "
-                      f"adapter_sha256 ({ws['adapter_sha256']!r}); the record and the parent disagree on its checkpoint")
     if "device" in pm:
         why = L.device_record_problem(pm["device"])
         if why:
@@ -311,6 +307,10 @@ def verify_warm_start_parent(m: dict, where: str) -> Optional[dict]:
     if now != ws["adapter_sha256"]:
         raise Refused(f"{pwhere}: its adapter files do not hash to the warm-start record's adapter_sha256 "
                       f"({ws['adapter_sha256']!r}); the run did not start from this checkpoint")
+    if (pm.get("training") or {}).get("adapter_sha256") != ws["adapter_sha256"]:
+        raise Refused(f"{pwhere}: its manifest's training.adapter_sha256 "
+                      f"{(pm.get('training') or {}).get('adapter_sha256')!r} is not the warm-start record's "
+                      f"adapter_sha256 ({ws['adapter_sha256']!r}); the record and the parent disagree on its checkpoint")
     return {"run_id": pm["run_id"], "run_dir": str(pdir.resolve()), "manifest": pm,
             "manifest_sha256": hashlib.sha256(pbytes).hexdigest(), "adapter_sha256": now}
 

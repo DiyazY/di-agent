@@ -370,6 +370,22 @@ class TestTier1Refusals(Tier1Fixture):
                          (pid, str(self.run.resolve()), True, True))
         self.assertEqual(par["manifest_sha256"], hashlib.sha256((self.run / "manifest.json").read_bytes()).hexdigest())
         self.assertEqual(len(par["not_confirmatory_because"]), 2)
+        pm = json.loads((self.run / "manifest.json").read_text())
+        self.assertEqual(par["device"], pm["device"])
+        self.assertIsInstance(par["device"], dict)
+        self.assertIs(par["budget_overran"], False)
+        self.assertIn("gate_pinned", par)
+        self.assertIsNone(par["gate_pinned"])  # a tier-1 sft run records no gate
+
+    def test_warm_start_parent_lineage_fields_follow_its_manifest(self):  # P-09b (L-d)
+        child = self.warm_child()
+        m = json.loads((self.run / "manifest.json").read_text())
+        m["budget"]["overran"] = True
+        m["data"] = dict(m.get("data") or {}, gate_pinned=True)
+        (self.run / "manifest.json").write_text(json.dumps(m))
+        rd = Path(self.score(child)["runs"][0]["dir"])
+        par = json.loads((rd / "manifest.json").read_text())["config"]["lineage"]["warm_start_parent"]
+        self.assertEqual((par["budget_overran"], par["gate_pinned"], par["device"]), (True, True, m["device"]))
 
     def test_warm_start_parent_refusals(self):
         self.refused("do not hash to the warm-start record's adapter_sha256", run=self.warm_child(adapter_sha256="0" * 64))
@@ -383,6 +399,41 @@ class TestTier1Refusals(Tier1Fixture):
         self.refused("a warm start is a finished sft run", run=child)
         edit_manifest(self.run, technique="sft", run_dir="/elsewhere")
         self.refused("a copied or moved run is refused", run=child)
+
+    def test_warm_start_parent_identity_and_record_refusals(self):  # P-09b (L-a, L-b, L-d)
+        good = json.loads((self.run / "manifest.json").read_text())
+
+        def parent(**kw):
+            (self.run / "manifest.json").write_text(json.dumps({**good, **kw}))
+
+        child = self.warm_child(run_id="another-run")  # L-a: the record names another run
+        self.refused("is not the warm-start record's run_id 'another-run'", run=child)
+        shutil.rmtree(self.root / "child")
+        child = self.warm_child()
+        self.score(child, out="ok")  # the unedited parent is accepted
+        # L-a: the parent's own training record disagrees with the warm-start record (its files still hash to the
+        # record, so only this check sees it)
+        parent(training={**good["training"], "adapter_sha256": "0" * 64})
+        self.refused("its manifest's training.adapter_sha256 '" + "0" * 64, run=child)
+        # L-b: a malformed device record is refused cleanly
+        parent(device="mps")
+        self.refused("its manifest's device record 'mps' is malformed: not an object", run=child)
+        parent(device={"resolved": "mps"})
+        self.refused("device record {'resolved': 'mps'} is malformed", run=child)
+        # L-d: a failed sft run (technique unchanged) and a parent with a held-out dataset
+        parent(status="failed")
+        self.refused("a failed 'sft' run; a warm start is a finished sft run", run=child)
+        parent(datasets=good["datasets"] + [{"path": str(self.root / "test" / "tier1" / "traces.jsonl"),
+                                             "sha256": "0" * 64}])
+        self.refused("not a readable run manifest without held-out data", run=child)
+        # the CLI: exit 2 and a message, no traceback
+        parent(device="mps")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = SC.main(["--run", str(child), "--val", self.val, "--out", str(self.root / "cli")],
+                         model=Untouchable(), tokenizer=Untouchable())
+        self.assertEqual(rc, 2)
+        self.assertIn("device record 'mps' is malformed", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
 
     def test_unknown_technique(self):
         edit_manifest(self.run, technique="lora")
@@ -478,14 +529,46 @@ class TestConfirmatoryRule(unittest.TestCase):
                 self.assertIn(texts.get(name, name), why[0])
         ok, _ = SC.confirmatory_status(self.run_(technique="grpo", warm_start={"run_id": "s"}), False, None)
         self.assertTrue(ok)
-        # tier-2 runs that record the pinned gate, and techniques that record none (DPO checks its samples' gate when
-        # it loads them; distill has no gate step), are confirmatory
+        # tier-2 runs that record the pinned gate are confirmatory (sft, grpo and, since P-09b, dpo, which refuses
+        # unpinned samples at load and records the field)
         self.assertEqual(SC.confirmatory_status(self.run_(tier=2, data={"gate_pinned": True}), False, True), (True, []))
-        self.assertEqual(SC.confirmatory_status(self.run_(tier=2, technique="dpo", warm_start={}), False, True),
-                         (True, []))
-        # the decided D-19(ii) reading: a tier-1 distill-reasoning run follows the normal rule
+        self.assertEqual(SC.confirmatory_status(self.run_(tier=2, technique="dpo", warm_start={},
+                                                          data={"gate_pinned": True}), False, True), (True, []))
+        # the decided D-19(ii) reading: a tier-1 distill-reasoning run that records its target rule follows the
+        # normal rule
         self.assertEqual(SC.confirmatory_status(self.run_(technique="distill", config={
-            "student": "student_1_7b", "distill_variant": "reasoning"}), False, None), (True, []))
+            "student": "student_1_7b", "distill_variant": "reasoning"}, data={"tier1_reasoning_target": "letter"}),
+            False, None), (True, []))
+        self.assertEqual(SC.TIER1_REASONING_TARGET, SC.distill.TIER1_REASONING_TARGET)
+
+    def test_dpo_tier2_gate_record(self):  # P-09b
+        for data, text in (({}, "data.gate_pinned None"), ({"gate_pinned": False}, "data.gate_pinned False"),
+                           (None, "data.gate_pinned None")):
+            with self.subTest(data):
+                ok, why = SC.confirmatory_status(self.run_(tier=2, technique="dpo", warm_start={}, data=data),
+                                                 False, True)
+                self.assertFalse(ok)
+                self.assertEqual(len(why), 1, why)
+                self.assertIn(text, why[0])
+        # tier 1 has no gate: a tier-1 dpo run needs no gate_pinned
+        self.assertEqual(SC.confirmatory_status(self.run_(technique="dpo", warm_start={}), False, None), (True, []))
+
+    def test_tier1_distill_reasoning_needs_the_target_rule_marker(self):  # P-09b (L-e)
+        cfg = {"student": "student_1_7b", "distill_variant": "reasoning"}
+        for data in ({}, None, {"tier1_reasoning_target": "completion"}, {"tier1_reasoning_target": None},
+                     {"kept": 3}):
+            with self.subTest(data):
+                ok, why = SC.confirmatory_status(self.run_(technique="distill", config=cfg, data=data), False, None)
+                self.assertFalse(ok)
+                self.assertEqual(len(why), 1, why)
+                self.assertIn("does not record the reasoning-arm target rule", why[0])
+        ok, why = SC.confirmatory_status(self.run_(technique="distill", config=cfg), False, None)  # no data at all
+        self.assertFalse(ok)
+        # the answer arm, and a tier-2 reasoning run (not confirmatory for its own reasons), are not asked for it
+        self.assertEqual(SC.confirmatory_status(self.run_(technique="distill", config={
+            "student": "student_1_7b", "distill_variant": "answer"}), False, None), (True, []))
+        ok, why = SC.confirmatory_status(self.run_(tier=2, technique="distill", config=cfg), False, True)
+        self.assertFalse(any("target rule" in w for w in why))
 
     def test_tier2_distill_reasoning_has_both_reasons(self):
         ok, why = SC.confirmatory_status(self.run_(tier=2, technique="distill", config={
