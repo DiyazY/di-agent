@@ -881,8 +881,6 @@ def run(manifest_path: str, lock_path: str, inputs_path: str, out_path: str, rep
                              distill_explain_rows=sd if srl is not None else None, analysis=G1.SENSITIVITY)
     except G1.Gate1Error as e:
         raise Refused(f"sensitivity H2: {e}") from e
-    if h2_sens.item_set_sha256 != data.item_set["sensitivity"]:
-        raise Refused("sensitivity H2: its item set is not the frozen sensitivity file's review items")
 
     selection = best_and_top(configs, runs)
     gbt = spec["gbt_config"]

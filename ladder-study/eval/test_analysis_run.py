@@ -307,6 +307,21 @@ class Study:
                           repo_dir=str(REPO), **kw)
 
 
+def forge_run(run_dir: str, edit_manifest=None, edit_summary=None) -> None:
+    """Edit a validation run's manifest and summary, keeping the summary's binding hash consistent, so only the
+    guard under test can catch it."""
+    rd = Path(run_dir)
+    mf, sf = rd / "manifest.json", rd / "summary.json"
+    m, s = json.loads(mf.read_text()), json.loads(sf.read_text())
+    if edit_summary is not None:
+        edit_summary(s)
+    sf.write_text(json.dumps(s, indent=2, sort_keys=True))
+    m["harness_summary"]["sha256"] = sha(sf)
+    if edit_manifest is not None:
+        edit_manifest(m)
+    mf.write_text(json.dumps(m, indent=2, sort_keys=True))
+
+
 class StudyCase(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -486,12 +501,13 @@ class TestGuards(StudyCase):
     def test_out_exists(self):
         out = self.st.root / "o.json"
         out.write_text("{}")
-        self.refused("once only", out=str(out))
+        self.refused("exists; the analysis record is write-once", out=str(out))
 
     def test_report_exists(self):
         rep = self.st.root / "r.md"
         rep.write_text("x")
-        self.refused("once only", report_path=str(rep))
+        self.refused("exists; the analysis record is write-once", report_path=str(rep))
+        self.assertFalse((self.st.root / "results" / "stage1" / "analysis.json").exists())
 
     def test_input_changed_while_read(self):
         target = self.run_cfg("t1-gbt")["real"]
@@ -595,6 +611,38 @@ class TestGuards(StudyCase):
         self.st.save_spec()
         self.st.write_manifest(comparator="distill-reasoning")
         self.refused("D-24: a tier-2 distill-reasoning configuration is selected")
+
+    def test_d19ii_tier1_distill_reasoning_read_after_reasoning(self):
+        self.st.spec["configs"]["t1-sft"]["technique"] = "distill-reasoning"
+        self.st.save_spec()
+        for s in SEEDS5:
+            def tech(x):
+                x["technique"] = "distill-reasoning"
+            forge_run(self.st.runs[("t1-sft", s)], lambda m: (tech(m), m["config"].update(reading="first-token")),
+                      lambda sm: [tech(g) for g in sm["groups"]])
+        self.refused("D-19(ii): configuration 't1-sft' seed 0")
+
+    def test_audit_arm_must_be_h2_checkpoint(self):
+        a = json.loads(self.st.audit.read_text())
+        a["arms"]["d"]["model_id"] = "someone-else"
+        self.st.audit.write_text(json.dumps(a))
+        self.refused("audit: arm 'd' (distill) has model_id 'someone-else'")
+
+    def test_run_technique_must_match_config(self):
+        self.st.spec["configs"]["t1-zeroshot"]["technique"] = "prompting-4shot"
+        self.st.save_spec()
+        self.refused("manifest technique 'prompting-zeroshot', the configuration says 'prompting-4shot'")
+
+    def test_real_target_needs_h1_stratum(self):
+        recs = [dict(r) for r in self.st.real1]
+        del recs[0]["h1_stratum"]
+        write_jsonl(Path(self.st.paths[("real", 1)]), recs)
+        tasks = [T2.review_task(x) for x in recs if not x["tier0"]["settled"]] + [explain_rec(recs[1])]
+        write_jsonl(Path(self.st.paths[("real", 2)]), tasks)
+        self.st.write_lock()
+        self.st.write_manifest()
+        with mock.patch.object(AR.G1, "h2_test", side_effect=lambda *a, **k: None):  # skip H2's bootstrap
+            self.refused("H4 tier 1: a real tier-1 record has no h1_stratum")
 
     # real data
     def test_real_explain_predictions_refused(self):
