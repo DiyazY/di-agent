@@ -665,8 +665,38 @@ def load_val_run(run_dir: str, cid: str, c: dict, sel: dict, seed: int) -> dict:
     if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
         raise Refused(f"validation run: {where}: no finite validation {metric}")
     return {"dir": run_dir, "manifest": m, "manifest_sha256": msha, "val_metric": metric, "val_score": float(val),
-            "model_id": m["model_id"], "val_datasets": sorted(r["sha256"] for r in m["datasets"]),
+            "model_id": m["model_id"], "val_datasets": [validation_file_sha256(m, pf, where)],
+            "all_datasets": sorted(r["sha256"] for r in m["datasets"]),
             "confirmatory": cfg.get("confirmatory"), "not_confirmatory_because": cfg.get("not_confirmatory_because")}
+
+
+def validation_file_sha256(m: dict, pf: Path, where: str) -> str:
+    """The sha256 of the one file a validation run was scored against (``VALIDATION_FILE_RULE``). A run manifest may
+    list more datasets than it scored (``train/classical.py`` and ``train/prompting.py`` record train and val,
+    ``train/score_checkpoint.py`` val only), so comparing every listed digest would refuse a tier with both kinds of
+    run. Bound by content: the run's own predictions file (already bound to its summary by ``track.bind_summary``)
+    names the items scored; the validation file is the listed dataset, re-hashed to its manifest digest, that holds
+    every one of them. Zero or several such datasets are refused."""
+    preds = _jsonl(str(pf), _read(pf, "validation predictions"))
+    ids = {str(p.get("item_id")) for p in preds}
+    if not ids:
+        raise Refused(f"validation: {where}: its predictions file names no item")
+    hits = []
+    for row in m["datasets"]:
+        data = _read(row["path"], "validation run dataset")
+        if _sha(data) != row["sha256"]:
+            raise Refused(f"validation: {where}: dataset {row['path']} no longer hashes to its manifest's digest")
+        if ids <= {str(r.get("id")) for r in _jsonl(row["path"], data)}:
+            hits.append(row["sha256"])
+    if len(hits) != 1:
+        raise Refused(f"validation: {where}: {len(hits)} of its datasets hold every item its predictions answer; the "
+                      "validation file must be exactly one (VALIDATION_FILE_RULE)")
+    return hits[0]
+
+
+VALIDATION_FILE_RULE = ("a validation run's validation file is the one dataset of its manifest (re-hashed to the "
+                        "recorded digest) that holds every item_id of its predictions file (bound to its summary); "
+                        "zero or several such datasets are refused; tiers compare these digests only")
 
 
 def check_runs(configs: dict, runs: dict, frozen: set) -> None:
@@ -689,8 +719,9 @@ def check_runs(configs: dict, runs: dict, frozen: set) -> None:
         if len(set(vals.values())) > 1:
             raise Refused(f"validation: the tier-{tier} runs were scored on different validation files; best-model "
                           "selection needs one common validation set")
-        if any(set(v) & frozen for v in vals.values()):
-            raise Refused(f"validation: a tier-{tier} run's validation file is a frozen held-out file")
+        if any(set(r["all_datasets"]) & frozen for cid in runs if configs[cid]["tier"] == tier
+               for r in runs[cid].values()):
+            raise Refused(f"validation: a tier-{tier} run's dataset is a frozen held-out file")
 
 
 def check_lineage(configs: dict, selected: dict, runs: dict, arms: dict) -> tuple:

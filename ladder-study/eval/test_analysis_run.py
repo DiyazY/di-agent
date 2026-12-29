@@ -863,6 +863,14 @@ def forge_run(st: Study, cid: str, seed: int, edit_manifest=None, edit_summary=N
         st.write_spec()
 
 
+def set_datasets(st: Study, cid: str, seed: int, paths: list) -> None:
+    """A validation run's manifest datasets (and its summary's, so track.bind_summary still binds) set to ``paths``."""
+    rows = [{"path": str(Path(p).resolve()), "sha256": sha(p)} for p in paths]
+    forge_run(st, cid, seed, lambda m: m.update(datasets=rows),
+              lambda s: s.update(dataset_sha256={r["path"]: r["sha256"] for r in rows},
+                                 dataset_resolved=[r["path"] for r in rows]))
+
+
 class StudyCase(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -1029,12 +1037,38 @@ class TestGuards(StudyCase):
         self.refused("manifest technique 'prompting-zeroshot', the configuration says 'prompting-4shot'")
 
     def test_common_validation_file(self):
-        other = write_jsonl(self.st.root / "split2" / "tier1" / "val.jsonl", self.st.val1[:10])
-        forge_run(self.st, "t1-zeroshot", 0,
-                  lambda m: m.update(datasets=[{"path": other, "sha256": sha(other)}]),
-                  lambda s: s.update(dataset_sha256={str(Path(other).resolve()): sha(other)},
-                                     dataset_resolved=[str(Path(other).resolve())]))
+        # another file holding every item the run answers (so it is that run's validation file), other bytes
+        other = write_jsonl(self.st.root / "split2" / "tier1" / "val.jsonl", self.st.val1[::-1])
+        set_datasets(self.st, "t1-zeroshot", 0, [other])
         self.refused("scored on different validation files")
+
+    # the validation file of a run (AR.VALIDATION_FILE_RULE)
+    def train_file(self):
+        return write_jsonl(self.st.root / "split" / "tier1" / "train.jsonl",
+                           [t1rec("tr", "linear", s, j) for s in range(4) for j in range(5)])
+
+    def test_validation_file_with_train_listed_too_passes(self):
+        # regression: classical.py and prompting.py record [train, val], score_checkpoint.py records [val] only; GBT
+        # (classical-style) plus a tier-1 checkpoint arm (t1-sft, val only) must be accepted
+        set_datasets(self.st, "t1-gbt", 0, [self.train_file(), self.st.val1_path])
+        rec = self.st.score()
+        self.assertEqual(rec["status"], "audit-pending")
+        self.assertEqual(json.loads(Path(self.st.runs[("t1-sft", 0)], "manifest.json").read_text())["datasets"][0]
+                         ["sha256"], sha(self.st.val1_path))
+
+    def test_validation_file_several_candidates(self):
+        copy = write_jsonl(self.st.root / "split3" / "tier1" / "val.jsonl", self.st.val1 + [t1rec("x", "linear", 9, 9)])
+        set_datasets(self.st, "t1-gbt", 0, [self.st.val1_path, copy])
+        self.refused("2 of its datasets hold every item its predictions answer")
+
+    def test_validation_file_none(self):
+        set_datasets(self.st, "t1-gbt", 0, [self.train_file()])
+        self.refused("0 of its datasets hold every item its predictions answer")
+
+    def test_validation_file_changed(self):
+        set_datasets(self.st, "t1-gbt", 0, [self.train_file(), self.st.val1_path])
+        Path(self.train_file()).write_text("")
+        self.refused("no longer hashes to its manifest's digest")
 
     # lineage, comparator, D-24, D-19(ii)
     def test_comparator_required(self):
@@ -1236,7 +1270,7 @@ class TestGuards(StudyCase):
     def test_val_file_is_frozen_file(self):
         self.st.paths[("sensitivity", 1)] = self.st.val1_path
         self.st.write_lock()
-        self.refused("validation file is a frozen held-out file")
+        self.refused("run's dataset is a frozen held-out file")
 
     # held-out generation manifests
     def hm(self, cid, seed, split, edit):
