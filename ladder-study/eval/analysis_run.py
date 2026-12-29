@@ -826,13 +826,19 @@ def load_name_cells(data: bytes, path: str) -> dict:
 
 
 def load_latency(data: bytes, path: str) -> dict:
-    """A Task 2.2 latency results file: ``{"task": "2.2", "ratios": {"rpi4": x, "jetson_8gb": y}}`` (a ratio, or
-    ``{arm: ratio}``); free values in the spec are not accepted."""
+    """A Task 2.2 latency results file (``deploy/tier1-latency/latency.py ratios``): ``{"task": "2.2", "ratios":
+    {"rpi4": x, "jetson_8gb": y}, "confirmatory": bool, "not_confirmatory_because": [...]}`` (a ratio per machine,
+    the minimum over the measured LLM arms, or ``{arm: ratio}``); free values in the spec are not accepted. The file's
+    ``confirmatory`` flag is required and carried into the preliminary H1 view (never dropped)."""
     d = _loads(data, f"latency results {path}")
     if not isinstance(d, dict) or d.get("task") != "2.2" or not isinstance(d.get("ratios"), dict) \
             or set(d["ratios"]) != set(S.H1_MACHINES):
         raise Refused(f"latency: {path} is not a Task 2.2 results file with ratios for {list(S.H1_MACHINES)}")
-    return d["ratios"]
+    why = d.get("not_confirmatory_because", [])
+    if not isinstance(d.get("confirmatory"), bool) or not isinstance(why, list):
+        raise Refused(f"latency: {path} records no boolean confirmatory (and not_confirmatory_because list); the "
+                      "file's confirmatory status is part of H1's latency condition")
+    return {"ratios": d["ratios"], "confirmatory": d["confirmatory"], "not_confirmatory_because": why}
 
 
 # --- held-out generation manifests ----------------------------------------------------------------------------------
@@ -1148,7 +1154,7 @@ def vs_gbt_real(x_rows: list, g_rows: list) -> dict:
         raise Refused(f"preliminary H1 (real): bootstrap refused: {e}") from e
 
 
-def preliminary_h1(rows: dict, llm_ids: list, gbt: str, split: str, latency) -> dict:
+def preliminary_h1(rows: dict, llm_ids: list, gbt: str, split: str, latency, latency_status=None) -> dict:
     """stats.h1_verdict, every tier-1 LLM arm vs GBT on the H1 population, no selection step. Without a Task 2.2
     results file the latency conditions are not evaluated: h1_verdict needs a number, so it gets the threshold
     (100) only to compute the per-arm part, and its verdict and latency block are dropped."""
@@ -1166,6 +1172,9 @@ def preliminary_h1(rows: dict, llm_ids: list, gbt: str, split: str, latency) -> 
            "design": PLAN["real_intervals"] if split == "real" else PLAN["interval"]}
     if measured:
         out.update(verdict=v["verdict"], h1_verdict=v)
+        st = latency_status or {"confirmatory": None, "not_confirmatory_because": ["latency status not recorded"]}
+        out.update(latency_confirmatory=st["confirmatory"],
+                   latency_not_confirmatory_because=list(st["not_confirmatory_because"]))
     else:
         part = {k: v[k] for k in v if k not in ("verdict", "latency", "failed", "refuted_by")}
         failed = [f for f in v["failed"] if not f.startswith("latency.")]
@@ -1284,8 +1293,8 @@ def analyses(ctx: dict, rows: dict, audit: Optional[dict], audit_arms: Optional[
                                   for k, b in c.items()})
     llm1 = sorted(c for c in cfgs if cfgs[c]["tier"] == 1 and cfgs[c]["model_class"] == "llm")
     if llm1:
-        h1 = preliminary_h1(rows, llm1, gbt, "real", ctx["latency_ratios"])
-        h1_sim = preliminary_h1(rows, llm1, gbt, "test_sim", ctx["latency_ratios"])
+        h1 = preliminary_h1(rows, llm1, gbt, "real", ctx["latency_ratios"], ctx.get("latency_status"))
+        h1_sim = preliminary_h1(rows, llm1, gbt, "test_sim", ctx["latency_ratios"], ctx.get("latency_status"))
     else:
         h1 = h1_sim = {"not_run": "no tier-1 LLM configuration selected"}
     test_scores = {}
@@ -1544,7 +1553,9 @@ def _phase1_body(v: dict, progress: dict) -> dict:
                "d24_tier2_distill_reasoning": spec.get("d24_tier2_distill_reasoning"),
                "sha": {f"{s}.tier{t}": data.sha[(s, t)] for (s, t) in LOCK_KEYS},
                "lock": {f"{s}.tier{t}": lock_sha256(lock_text, k, lock_path) for (s, t), k in LOCK_KEYS.items()},
-               "item_set": data.item_set, "real_target": target, "latency_ratios": v["latency"],
+               "item_set": data.item_set, "real_target": target, "latency_ratios": v["latency"]["ratios"] if v["latency"] else None,
+               "latency_status": ({k: v["latency"][k] for k in ("confirmatory", "not_confirmatory_because")}
+                                  if v["latency"] else None),
                "real_explain_items_not_scored": data.n_real_explain_not_scored, "gate_reasons": v["gate_reasons"],
                "gate": {k: gi.get(k) for k in ("path", "sha256", "pinned", "injected", "vcs_revision",
                                                "pinned_commit", "pin_problems")},
@@ -1873,6 +1884,9 @@ def render_report(r: dict) -> str:
         verdict = h1["verdict"] if h1["verdict"] else \
             h1["accuracy_calibration_verdict"] + " (ΔF1/ΔBrier only; latency not measured)"
         lines.append(f"- Verdict: {verdict}.")
+        if h1.get("latency_confirmatory") is not None and h1["latency_confirmatory"] is not True:
+            lines.append("- **The Task 2.2 latency file is not confirmatory:** "
+                         + "; ".join(map(str, h1["latency_not_confirmatory_because"])) + ".")
     lines += ["", "## Selection on validation (to Stage 3 / Gate-1 decision)", ""]
     for t in (1, 2):
         b = sel[f"tier{t}"]
