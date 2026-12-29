@@ -713,10 +713,10 @@ def load_latency(data: bytes, path: str) -> dict:
 
 # --- held-out generation manifests ----------------------------------------------------------------------------------
 
-def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha: str, tier: int,
-                           technique: str) -> dict:
+def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha: str) -> dict:
     """``HELDOUT_MANIFEST_FIELDS``: the held-out predictions' own generation manifest, bound to the selected
-    validation run (same checkpoint, prompt and reading)."""
+    validation run (same checkpoint, prompt and reading: so D-19(ii)'s after-reasoning reading, checked on the
+    validation run, holds for the held-out predictions too)."""
     try:
         T.validate_heldout(hm)
     except T.TrackingError as e:
@@ -749,8 +749,6 @@ def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha
     if not isinstance(method, str) or not method.lower().startswith("none"):
         raise Refused(f"held-out manifest: {where}: config.calibration {method!r}; held-out predictions are raw "
                       "(T_all is applied here)")
-    if tier == 1 and technique == "distill-reasoning" and cfg.get("reading") != "after-reasoning":
-        raise Refused(f"D-19(ii): {where}: held-out predictions read {cfg.get('reading')!r}, not after the reasoning")
     return cfg
 
 
@@ -1087,8 +1085,6 @@ def analyses(ctx: dict, rows: dict, audit: Optional[dict], audit_arms: Optional[
         return [x for rs in _rows(rows, arms[role], split, kind).values() for x in rs]
 
     rl_ex, d_ex = h2_rows("test_sim", "rl", "explain") or None, h2_rows("test_sim", "distill", "explain") or None
-    if (rl_ex is None) != (d_ex is None):
-        raise Refused("H2: Explain rows for one arm only")
     try:
         h2 = G1.h2_test(h2_rows("test_sim", "rl", "tier2"), h2_rows("test_sim", "distill", "tier2"),
                         distill_technique=comp, heldout_sha256=ctx["sha"]["test_sim.tier2"],
@@ -1346,8 +1342,7 @@ def _phase1_body(v: dict, progress: dict) -> dict:
                     hm_bytes = _read(e["manifest"], "held-out manifest")
                     hm = _loads(hm_bytes, f"held-out manifest {e['manifest']}")
                     held[key] = check_heldout_manifest(hm, f"{cid} seed {r['seed']} {split}", runs[cid][r["seed"]],
-                                                       sha, data.sha[(split, c["tier"])], c["tier"],
-                                                       selected[cid]["technique"])
+                                                       sha, data.sha[(split, c["tier"])])
                     if held[key]["confirmatory"] is not True and split != "sensitivity":
                         v["cfg_meta"][cid]["not_confirmatory"].append(
                             f"seed {r['seed']} {split} generation manifest confirmatory false")

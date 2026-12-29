@@ -129,12 +129,13 @@ class Study:
     """The synthetic study on disk; ``build()`` writes everything; ``spec`` and files are editable before a run."""
 
     def __init__(self, root: Path, configs: dict = None, h4_include_classical: bool = False,
-                 nonconfirmatory: tuple = ()):
+                 nonconfirmatory: tuple = (), distill_warm: tuple = ()):
         self.root = root
         self.gate = G.FakeGate()
         self.configs = dict(CONFIGS, **(configs or {}))
         self.h4_include_classical = h4_include_classical
         self.nonconfirmatory = set(nonconfirmatory)
+        self.distill_warm = set(distill_warm)
 
     def build(self):
         with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
@@ -218,7 +219,8 @@ class Study:
             cfg["chat_template"] = {"kwargs": {"enable_thinking": False}}
         if tech in AR.TRAINED_TECHNIQUES:
             cfg["lineage"] = {"budget": {"cap_gpu_hours": 12.0, "overran": False},
-                              "warm_start": ({"technique": "sft", "run_id": f"sft-s{seed}"} if tech == "grpo" else None)}
+                              "warm_start": ({"technique": "distill-answer" if cid in self.distill_warm else "sft",
+                                             "run_id": f"warm-s{seed}"} if tech == "grpo" else None)}
             cfg["adapter"] = {"dir": str(rd / "adapter"), "sha256": hashlib.sha256(mid.encode()).hexdigest()}
         llm = cls == "llm"
         m = T.create_manifest(run_id=f"{cid}-s{seed}-val", repo_dir=REPO, dataset_paths=[path], config=cfg, seed=seed,
@@ -504,6 +506,37 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("Status: **final**", self.report)
         self.assertIn("best LLM `t1-sft`", self.report)
 
+    def test_sensitivity_exploratory(self):
+        s = self.disk2["sensitivity"]
+        self.assertEqual(s["h2"]["analysis"], G1.SENSITIVITY)
+        self.assertFalse(s["h2"]["confirmatory"])
+        self.assertEqual(s["tier1"]["best_llm"], "t1-sft")
+
+    def test_preliminary_h1_numbers_from_rows(self):
+        """ΔF1 on raw forced choices and ΔBrier on T_all-scaled P(causal), both on the H1 population only."""
+        import metrics as Mx
+
+        def pooled(cid):
+            y, yp, p = [], [], []
+            for s in CONFIGS[cid][3]:
+                raw = H.read_jsonl(str(self.st.mdir / AR.ITEMS_DIR / f"{cid}.s{s}.real.items.jsonl"))
+                cal = {r["item_id"]: r for r in H.read_jsonl(str(self.st.mdir / AR.ITEMS_DIR /
+                                                                 f"{cid}.s{s}.real.calibrated.items.jsonl"))}
+                for r in raw:
+                    if r["h1_stratum"] in AR.H1_POPULATION:
+                        y.append(r["y_true"]); yp.append(r["y_pred"]); p.append(cal[r["item_id"]]["p_causal"])
+            return y, yp, p
+        (yx, ypx, px), (yg, ypg, pg) = pooled("t1-sft"), pooled("t1-gbt")
+        row = self.disk2["preliminary_h1"]["h1_verdict_without_latency"]["per_arm"]["t1-sft"]
+        self.assertAlmostEqual(row["delta_f1"]["observed"], Mx.macro_f1(yx, ypx) - Mx.macro_f1(yg, ypg))
+        self.assertAlmostEqual(row["delta_brier"]["observed"], Mx.brier(pg, yg) - Mx.brier(px, yx))
+
+    def test_report_notes_forced_choice_changes(self):
+        rec = json.loads(json.dumps(self.disk2))
+        self.assertNotIn("T_all moved forced choices", AR.render_report(rec))
+        rec["configs"]["t1-sft"]["runs"]["1"]["test_sim"]["n_forced_choice_changed_by_T_all"] = 2
+        self.assertIn("t1-sft seed 1 test_sim (2)", AR.render_report(rec))
+
     def test_record_text_stable(self):
         text = (self.st.mdir / AR.FINAL_RECORD).read_text()
         self.assertEqual(text, json.dumps(self.disk2, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
@@ -518,9 +551,10 @@ class TestVariant(unittest.TestCase):
         cls._td = tempfile.TemporaryDirectory()
         z, f = list(CONFIGS["t1-zeroshot"]), list(CONFIGS["t1-sft"])
         z[6], f[6] = 2.5, 0.8  # zero-shot better than SFT on simulated test, worse on validation
-        cls.st = Study(Path(cls._td.name), configs={"t1-zeroshot": tuple(z), "t1-sft": tuple(f)},
-                       h4_include_classical=True,
-                       nonconfirmatory=("t1-zeroshot",)).build()
+        cls.st = Study(Path(cls._td.name), configs={"t1-zeroshot": tuple(z), "t1-sft": tuple(f),
+                                                    "t2-grpo-d": (2, "grpo", "llm", SEEDS5, "cite", 0.99, 0.6, 0.6)},
+                       h4_include_classical=True, nonconfirmatory=("t1-zeroshot",),
+                       distill_warm=("t2-grpo-d",)).build()
         cls.p1 = cls.st.score()
         cls.key, cls.score = cls.st.draw_audit()
 
@@ -530,6 +564,12 @@ class TestVariant(unittest.TestCase):
 
     def test_d26_true_includes_classical(self):
         self.assertEqual(self.p1["h4"]["tier1"]["configs"], ["t1-gbt", "t1-sft", "t1-zeroshot"])
+
+    def test_exploratory_grpo_from_distill_excluded(self):
+        self.assertTrue(self.p1["configs"]["t2-grpo-d"]["exploratory"])
+        self.assertEqual(self.p1["h4"]["tier2"]["configs"], ["t2-distill", "t2-grpo"])
+        self.assertEqual(self.p1["selection"]["tier2"]["best_llm"], "t2-grpo")
+        self.assertEqual(self.p1["selection"]["excluded_exploratory"], ["t2-grpo-d"])
 
     def test_nonconfirmatory_run_propagates(self):
         gs = self.p1["gate1_status"]
@@ -1082,6 +1122,54 @@ class TestGuards(StudyCase):
                 AR.Refused("reasons " + json.dumps(ctx["configs"]["t2-distill"]["not_confirmatory"])))):
             self.refused("seed 3 test_sim generation manifest confirmatory false")
 
+    def test_heldout_manifest_identity(self):
+        p = Path(self.st.hms[("t1-sft", 2, "real")])
+        m = json.loads(p.read_text())
+        m["prompt_sha256"] = "0" * 64
+        p.write_text(json.dumps(m))
+        self.refused("prompt_sha256")
+
+    def test_heldout_manifest_status(self):
+        p = Path(self.st.hms[("t1-sft", 2, "real")])
+        m = json.loads(p.read_text())
+        m["status"] = "failed"
+        p.write_text(json.dumps(m))
+        self.refused("held-out manifest: t1-sft seed 2 real: status 'failed'")
+
+    def test_unpinned_gate_refused_by_require_pinned(self):
+        sys.path.insert(0, str(AR.STUDY / "train"))
+        import rollout
+        info = {"path": "/x/labelgen", "sha256": "0" * 64, "pinned": False, "pin_problems": ["vcs.modified 'true'"],
+                "pinned_commit": "c" * 40}
+        with mock.patch.object(rollout, "labelgen_info", return_value=info), self.st.lock_patch():
+            with self.assertRaisesRegex(AR.Refused, "gate: .*not a clean build"):
+                AR.score_phase(str(self.st.manifest), str(self.st.lock), str(self.st.inputs), "/x/labelgen")
+
+    def test_latency_file_machines(self):
+        bad = self.st.root / "lat.json"
+        bad.write_text(json.dumps({"task": "2.2", "ratios": {"rpi4": 200.0}}))
+        self.st.spec["h1_latency_results"] = str(bad)
+        self.st.save_spec()
+        self.refused("is not a Task 2.2 results file")
+
+    def test_d24_a_must_agree_with_runs(self):
+        def tech(m):
+            m["technique"] = "distill-reasoning"
+            m["config"]["chat_template"] = {"kwargs": {"enable_thinking": True}}
+        for s in SEEDS5:
+            forge_run(self.st, "t2-distill", s, tech,
+                      lambda sm: [g.update(technique="distill-reasoning") for g in sm["groups"]], rebind=False)
+        self.st.write_selected(edit=lambda s: s["t2-distill"].update(technique="distill-reasoning"))
+        self.st.write_manifest(comparator="distill-reasoning")
+        for s in SEEDS5:
+            for sp in AR.SPLITS:
+                self.st.hms[("t2-distill", s, sp)] = self.st.heldout_manifest("t2-distill", s, sp,
+                                                                             self.st.preds[("t2-distill", s, sp)])
+        self.st.write_spec()
+        self.st.spec.update(h2_comparator="distill-reasoning", d24_tier2_distill_reasoning="a")
+        self.st.save_spec()
+        self.refused("D-24: 't2-distill' seed 0 validation: d24 'a' (thinking off)")
+
     # once only and the ledger
     def test_predictions_listed_twice(self):
         self.run_cfg("t1-zeroshot")["real"] = dict(self.run_cfg("t1-zeroshot")["test_sim"])
@@ -1126,20 +1214,21 @@ class TestGuards(StudyCase):
             self.refused("once only: input(s) changed while the run read them")
 
     def test_scores_the_hashed_bytes(self):
-        """A dataset flipped on disk after it was hashed is not what gets scored: the copy is."""
-        orig = AR.H.load_dataset
-        path = self.st.paths[("test_sim", 1)]
-        seen = []
+        """A dataset rewritten on disk after it was hashed is not what gets scored: the hashed bytes are (and the
+        change is then refused by the re-hash)."""
+        orig = AR.snapshot_set_sha256
+        path = Path(self.st.paths[("test_sim", 1)])
+        state = {"done": False}
 
-        def flip(paths, *a, **kw):
-            seen.extend(paths)
-            Path(path).write_text("garbage\n")
-            return orig(paths, *a, **kw)
-        with mock.patch.object(AR.H, "load_dataset", side_effect=flip), \
+        def flip(d):
+            if not state["done"]:
+                state["done"] = True
+                path.write_text("garbage\n")
+            return orig(d)
+        with mock.patch.object(AR, "snapshot_set_sha256", side_effect=flip), \
                 mock.patch.object(AR, "analyses", side_effect=AR.Refused("stop after scoring")):
             msg = self.refused("once only: input(s) changed")
         self.assertIn("dataset.test_sim.tier1", msg)
-        self.assertTrue(all(not str(p).startswith(str(self.st.root)) for p in seen))
 
     # real data, coverage, sensitivity
     def test_real_explain_predictions_refused(self):
@@ -1188,25 +1277,22 @@ class TestGuards(StudyCase):
         self.st.write_spec()
         self.refused("H4 tier 1: a real tier-1 record has no h1_stratum")
 
-    def test_exploratory_grpo_excluded_from_selection(self):
-        """A GRPO configuration warm-started from distillation is exploratory: out of selection and H4 by default."""
-        cfg = {"t2-grpo-d": (2, "grpo", "llm", SEEDS5, "cite", 0.99, 0.9, 0.9)}
-        st = Study(Path(self._td.name) / "x", configs=cfg)
-        st.root.mkdir()
-        st.build()
-        for s in SEEDS5:
-            forge_run(st, "t2-grpo-d", s, lambda m: m["config"]["lineage"].update(warm_start={"technique": "distill"}))
-        captured = {}
 
-        def grab(ctx, rows, *a):
-            captured["sel"] = AR.selection_on_validation(
-                ctx["configs"], {c for c in ctx["configs"] if not ctx["configs"][c]["exploratory"]})
-            raise AR.Refused("stop")
-        with mock.patch.object(AR, "analyses", side_effect=grab):
-            with self.assertRaisesRegex(AR.Refused, "stop"):
-                st.score()
-        self.assertEqual(captured["sel"]["tier2"]["best_llm"], "t2-grpo")
-        self.assertEqual(captured["sel"]["excluded_exploratory"], ["t2-grpo-d"])
+class TestWriteOnce(unittest.TestCase):
+    def test_write_once_refuses_existing(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.json"
+            p.write_text("old")
+            with self.assertRaisesRegex(AR.Refused, "appeared while the run computed"):
+                AR._write_once(p, "new")
+            self.assertEqual(p.read_text(), "old")
+
+    def test_ledger_create_refuses_existing(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "l.analysis-ledger.jsonl"
+            p.write_text("")
+            with self.assertRaisesRegex(AR.Refused, "already been scored"):
+                AR.Ledger.create(p, {"event": "start"})
 
 
 class TestTechniqueFamily(unittest.TestCase):
