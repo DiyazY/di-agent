@@ -82,15 +82,21 @@ were scored from (items-out rows carry none; P-07 takes it from the harness summ
 digest is a label the caller asserts, so ``h2_test`` also records ``item_set_sha256``, the digest of the sorted
 ``item_id`` s it actually used (both arms answer the same items), and ``gate1`` compares it with
 ``expected_item_set_sha256``, which the caller derives from the frozen file's records with
-``expected_item_set_sha256(records)``. A subset of the items (a dropped scenario, an incomplete scoring) or the
-``--hidden-exact-p 0`` set (same families, different scenarios and so different item ids) is refused, whatever
-label it carries. What remains procedural: that the records passed to ``expected_item_set_sha256`` are the frozen
-file's (P-07 reads them from the file whose sha256 is ``heldout_sha256``).
+``expected_item_set_sha256(records)``. A subset of the items (a dropped scenario, an incomplete scoring) is refused
+whatever label it carries. The ``--hidden-exact-p 0`` set (``sens-v1``) has the *same* scenario keys and seeds as
+the primary held-out set (DATASETS.md) and overlaps it in item ids; its item set differs because its candidate sets
+differ (and so the cap's selection), which makes its digest differ in practice -- an empirical property of the
+generator, which P-07 asserts once at freeze time (the two expected item-set digests differ). The digest binds ids,
+not content: a file with the same ids and other labels is covered only by ``heldout_sha256``. What remains
+procedural: that the records passed to ``expected_item_set_sha256`` are the frozen file's (P-07 reads them from the
+file whose sha256 is ``heldout_sha256``).
 
-**Tamper evidence.** ``gate1`` does not trust stored numbers: it recomputes ``p_greater``, ``p_value``, the two-sided
-interval and ``observed`` from the stored bootstrap samples and refuses a mismatch, and checks ``digest``: the sha256
+**Tamper evidence.** ``gate1`` does not trust stored numbers: it recomputes ``p_greater``, ``p_value`` and the two-sided
+interval from the stored bootstrap samples and refuses a mismatch, cross-checks ``observed`` against the
+bootstrap's (both digested; it cannot be recomputed without the rows), and checks ``digest``: the sha256
 of every field of the result -- the configuration, the numbers, the descriptive rates, ``secondaries`` and
-``audit`` included -- and of the samples' bytes, written by ``h2_test``. So a reported rate or secondary that was
+``audit`` included -- and of the samples' bytes, written by ``h2_test`` (the bootstrap's own ``ci_low``/``ci_high``
+are not digested; nothing reads them, the bounds come from the samples). So a reported rate or secondary that was
 edited after ``h2_test`` is refused too, although the decision does not use it (the digest is the only check on
 those fields; they are not recomputed, since gate1 has no rows). H4 tier results are recomputed: τ-b and the exact
 p from the result's own seed-averaged ``sim``/``real`` scores (``stats.kendall_exact_test``, as ``h4.h4_tier``
@@ -118,6 +124,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence
@@ -272,12 +279,16 @@ def _check_arm(rows: Sequence[Mapping], arm: str, kind: str, technique: str, min
     return by_seed
 
 
+_P09_SUFFIX = re.compile(r"\+[^+@]+@([0-9a-f]{12})$")  # score_checkpoint: <repo>+<run_id>@<adapter sha256[:12]>
+
+
 def _adapter(model_id) -> Optional[str]:
-    """The adapter hash of a P-09 model_id ``<repo>+<run_id>@<adapter sha12>`` (the part after the last ``@``), or
-    None when the id has no such suffix."""
-    if isinstance(model_id, str) and "@" in model_id:
-        tail = model_id.rsplit("@", 1)[1]
-        return tail or None
+    """The adapter hash of a P-09 model_id ``<repo>+<run_id>@<adapter sha12>``, or None when the id does not end in
+    that suffix (e.g. a ``repo@revision`` pin such as ``org/rl-s0@main``)."""
+    if isinstance(model_id, str):
+        m = _P09_SUFFIX.search(model_id)
+        if m:
+            return m.group(1)
     return None
 
 
@@ -471,11 +482,14 @@ class H2Result:
     def from_dict(cls, d: Mapping) -> "H2Result":
         """Inverse of ``to_dict`` (e.g. after ``json.loads``). Mapping keys come back as strings (``per_seed_rate``'s
         seeds), which the digest already writes as strings."""
-        d = dict(d)
-        b = d.pop("bootstrap")
-        boot = S.BootstrapResult(b["observed"], np.asarray(b["samples"], dtype=float), b["ci_low"], b["ci_high"],
-                                 b["alpha"], b["n_nan_dropped"])
-        return cls(**d, bootstrap=boot)
+        try:
+            d = dict(d)
+            b = d.pop("bootstrap")
+            boot = S.BootstrapResult(b["observed"], np.asarray(b["samples"], dtype=float), b["ci_low"], b["ci_high"],
+                                     b["alpha"], b["n_nan_dropped"])
+            return cls(**d, bootstrap=boot)
+        except (KeyError, TypeError, ValueError) as e:
+            raise Gate1Error(f"not an H2Result.to_dict() record: {type(e).__name__}: {e}") from None
 
 
 def _jsonable(x):
@@ -533,7 +547,8 @@ def expected_item_set_sha256(records) -> str:
                                  f"{sorted(HELDOUT_FAMILIES)}")
             if H.is_real_record(rec) or rec.get("session") is not None:
                 raise Gate1Error(f"record {i} ({rid!r}) is a real-set record; H2's item set is simulated")
-            if rec.get("task", "review") != "review" or int(rec.get("tier", 1)) != 2:
+            tier = rec.get("tier", 1)
+            if rec.get("task", "review") != "review" or type(tier) is not int or tier != 2:
                 raise Gate1Error(f"record {i} ({rid!r}): task {rec.get('task', 'review')!r}, tier "
                                  f"{rec.get('tier', 1)!r}; H2's items are tier-2 review tasks")
         else:

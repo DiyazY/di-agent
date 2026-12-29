@@ -401,11 +401,17 @@ class TestRefusals(unittest.TestCase):
     def test_one_adapter_for_two_seeds(self):
         rows = [dict(r, model_id=f"qwen+run{r['seed']}@deadbeef0000") for r in RL_ROWS]
         self.refused("adapter 'deadbeef0000' (model_id suffix after '@') is scored under seeds 0 and 1", rl=rows)
-        ok = [dict(r, model_id=f"qwen+run{r['seed']}@adapter{r['seed']}") for r in RL_ROWS]
+        ok = [dict(r, model_id=f"qwen+run{r['seed']}@{r['seed']:012x}") for r in RL_ROWS]
         self.assertEqual(h2(rl=ok).seeds_rl, SEEDS)
-        d = [dict(r, model_id=f"qwen+d{r['seed']}@adapter{r['seed']}") for r in D_ROWS]
-        self.refused("adapter(s) ['adapter0', 'adapter1', 'adapter2', 'adapter3', 'adapter4'] appear in both arms",
-                     rl=ok, d=d)
+        d = [dict(r, model_id=f"qwen+d{r['seed']}@{r['seed']:012x}") for r in D_ROWS]
+        self.refused("adapter(s) ['000000000000', '000000000001', '000000000002', '000000000003', '000000000004'] "
+                     "appear in both arms", rl=ok, d=d)
+        # a repo@revision pin is not P-09's suffix: distinct checkpoints with one revision name pass
+        rl_pin = [dict(r, model_id=f"org/rl-s{r['seed']}@main") for r in RL_ROWS]
+        d_pin = [dict(r, model_id=f"org/d-s{r['seed']}@main") for r in D_ROWS]
+        self.assertEqual(h2(rl=rl_pin, d=d_pin).seeds_rl, SEEDS)
+        self.assertIsNone(G._adapter("qwen+run0@DEADBEEF0000"))
+        self.assertIsNone(G._adapter("qwen@deadbeef0000"))
 
     def test_heldout_sha256_required(self):
         self.refused("heldout_sha256 must be a lowercase hex sha256", heldout_sha256="abc")
@@ -545,10 +551,13 @@ class TestGate1Refusals(unittest.TestCase):
         self.assertTrue(sub.confirmatory)  # a uniform subset passes every row guard
         self.assertEqual(sub.n_items, 40)
         self.refused("item set (40 items", h2r=sub)
-        # the --hidden-exact-p 0 set: same families, other scenarios, labelled with the primary file's digest
-        sens_rows = [dict(r, scenario=r["scenario"] + "s", item_id=r["item_id"].replace("/c", "s/c"))
-                     for r in RL_ROWS], [dict(r, scenario=r["scenario"] + "s", item_id=r["item_id"].replace("/c", "s/c"))
-                                         for r in D_ROWS]
+        # the --hidden-exact-p 0 set: the same scenario keys, overlapping item ids, but some scenarios with other
+        # candidates (here scenario *-1's), labelled with the primary file's digest
+        def sens(r):
+            return dict(r, item_id=r["item_id"].replace("/c", "/k")) if r["scenario"].endswith("-1") else r
+        sens_rows = [sens(r) for r in RL_ROWS], [sens(r) for r in D_ROWS]
+        self.assertEqual({r["scenario"] for r in sens_rows[0]}, {r["scenario"] for r in RL_ROWS})
+        self.assertTrue({r["item_id"] for r in sens_rows[0]} & set(ITEMS))
         sens = h2(rl=sens_rows[0], d=sens_rows[1], heldout_sha256=SHA, n_resamples=S.N_RESAMPLES)
         self.assertTrue(sens.confirmatory)
         self.refused("is not the frozen held-out review item set", h2r=sens)
@@ -574,6 +583,11 @@ class TestGate1Refusals(unittest.TestCase):
         self.assertEqual(g["p_adjusted"], out.p_adjusted)
         d["p_value"] = 0.0001
         self.refused("p_value = 0.0001 does not follow", h2r=G.H2Result.from_dict(d))
+        for broken in ({k: v for k, v in d.items() if k != "bootstrap"}, {**d, "extra": 1},
+                       {**d, "bootstrap": {"observed": 0.1}}):
+            with self.assertRaises(G.Gate1Error) as cm:
+                G.H2Result.from_dict(broken)
+            self.assertIn("not an H2Result.to_dict() record", str(cm.exception))
 
     def test_stored_numbers_are_recomputed(self):
         for f, v in (("p_value", 0.0001), ("p_greater", 0.00005), ("ci_low", 0.5), ("ci_high", 0.9)):
@@ -616,6 +630,8 @@ class TestGate1Refusals(unittest.TestCase):
         bad("is a real-set record", [dict(recs[0], source="real")] + recs[1:])
         bad("H2's items are tier-2 review tasks", [dict(recs[0], task="explain")] + recs[1:])
         bad("H2's items are tier-2 review tasks", [dict(recs[0], tier=1)] + recs[1:])
+        for t in (None, "x", "2", True, 2.0):
+            bad("H2's items are tier-2 review tasks", [dict(recs[0], tier=t)] + recs[1:])
         bad("is not a tier-2 review id", ["saturation-0/explain/t1"])
         bad("is not a tier-2 review id", ["saturation-0/c1"])
         bad("duplicate review ids", ITEMS + ITEMS[:1])
