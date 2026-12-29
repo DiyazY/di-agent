@@ -571,6 +571,21 @@ class TestPairs(DpoFixture):
         self.assertEqual(pairs[0].chosen.messages[:-1], pairs[0].rejected.messages[:-1])  # one prompt
         self.assertEqual(pairs[0].chosen.template_kwargs, {"enable_thinking": False})
 
+    def test_tier2_build_records_the_pinned_gate(self):  # P-09b: the scorer reads data.gate_pinned for dpo too
+        run, _ = self.tier2_run()
+        h = self.adapter(run)
+        task = t2_review(R[0])
+        pairs, rep = D.build(self.dcfg(run, [s2(task, 0, True, "correct", h), s2(task, 1, True, "wrong", h, "reject")],
+                                       tier=2))
+        self.assertEqual(rep["pairs"], 1)
+        self.assertIs(rep["gate_pinned"], True)
+        self.assertIs(rep["sampling"]["gate_pinned"], True)
+        # tier 1 has no gate: no gate_pinned at the top of the report (the sampling record's is null)
+        run1, _ = self.fake_sft_run()
+        _, rep1 = D.build(self.dcfg(run1, tier1_rows(self.adapter(run1))))
+        self.assertNotIn("gate_pinned", rep1)
+        self.assertIsNone(rep1["sampling"]["gate_pinned"])
+
     def test_val_paths_refused_before_model_work(self):
         run, _ = self.fake_sft_run()
         val = write_jsonl(self.root / "split/tier1/val.jsonl", RECORDS)

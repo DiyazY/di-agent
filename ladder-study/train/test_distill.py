@@ -129,8 +129,10 @@ class TestRejection(DistillFixture):
         self.assertEqual(sorted(c.item_id for c in convs),
                          sorted([R[0]["id"] + "#action", R[1]["id"] + "#action", R[2]["id"] + "#orientation"]))
         _, rep, _ = D.build(self.dcfg(variant="reasoning"))
+        # the tier-1 reasoning arm records the rule that built its target (P-09b); the answer arm records none
         self.assertEqual(rep, {"traces": 7, "other_variant": 4, "gate_failed": 0, "wrong": 1, "unreadable": 0,
-                               "kept": 2})
+                               "kept": 2, "tier1_reasoning_target": "letter"})
+        self.assertEqual(D.TIER1_REASONING_TARGET, "letter")
 
     def test_tier2_gate_failed_and_wrong_dropped(self):
         tasks = [t2_review(r) for r in R[:3]]
@@ -244,7 +246,8 @@ class TestVariants(DistillFixture):
     def test_tier2_prompt_and_turns(self):
         task = t2_review(R[0])
         for variant in ("answer", "reasoning"):
-            (c,), _, _ = D.build(self.dcfg([tr2(task, True, True, variant=variant)], variant=variant, tier=2))
+            (c,), rep, _ = D.build(self.dcfg([tr2(task, True, True, variant=variant)], variant=variant, tier=2))
+            self.assertNotIn("tier1_reasoning_target", rep)  # the marker names the tier-1 rule only
             self.assertEqual(c.messages[0], {"role": "system", "content": P.REASON_SYSTEM + P.REVIEW_CITE_ADDENDUM})
             self.assertEqual(c.messages[1], {"role": "user", "content": task["rendering"]})
             self.assertEqual(c.tools, tuple(TOOLS))
@@ -297,6 +300,14 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
         self.assertEqual(c.messages[-1]["content"], "B")
         with self.assertRaises(D.TraceError):  # a direct call on an unreadable completion
             D.tier1_conversation(tr1(R[0], "action", "no idea", False, variant="reasoning"), R[0], "reasoning")
+
+    def test_reasoning_target_is_parse_letters_not_the_first_word(self):
+        # P-09b (L-d): a completion opening with the article "a" -- the first-word reader (strict_letter) would read
+        # A; the reasoning arm's target is the letter parse_letter reads, B (the gold here)
+        rows = [tr1(R[1], "action", "a causal effect is unlikely; the answer is **B**", True, variant="reasoning")]
+        (c,), rep, _ = D.build(self.dcfg(rows, variant="reasoning"))
+        self.assertEqual(c.messages[-1]["content"], "B")
+        self.assertEqual(rep["kept"], 1)
 
     def test_strict_letter_is_the_decider_rule(self):
         for text, want in (("A", "A"), ("b", "B"), ("C)", "C"), ("B.", "B"), (" A\n", None), ("\nA", None), ("(B)", None),
