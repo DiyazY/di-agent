@@ -518,6 +518,35 @@ def check_snapshots(snapshots: str, tasks: list[dict], before: dict) -> None:
                       f"{now['snapshots_sha256']}); the episodes and the gate must read the bytes recorded")
 
 
+def tier2_setup(tasks: list[dict], snapshots: str, labelgen: str, explain_prompt: Optional[str],
+                allow_unpinned_gate: bool):
+    """The tier-2 inputs besides the tasks, checked before any model work: (explain prompt text or None, the
+    labelgen realpath, its ``labelgen_info``, gate_pinned, the episode prompts, the registries they use)."""
+    check_input_path(snapshots, "the snapshots directory", is_dir=True)
+    explain = None
+    if explain_prompt:
+        check_input_path(explain_prompt, "the explain prompt")
+        explain = Path(explain_prompt).read_text(encoding="utf-8")
+    labelgen = os.path.realpath(labelgen)
+    lg = RO.labelgen_info(labelgen)
+    gate_pinned = RO.require_pinned(lg, allow_unpinned_gate)  # before any model work
+    prompts = [RO.tier2_prompt(r, explain, labelgen, snapshots) for r in tasks]
+    registries = sorted({p.registry for p in prompts})
+    return explain, labelgen, lg, gate_pinned, prompts, registries
+
+
+def tier2_predictions(policy, tokenizer, prompts, labelgen: str, model_id: str, technique: str,
+                      seed: int = SEED) -> list[dict]:
+    """One greedy episode per prompt (``rollout.run_tier2``), as harness predictions."""
+    preds = []
+    for p in prompts:
+        ep = RO.run_tier2(policy, tokenizer, p, labelgen, seed)
+        pred = ep.prediction(model_id, seed)
+        pred.update(technique=technique, budget_exhausted=ep.budget_exhausted, episode_error=ep.error)
+        preds.append(pred)
+    return preds
+
+
 def index_name(tier: int, student: str) -> str:
     return f"prompting-tier{tier}-{student}.json"
 
@@ -666,16 +695,8 @@ def _run_tier2(tasks_path, snapshots, labelgen, explain_prompt, out_dir, student
     if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
         raise Refused(f"max_new_tokens must be an integer >= 1, got {max_new_tokens!r}")
     tasks, tasks_sha = load_file(tasks_path, "val", 2)
-    check_input_path(snapshots, "the snapshots directory", is_dir=True)
-    explain = None
-    if explain_prompt:
-        check_input_path(explain_prompt, "the explain prompt")
-        explain = Path(explain_prompt).read_text(encoding="utf-8")
-    labelgen = os.path.realpath(labelgen)
-    lg = RO.labelgen_info(labelgen)
-    gate_pinned = RO.require_pinned(lg, allow_unpinned_gate)  # before any model work
-    prompts = [RO.tier2_prompt(r, explain, labelgen, snapshots) for r in tasks]
-    registries = sorted({p.registry for p in prompts})
+    explain, labelgen, lg, gate_pinned, prompts, registries = tier2_setup(tasks, snapshots, labelgen, explain_prompt,
+                                                                           allow_unpinned_gate)
     read_hashes = {str(Path(tasks_path).resolve()): tasks_sha}
     out = Path(out_dir)
     run_id = run_id_for(TIER2_TECHNIQUE, 2, student)
@@ -687,12 +708,7 @@ def _run_tier2(tasks_path, snapshots, labelgen, explain_prompt, out_dir, student
     snaps = gold.snapshots_digest(snapshots, [t["snapshot_id"] for t in tasks])  # before the first episode
     policy = GreedyPolicy(model, tokenizer, max_new_tokens)
     started, t0 = _now(), time.perf_counter()
-    preds = []
-    for p in prompts:
-        ep = RO.run_tier2(policy, tokenizer, p, labelgen, SEED)
-        pred = ep.prediction(ident["model_id"], SEED)
-        pred.update(technique=TIER2_TECHNIQUE, budget_exhausted=ep.budget_exhausted, episode_error=ep.error)
-        preds.append(pred)
+    preds = tier2_predictions(policy, tokenizer, prompts, labelgen, ident["model_id"], TIER2_TECHNIQUE)
     seconds = time.perf_counter() - t0
     RO.verify_labelgen(lg, registries)  # the gate and tools used are the ones recorded, or the run fails
     check_snapshots(snapshots, tasks, snaps)
@@ -727,14 +743,14 @@ def _run_tier2(tasks_path, snapshots, labelgen, explain_prompt, out_dir, student
 
 
 def _plan(out, run_id, tech, tier, ident, cfg, preds, datasets, read_hashes, started, seconds, resolved, prompt_text,
-          extra, repo_dir, after_scoring) -> dict:
+          extra, repo_dir, after_scoring, seed: int = SEED) -> dict:
     pbytes = predictions_bytes(preds)
     rd = out / run_id
     pf, sf = rd / "predictions.jsonl", rd / "summary.json"
     cfg = {**cfg, "predictions_sha256": hashlib.sha256(pbytes).hexdigest(),
            "harness_command": ["python", "ladder-study/eval/harness.py", *harness_argv(datasets, pf, sf, extra)]}
     m = T.create_manifest(
-        run_id=run_id, repo_dir=repo_dir, dataset_paths=datasets, config=cfg, seed=SEED, technique=tech,
+        run_id=run_id, repo_dir=repo_dir, dataset_paths=datasets, config=cfg, seed=seed, technique=tech,
         tier=tier, model_id=ident["model_id"], student_checkpoint_id=ident["checkpoint_id"],
         student_checkpoint_revision=ident["revision"],
         wall_time_seconds=seconds, gpu_hours=seconds / 3600 if resolved == "cuda" else 0.0, started_at=started,
