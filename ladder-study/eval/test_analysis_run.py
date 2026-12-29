@@ -1466,6 +1466,10 @@ class TestGuards(StudyCase):
         self.st.write_manifest(audit_plan=plan)
         self.refused("config.audit must be {draw_seed, model_seed, rubric_sha256}")
 
+    def test_audit_plan_rubric_is_a_sha256(self):
+        self.st.write_manifest(audit_plan=dict(AUDIT_PLAN, rubric_sha256="approved"))
+        self.refused("config.audit must be {draw_seed, model_seed, rubric_sha256}")
+
     def test_canonical_seed_key(self):
         self.st.write_selected(edit=lambda s: s["t1-gbt"].update(runs={"00": s["t1-gbt"]["runs"]["0"]}))
         self.st.write_manifest()
