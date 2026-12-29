@@ -572,10 +572,8 @@ def load_val_run(run_dir: str, cid: str, c: dict, sel: dict, seed: int) -> dict:
     if m["status"] != "finished" or m["analysis_run"]:
         raise Refused(f"validation run: {where}: status {m['status']!r}, analysis_run {m['analysis_run']!r}; the "
                       "selection evidence is a finished validation run")
-    bad = [row["path"] for row in m["datasets"] if T.is_heldout_path(row["path"])]
-    if bad:
-        raise Refused(f"validation run: {where}: its datasets include held-out paths {bad}; selection is on "
-                      "validation only")
+    # a held-out dataset path is refused by track.validate_heldout above (not an analysis run) and by the
+    # analysis_run check: selection is on validation only
     for f, w in (("tier", c["tier"]), ("technique", sel["technique"]), ("seed", seed)):
         if str(m[f]) != str(w) or (f == "seed" and m[f] != w):
             raise Refused(f"validation run: {where}: manifest {f} {m[f]!r}, the configuration says {w!r}")

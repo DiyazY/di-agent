@@ -898,7 +898,8 @@ class TestGuards(StudyCase):
     def test_h4_rule_value(self):
         self.st.spec["h4_rule"] = "bonferroni"
         self.st.save_spec()
-        self.refused("h4_rule must be one of")
+        self.refused("inputs: h4_rule must be one of")
+        self.assertEqual(list(self.st.mdir.glob(AR.LEDGER_GLOB)), [])  # refused before any held-out read
 
     def test_h4_include_classical_required(self):
         del self.st.spec["h4_include_classical"]
