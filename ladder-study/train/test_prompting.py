@@ -813,5 +813,121 @@ class TestTier2Refusals(Tier2Split):
                                                      tokenizer=Untouchable()), text)
 
 
+# --- held-out mode (P-07b) -------------------------------------------------------------
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestHeldoutMode(Split):
+    """prompting.run_heldout: a Task 1.2 validation run's configuration on a held-out file, for the analysis run."""
+
+    def setUp(self):
+        super().setUp()
+        import test_classical as TC  # analysis_fixture, check_with_analysis_run (torch-free helpers)
+        self.TC = TC
+        self.heldout_recs = [dict(r) for r in self.val_recs]  # not the train file: a shot among held-out items is refused
+        self.test = write_jsonl(self.root / "heldout" / "test" / "tier1" / "test.jsonl", self.heldout_recs)
+        with mock.patch.object(PR.T, "_git_info", return_value=TC.FAKE_GIT):
+            self.run1(variants=("zeroshot", "4shot"), model=self.named()[0], tokenizer=self.named()[1])
+        self.zs = str(self.root / "out" / PR.run_id_for("prompting-zeroshot", 1, PR.DEFAULT_STUDENT))
+        self.fs = str(self.root / "out" / PR.run_id_for("prompting-4shot", 1, PR.DEFAULT_STUDENT))
+        self.analysis = TC.analysis_fixture(self.root, {"t1-zeroshot": [self.zs], "t1-4shot": [self.fs]}, [self.test])
+
+    def named(self, name="tiny-test"):
+        model, tok = self.model()
+        model.config._name_or_path = name
+        return model, tok
+
+    def heldout(self, run=None, analysis=None, path=None, split="test_sim", out="held", **kw):
+        if "model" not in kw:
+            kw["model"], kw["tokenizer"] = self.named()
+        with mock.patch.object(PR.T, "_git_info", return_value=self.TC.FAKE_GIT):
+            return PR.run_heldout(run or self.zs, analysis or self.analysis, path or self.test, split,
+                                  str(self.root / out), **kw)
+
+    def test_zeroshot_and_4shot_meet_the_analysis_runs_contract(self):
+        scored = [r for r in self.heldout_recs if not r["tier0"]["settled"]]
+        for run, tech, out in ((self.zs, "prompting-zeroshot", "h1"), (self.fs, "prompting-4shot", "h2")):
+            res = self.heldout(run=run, out=out)
+            preds = read_lines(res["predictions"])
+            self.assertEqual([p["item_id"] for p in preds], [r["id"] for r in scored])
+            self.assertEqual({(p["technique"], p["model_id"]) for p in preds}, {(tech, "injected:tiny-test")})
+            cfg = self.TC.check_with_analysis_run(self, res["manifest"], res["predictions"], run, self.test, 1, "llm")
+            self.assertIs(cfg["confirmatory"], False)  # an injected model is never confirmatory
+            self.assertIn("not the runner-loaded pinned default student", cfg["not_confirmatory_because"][0])
+            self.assertEqual(cfg["reading"], PR.READING)
+
+    def test_same_predictions_as_the_validation_path(self):
+        # the held-out path decides exactly as run_tier1 does: score the held-out records through run_tier1's code
+        res = self.heldout()
+        model, tok = self.named()
+        be = T1.LogprobsBackend("injected:tiny-test", post=PR.LocalModel(model, tok).post, keep_alive=None,
+                                top_logprobs=PR.TOP_LOGPROBS)
+        scored = [r for r in self.heldout_recs if not r["tier0"]["settled"]]
+        want = [PR.tier1_prediction(r, "injected:tiny-test", "prompting-zeroshot", be.decide(r)) for r in scored]
+        self.assertEqual(read_lines(res["predictions"]), json.loads(json.dumps(want)))
+
+    def test_not_a_prompting_run(self):
+        vm = json.loads((Path(self.zs) / "manifest.json").read_text())
+        vm["config"]["task"] = "1.1"
+        (Path(self.zs) / "manifest.json").write_text(json.dumps(vm))
+        a = self.TC.analysis_fixture(self.root, {"t1-zeroshot": [self.zs]}, [self.test], name="a2")
+        self.assertRefused(lambda: self.heldout(analysis=a), "is not a train/prompting.py (Task 1.2) run")
+
+    def test_chat_template_must_be_the_validation_runs(self):
+        model, tok = self.named()
+        tok.chat_template = tok.chat_template + " "
+        self.assertRefused(lambda: self.heldout(model=model, tokenizer=tok), "configuration: ['chat_template']")
+
+    def test_identity_must_be_the_validation_runs(self):
+        model, tok = self.named("another-model")
+        self.assertRefused(lambda: self.heldout(model=model, tokenizer=tok),
+                           "configuration: identity ['model_id', 'student_checkpoint_id']")
+
+    def test_prompt_must_hash_to_the_validation_runs(self):
+        vm = json.loads((Path(self.zs) / "manifest.json").read_text())
+        vm["prompt_sha256"] = "0" * 64
+        (Path(self.zs) / "manifest.json").write_text(json.dumps(vm))
+        a = self.TC.analysis_fixture(self.root, {"t1-zeroshot": [self.zs]}, [self.test], name="a3")
+        self.assertRefused(lambda: self.heldout(analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "hashes differently from the validation run's prompt_sha256")
+
+    def test_4shot_shots_must_be_the_validation_runs(self):
+        vm = json.loads((Path(self.fs) / "manifest.json").read_text())
+        vm["config"]["shots"]["ids"] = list(reversed(vm["config"]["shots"]["ids"]))
+        (Path(self.fs) / "manifest.json").write_text(json.dumps(vm))
+        a = self.TC.analysis_fixture(self.root, {"t1-4shot": [self.fs]}, [self.test], name="a4")
+        self.assertRefused(lambda: self.heldout(run=self.fs, analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "the 4 shots are not the validation run's")
+
+    def test_4shot_shot_among_the_heldout_items_refused(self):
+        p = write_jsonl(self.root / "heldout3" / "test" / "tier1" / "test.jsonl", self.train_recs)
+        a = self.TC.analysis_fixture(self.root, {"t1-4shot": [self.fs]}, [p], name="a6")
+        self.assertRefused(lambda: self.heldout(run=self.fs, path=p, analysis=a, model=Untouchable(),
+                                                tokenizer=Untouchable()), "shots come from train only", PR.ShotFromVal)
+
+    def test_records_need_the_rendering(self):
+        recs = [dict(r) for r in self.heldout_recs]
+        recs[0] = {k: v for k, v in recs[0].items() if k != "rendering"}
+        recs[0]["tier0"] = {"settled": False}
+        p = write_jsonl(self.root / "heldout2" / "test" / "tier1" / "test.jsonl", recs)
+        a = self.TC.analysis_fixture(self.root, {"t1-zeroshot": [self.zs]}, [p], name="a5")
+        self.assertRefused(lambda: self.heldout(path=p, analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "has no text-v2 rendering")
+
+    def test_tier2_arguments_on_a_tier1_run(self):
+        self.assertRefused(lambda: self.heldout(labelgen="x", model=Untouchable(), tokenizer=Untouchable()),
+                           "are tier-2 arguments")
+
+    def test_cli(self):
+        model, tok = self.named()
+        argv = ["--validation-run", self.zs, "--analysis-manifest", self.analysis, "--heldout", self.test,
+                "--heldout-split", "test_sim", "--out", str(self.root / "cli")]
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(PR.T, "_git_info",
+                                                                          return_value=self.TC.FAKE_GIT):
+            self.assertEqual(PR.main(argv, model=model, tokenizer=tok), 0)
+        for extra in (["--tier", "1"], ["--variants", "zeroshot"], ["--student", "student_0_6b"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                PR.main(argv + extra, model=model, tokenizer=tok)
+
+
 if __name__ == "__main__":
     unittest.main()
