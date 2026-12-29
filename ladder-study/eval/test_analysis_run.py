@@ -1326,6 +1326,11 @@ class TestGuards(StudyCase):
         self.st.save_spec()
         self.refused("are not this analysis run's")
 
+    def test_classical_run_without_confirmatory_is_not_confirmatory(self):  # round 2, item 6
+        forge_run(self.st, "t1-gbt", 0, lambda m: m["config"].pop("confirmatory"))
+        rec = self.st.score()
+        self.assertIn("seed 0 validation run confirmatory None", rec["configs"]["t1-gbt"]["not_confirmatory"])
+
     def test_latency_file_needs_its_confirmatory_flag(self):
         lat = self.st.root / "lat.json"
         lat.write_text(json.dumps({"task": "2.2", "ratios": {"rpi4": 200.0, "jetson_8gb": 300.0}}))
