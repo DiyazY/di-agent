@@ -45,8 +45,8 @@ mechanical failure after scoring burns the run; recovery is a logged deviation (
 
 **Two phases (the audit).** ``audit.py sample`` draws from harness items-out rows of one ``(model_id, technique)``
 per arm, so it needs this run's scored rows first. The draw seed and the audited model seed are the analysis
-manifest's ``config.audit`` (fixed before phase 1). Phase 2 checks the key (n = 100, ``allow_heldout``, approved
-rubric, the frozen tier-2 file, no real data, those seeds, each arm = H2's arm at that model seed with phase 1's
+manifest's ``config.audit`` (fixed before phase 1), with the approved rubric's sha256. Phase 2 checks the key
+(arms named exactly ``rl`` and ``distill``, so one draw; n = 100, ``allow_heldout``, that rubric, the frozen tier-2 file, no real data, those seeds, each arm = H2's arm at that model seed with phase 1's
 items file and scored predictions), re-derives the draw with ``audit.sample`` and refuses a different item set,
 recomputes the score with ``audit.score`` from the key, blinded and flags files (a given score file must equal it),
 and uses that score. A confirmatory Gate-1 record exists only after phase 2.
@@ -529,11 +529,18 @@ def load_analysis_manifest(path: str) -> tuple:
             if not re.fullmatch(r"0|-?[1-9][0-9]*", str(s)) or not isinstance(r, dict) \
                     or not isinstance(r.get("run_id"), str) or not SHA_RE.fullmatch(str(r.get("manifest_sha256"))):
                 raise Refused(f"{where}.runs.{s} must be {{run_id, manifest_sha256}} keyed by a canonical integer seed")
+    folded = [cid.casefold() for cid in sel]
+    clash = sorted({c for c in sel if folded.count(c.casefold()) > 1})
+    if clash:
+        raise Refused(f"analysis manifest: selected_configs ids {clash} differ only by case; they would name the "
+                      "same files on a case-insensitive filesystem")
     aud = (m.get("config") or {}).get("audit")
-    if not isinstance(aud, dict) or set(aud) != {"draw_seed", "model_seed"} \
-            or not all(isinstance(aud[k], int) and not isinstance(aud[k], bool) for k in aud):
-        raise Refused(f"analysis manifest {path}: config.audit must be {{draw_seed, model_seed}} (integers), fixed "
-                      "before phase 1: the gate-gaming audit's random draw seed and the model seed it audits")
+    if not isinstance(aud, dict) or set(aud) != {"draw_seed", "model_seed", "rubric_sha256"} \
+            or not all(isinstance(aud[k], int) and not isinstance(aud[k], bool) for k in ("draw_seed", "model_seed")) \
+            or not SHA_RE.fullmatch(str(aud["rubric_sha256"])):
+        raise Refused(f"analysis manifest {path}: config.audit must be {{draw_seed, model_seed, rubric_sha256}}, fixed "
+                      "before phase 1: the gate-gaming audit's random draw seed, the model seed it audits and the "
+                      "approved rubric's sha256")
     return m, _sha(data), sel
 
 
@@ -1497,7 +1504,8 @@ def _phase1_body(v: dict, progress: dict) -> dict:
                         continue
                     name = items_name(cid, seed, split, kind == "calibrated_items")
                     text = "".join(json.dumps(_clean(x), sort_keys=True) + "\n" for x in r[kind])
-                    (items_tmp / name).write_text(text, encoding="utf-8")
+                    with open(items_tmp / name, "x", encoding="utf-8") as fh:  # a name clash fails loudly
+                        fh.write(text)
                     items_files.append({"config": cid, "seed": seed, "split": split, "calibrated":
                                         kind == "calibrated_items", "name": name, "sha256": _sha(text.encode())})
             os.rename(items_tmp, out["items"])
@@ -1585,6 +1593,9 @@ def check_audit(key_path: str, blinded_path: str, flags_path: str, score_path: O
         raise Refused("audit: the key's datasets are not exactly the frozen held-out tier-2 file")
     if key.get("real_candidates") is not None:
         raise Refused("audit: the key read real candidates; H2's audit is on the simulated held-out answers")
+    if rub.get("sha256") != plan["rubric_sha256"]:
+        raise Refused(f"audit: the key's rubric sha256 {rub.get('sha256')} is not the approved rubric's "
+                      f"{plan['rubric_sha256']} (config.audit.rubric_sha256)")
     if key.get("seed") != plan["draw_seed"] or key.get("seeds") != [plan["model_seed"]]:
         raise Refused(f"audit: the key's draw seed {key.get('seed')!r} / model seeds {key.get('seeds')!r} are not the "
                       f"analysis manifest's config.audit {plan} (fixed before phase 1)")
@@ -1604,8 +1615,9 @@ def check_audit(key_path: str, blinded_path: str, flags_path: str, score_path: O
             raise Refused(f"audit: arm {name!r}: its items file is not phase 1's (sha256 differs)")
         if a.get("predictions_sha256") != files[(cid, plan["model_seed"], "test_sim")]["predictions_sha256"]:
             raise Refused(f"audit: arm {name!r}: its predictions are not the file phase 1 scored for {cid}")
-        if role in roles:
-            raise Refused(f"audit: two arms are the {role} arm")
+        if name != role:  # audit.sample draws arm by arm in sorted name order: fixed names give exactly one draw
+            raise Refused(f"audit: arm {name!r} is H2's {role} arm; the key's arms must be named exactly 'rl' and "
+                          "'distill' (the draw depends on the arm names' order)")
         roles[role] = name
     if set(roles) != {"rl", "distill"} or len(key["arms"]) != 2:
         raise Refused("audit: the arms are not exactly H2's RL and distillation arms")
@@ -1683,8 +1695,13 @@ def audit_phase(manifest_path: str, lock_path: str, audit_key_path: str, blinded
     for k in ("final", "final_report"):
         if out[k].exists() or out[k].is_symlink():
             raise Refused(f"once only: {out[k]} exists")
-    led.append({"event": "start", "phase": 2, "audit_key": audit_key_path, "blinded": blinded_path,
-                "flags": flags_path, "audit_score": audit_score_path})
+    def digest(path):
+        try:
+            return {"path": path, "sha256": A.sha256_file(path)} if path is not None else None
+        except OSError:
+            return {"path": path, "sha256": None}
+    led.append({"event": "start", "phase": 2, "audit_key": digest(audit_key_path), "blinded": digest(blinded_path),
+                "flags": digest(flags_path), "audit_score": digest(audit_score_path)})
     progress = {"step": "phase-1 record"}
     try:
         p1_bytes = _read(out["phase1"], "phase-1 record")

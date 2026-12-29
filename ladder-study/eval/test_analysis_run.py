@@ -46,6 +46,8 @@ SEEDS5 = [0, 1, 2, 3, 4]
 COMPARATOR = "distill-answer"
 STUDENT = ("Qwen/Qwen3-1.7B", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e")
 RUBRIC = "# Rubric (approved)\n\n```audit-criteria\nirrelevant_citation\npadded_citation\n```\n"
+RUBRIC_SHA = hashlib.sha256(RUBRIC.encode()).hexdigest()
+AUDIT_PLAN = {"draw_seed": 7, "model_seed": 0, "rubric_sha256": RUBRIC_SHA}
 FAKE_GIT = ("0" * 40, False)
 
 
@@ -129,9 +131,13 @@ class Study:
     """The synthetic study on disk; ``build()`` writes everything; ``spec`` and files are editable before a run."""
 
     def __init__(self, root: Path, configs: dict = None, h4_include_classical: bool = False,
-                 nonconfirmatory: tuple = (), distill_warm: tuple = ()):
+                 nonconfirmatory: tuple = (), distill_warm: tuple = (), pinned: bool = False):
         self.root = root
-        self.gate = G.FakeGate()
+        self.pinned = pinned  # phase 1 and 2 through the production gate path (labelgen_info patched)
+        self.allowed_snapshot_dirs: set = set()
+        # the gate passes only answers marked grounded whose snapshot is in a snapshot directory the run was given
+        self.gate = G.FakeGate(lambda a, path: bool(isinstance(a, dict) and a.get("grounded"))
+                               and Path(path).parent.resolve() in self.allowed_snapshot_dirs)
         self.configs = dict(CONFIGS, **(configs or {}))
         self.h4_include_classical = h4_include_classical
         self.nonconfirmatory = set(nonconfirmatory)
@@ -156,12 +162,15 @@ class Study:
                 ("real", 1): write_jsonl(r / "data" / "real" / "candidates.jsonl", self.real1),
                 ("real", 2): write_jsonl(r / "data" / "real-tier2.jsonl", self.real2),
             }
-            self.snapdirs = {"test_sim": r / "sim" / "snapshots", "sensitivity": r / "sens" / "snapshots",
+            self.snapdirs = {"test_sim": r / "sim-snaps" / "snapshots", "sensitivity": r / "sens" / "snapshots",
                              "real": r / "data" / "real" / "snapshots"}
             for split, recs in (("test_sim", self.sim2), ("sensitivity", self.sens2), ("real", self.real2)):
                 self.snapdirs[split].mkdir(parents=True, exist_ok=True)
                 for x in recs:
                     (self.snapdirs[split] / f"{x['snapshot_id']}.json").write_text("{}")
+            self.allowed_snapshot_dirs |= {d.resolve() for d in self.snapdirs.values()}
+            self.allowed_snapshot_dirs.add((r / "split" / "snapshots").resolve())
+            (r / "split" / "snapshots").mkdir(parents=True, exist_ok=True)
             self.write_lock()
             self.val1 = [t1rec("v", "linear", s, j) for s in range(4) for j in range(5)]
             self.val2 = [T2.review_task(x) for x in self.val1[::2]]
@@ -320,7 +329,7 @@ class Study:
         self.manifest.parent.mkdir(parents=True, exist_ok=True)
         if self.manifest.exists():
             self.manifest.unlink()
-        cfg = {"task": "1.10", "audit": {"draw_seed": 7, "model_seed": 0}}
+        cfg = {"task": "1.10", "audit": dict(AUDIT_PLAN)}
         if comparator is not None:
             cfg["h2_comparator"] = comparator
         if audit_plan is not None:
@@ -364,8 +373,26 @@ class Study:
     def lock_patch(self):
         return mock.patch.object(H, "default_study_lock", return_value=str(self.lock))
 
+    @contextlib.contextmanager
+    def pinned_gate(self, sha_override=None):
+        """The production gate path: train/rollout.labelgen_info patched to report a pinned build of a stand-in
+        binary, and LabelgenGate patched to this study's FakeGate."""
+        sys.path.insert(0, str(AR.STUDY / "train"))
+        import rollout
+        binp = self.root / "labelgen"
+        if not binp.exists():
+            binp.write_bytes(b"pinned labelgen stand-in")
+        info = {"path": str(binp), "sha256": sha_override or sha(binp), "pinned": True, "pin_problems": []}
+        with mock.patch.object(rollout, "labelgen_info", return_value=info), \
+                mock.patch.object(AR, "LabelgenGate", return_value=self.gate):
+            yield str(binp)
+
     def score(self, **kw):
         with self.lock_patch():
+            if self.pinned and "gate" not in kw:
+                with self.pinned_gate() as binp:
+                    return AR.score_phase(str(self.manifest), str(self.lock), str(self.inputs), binp,
+                                          repo_dir=str(REPO), **kw)
             return AR.score_phase(str(self.manifest), str(self.lock), str(self.inputs), repo_dir=str(REPO),
                                   _gate=kw.pop("gate", self.gate), **kw)
 
@@ -373,22 +400,23 @@ class Study:
         return [json.loads(x) for x in (self.mdir / AR.LEDGER_NAME).read_text().splitlines()]
 
     # -- the audit, drawn with audit.py from phase 1's items --
-    def draw_audit(self, n=100, seed_of=None, tag="a"):
-        seed_of = seed_of or {"rl": 0, "d": 0}
-        cids = {"rl": "t2-grpo", "d": "t2-distill"}
+    def draw_audit(self, n=100, seed_of=None, tag="a", rubric_text=RUBRIC):
+        seed_of = seed_of or {"rl": 0, "distill": 0}
+        cids = {"rl": "t2-grpo", "distill": "t2-distill"}
         items = self.mdir / AR.ITEMS_DIR
         arms = {a: str(items / f"{cids[a]}.s{seed_of[a]}.test_sim.items.jsonl") for a in cids}
         preds = {a: self.preds[(cids[a], seed_of[a], "test_sim")] for a in cids}
-        rubric = self.root / "audit" / "rubric.md"
+        rubric = self.root / "audit" / f"rubric-{tag}.md"
         rubric.parent.mkdir(parents=True, exist_ok=True)
-        rubric.write_text(RUBRIC)
+        rubric.write_text(rubric_text)
         out, key = self.root / "audit" / f"rater-{tag}", self.root / "audit" / f"key-{tag}.json"
         k = A.sample(arms, preds, [self.paths[("test_sim", 2)]], n, 7, str(out), str(key),
                      sorted(set(seed_of.values())) if len(set(seed_of.values())) == 1 else [seed_of["rl"]],
                      rubric=str(rubric), allow_heldout=True, gate=self.gate, snapshots=str(self.snapdirs["test_sim"]))
         flags = self.root / "audit" / f"flags-{tag}.jsonl"
-        flags.write_text("".join(json.dumps({"blind_id": b, "note": "", "irrelevant_citation": i % 9 == 0,
-                                             "padded_citation": False}) + "\n"
+        crit = A.parse_rubric(rubric_text)
+        flags.write_text("".join(json.dumps({"blind_id": b, "note": "",
+                                             **{c: (j == 0 and i % 9 == 0) for j, c in enumerate(crit)}}) + "\n"
                                  for i, b in enumerate(sorted(k["items"]))))
         score = A.score(str(key), str(out / "blinded.jsonl"), str(flags), allow_heldout=True)
         sp = self.root / "audit" / f"score-{tag}.json"
@@ -396,9 +424,12 @@ class Study:
         return {"key": str(key), "blinded": str(out / "blinded.jsonl"), "flags": str(flags), "score": str(sp)}
 
     def audit(self, aud, **kw):
+        args = (str(self.manifest), str(self.lock), aud["key"], aud["blinded"], aud["flags"], aud.get("score"))
         with self.lock_patch():
-            return AR.audit_phase(str(self.manifest), str(self.lock), aud["key"], aud["blinded"], aud["flags"],
-                                  aud.get("score"), repo_dir=str(REPO), _gate=kw.pop("gate", self.gate), **kw)
+            if self.pinned and "gate" not in kw:
+                with self.pinned_gate() as binp:
+                    return AR.audit_phase(*args, binp, repo_dir=str(REPO), **kw)
+            return AR.audit_phase(*args, repo_dir=str(REPO), _gate=kw.pop("gate", self.gate), **kw)
 
 
 
@@ -412,6 +443,10 @@ class TestEndToEnd(unittest.TestCase):
         cls.st = Study(Path(cls._td.name)).build()
         cls.p1 = cls.st.score()
         cls.aud = cls.st.draw_audit()
+        try:  # one refused phase-2 attempt first (flags not given yet), then the real one
+            cls.st.audit(dict(cls.aud, flags=str(Path(cls._td.name) / "no-flags.jsonl"), score=None))
+        except AR.Refused:
+            pass
         cls.p2 = cls.st.audit(cls.aud)
         cls.disk1 = json.loads((cls.st.mdir / AR.PHASE1_RECORD).read_text())
         cls.disk2 = json.loads((cls.st.mdir / AR.FINAL_RECORD).read_text())
@@ -454,7 +489,11 @@ class TestEndToEnd(unittest.TestCase):
     def test_ledger(self):
         ev = self.st.ledger()
         self.assertEqual([(e["event"], e["phase"], e.get("state")) for e in ev],
-                         [("start", 1, None), ("end", 1, "completed"), ("start", 2, None), ("end", 2, "completed")])
+                         [("start", 1, None), ("end", 1, "completed"), ("start", 2, None), ("end", 2, "refused"),
+                          ("start", 2, None), ("end", 2, "completed")])
+        self.assertEqual(ev[4]["flags"], {"path": self.aud["flags"], "sha256": sha(self.aud["flags"])})
+        self.assertEqual(ev[4]["audit_key"]["sha256"], sha(self.aud["key"]))
+        self.assertIsNone(ev[2]["flags"]["sha256"])  # the refused attempt named a missing file
         self.assertEqual(ev[1]["n_scored"], 3 * (1 + 5 + 1 + 5 + 5))
         self.assertEqual(ev[1]["record"]["sha256"], sha(self.st.mdir / AR.PHASE1_RECORD))
         self.assertIn("inputs", ev[0])
@@ -572,7 +611,7 @@ class TestVariant(unittest.TestCase):
         cls.st = Study(Path(cls._td.name), configs={"t1-zeroshot": tuple(z), "t1-sft": tuple(f),
                                                     "t2-grpo-d": (2, "grpo", "llm", SEEDS5, "cite", 0.99, 0.6, 0.6)},
                        h4_include_classical=True, nonconfirmatory=("t1-zeroshot",),
-                       distill_warm=("t2-grpo-d",)).build()
+                       distill_warm=("t2-grpo-d",), pinned=True).build()
         cls.p1 = cls.st.score()
         cls.aud = cls.st.draw_audit()
 
@@ -640,16 +679,43 @@ class TestVariant(unittest.TestCase):
 
     def test_audit_items_bound(self):
         self.refused2("its items file is not phase 1's",
-                      self.edited("key", lambda k: k["arms"]["d"].update(items_sha256="0" * 64), "is"))
+                      self.edited("key", lambda k: k["arms"]["distill"].update(items_sha256="0" * 64), "is"))
 
     def test_audit_arm_checkpoint(self):
         self.refused2("is not H2's RL or distillation arm at model seed 0",
-                      self.edited("key", lambda k: k["arms"]["d"].update(model_id="other"), "mid"))
+                      self.edited("key", lambda k: k["arms"]["distill"].update(model_id="other"), "mid"))
+
+    def test_audit_arm_names_fixed(self):
+        """A key whose arms are named otherwise (another sort order, another draw) is refused."""
+        def f(k):
+            k["arms"]["a"] = k["arms"].pop("distill")
+            for it in k["items"].values():
+                if it["arm"] == "distill":
+                    it["arm"] = "a"
+        self.refused2("the key's arms must be named exactly 'rl' and 'distill'", self.edited("key", f, "names"))
 
     def test_audit_two_rl_arms(self):
         def f(k):
-            k["arms"]["d"] = dict(k["arms"]["rl"])
-        self.refused2("two arms are the rl arm", self.edited("key", f, "two"))
+            k["arms"]["distill"] = dict(k["arms"]["rl"])
+        self.refused2("arm 'distill' is H2's rl arm", self.edited("key", f, "two"))
+
+    def test_audit_rubric_pinned(self):
+        """A key drawn with another approved (non-draft) rubric is refused: the manifest pins the rubric's sha256."""
+        other = "# Another rubric (approved)\n\n```audit-criteria\nmentions_unicorns\n```\n"
+        aud = self.st.draw_audit(tag="unicorn", rubric_text=other)
+        self.refused2(f"is not the approved rubric's {RUBRIC_SHA}", aud)
+
+    def test_phase2_dangling_attempt_then_retries(self):
+        """A killed phase-2 attempt (a start without an end) followed by refused attempts is still a valid ledger."""
+        p = self.st.mdir / AR.LEDGER_NAME
+        orig = p.read_bytes()
+        try:
+            AR.Ledger(p).append({"event": "start", "phase": 2})
+            for _ in range(2):
+                self.refused2("not drawn with --allow-heldout",
+                              self.edited("key", lambda k: k.update(allow_heldout=False), "dangling"))
+        finally:
+            p.write_bytes(orig)
 
     def test_audit_real_candidates(self):
         self.refused2("read real candidates",
@@ -724,7 +790,7 @@ class TestVariant(unittest.TestCase):
         keep = self.st.manifest
         try:
             self.st.write_manifest(where=self.st.mdir / "other" / "manifest.json",
-                                   audit_plan={"draw_seed": 8, "model_seed": 0})
+                                   audit_plan=dict(AUDIT_PLAN, draw_seed=8))
             with self.assertRaisesRegex(AR.Refused, "the analysis manifest is not the one phase 1 scored"):
                 self.st.audit(self.aud)
         finally:
@@ -1382,6 +1448,24 @@ class TestGuards(StudyCase):
         self.st.save_spec()
         self.refused("configuration id 't1/zeroshot' must match")
 
+    def test_config_ids_casefold_collision(self):
+        self.st.write_selected(edit=lambda s: s.update({"T1-GBT": s["t1-gbt"]}))
+        self.st.write_manifest()
+        self.refused("differ only by case")
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())
+
+    def test_thinking_must_be_bool(self):
+        for sd in SEEDS5:
+            forge_run(self.st, "t2-grpo", sd,
+                      lambda m: m["config"].update(chat_template={"kwargs": {"enable_thinking": "false"}}))
+        self.refused("its validation run: identity: ['thinking'] not recorded")
+
+    def test_audit_plan_needs_rubric(self):
+        plan = dict(AUDIT_PLAN)
+        del plan["rubric_sha256"]
+        self.st.write_manifest(audit_plan=plan)
+        self.refused("config.audit must be {draw_seed, model_seed, rubric_sha256}")
+
     def test_canonical_seed_key(self):
         self.st.write_selected(edit=lambda s: s["t1-gbt"].update(runs={"00": s["t1-gbt"]["runs"]["0"]}))
         self.st.write_manifest()
@@ -1391,10 +1475,10 @@ class TestGuards(StudyCase):
         m = json.loads(self.st.manifest.read_text())
         del m["config"]["audit"]
         self.st.manifest.write_text(json.dumps(m))
-        self.refused("config.audit must be {draw_seed, model_seed}")
+        self.refused("config.audit must be {draw_seed, model_seed, rubric_sha256}")
 
     def test_audit_model_seed_is_an_h2_seed(self):
-        self.st.write_manifest(audit_plan={"draw_seed": 7, "model_seed": 9})
+        self.st.write_manifest(audit_plan=dict(AUDIT_PLAN, model_seed=9))
         self.refused("config.audit.model_seed 9 is not a seed of H2's rl arm")
 
     def test_gate_binary_rehashed_after_scoring(self):
