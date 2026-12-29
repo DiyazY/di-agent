@@ -759,7 +759,7 @@ class HeldoutMode(unittest.TestCase):
             C.run_heldout(self.temp, self.analysis, self.test, "test_sim", out)
             with self.assertRaises(C.Refused) as cm:
                 C.run_heldout(self.temp, self.analysis, self.test, "test_sim", out)
-        self.assertIn("output:", str(cm.exception))
+        self.assertIn("exists; choose another --out", str(cm.exception))
 
     def test_records_need_evidence_features(self):
         recs = copy.deepcopy(self.test_recs)
@@ -801,4 +801,4 @@ class HeldoutMode(unittest.TestCase):
         recs[2]["source"] = "real"
         p = write_jsonl(self.root / "heldout5" / "test" / "tier1" / "test.jsonl", recs)
         a = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [p], name="real-in-sim")
-        self.refused("real set: ", path=p, analysis=a)
+        self.refused("holds real-set records but --heldout-split is test_sim", path=p, analysis=a)
