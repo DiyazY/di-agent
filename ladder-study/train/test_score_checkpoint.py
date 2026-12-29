@@ -366,6 +366,8 @@ class TestTier1Refusals(Tier1Fixture):
 
     def test_unknown_device(self):
         self.refused("device must be one of", device="tpu")
+        # refused before the training run is even read
+        self.refused("device must be one of", run=self.root / "no-such-run", device="tpu")
 
     def test_adapter_changed_while_scoring(self):
         f = next(p for p in (self.run / L.ADAPTER_DIR).iterdir() if p.is_file())
@@ -509,6 +511,23 @@ class TestAfterReasoningReader(unittest.TestCase):
         self.assertEqual(got["probs"]["defer"], 0.0)
         self.assertGreater(got["mass"], 0.5)
         self.assertEqual(got, {**self.ask(be), "seconds": got["seconds"]})  # deterministic
+
+    def test_separator_tokens_come_before_the_letter(self):
+        import math
+        tok = tiny_lm.tokenizer_for(["A B C weigh SEP"] + corpus(VAL_RECS[:1]))
+        tok.chat_template = tiny_lm.CHAT_TEMPLATE.replace("</think> {% endif %}{{ m.content }}",
+                                                          "</think> SEP {% endif %}{{ m.content }}")
+        self.assertEqual(tok.chat_template.count("</think> SEP"), 1)
+        end, sep_ids, sep = SC.reader_setup(tok)
+        self.assertEqual((sep.strip(), sep_ids), ("SEP", [tok.convert_tokens_to_ids("SEP")]))
+        i = tok.convert_tokens_to_ids
+        chain = {"assistant": {"<think>": 5.0}, "<think>": {"weigh": 5.0}, "weigh": {"</think>": 5.0},
+                 "</think>": {"SEP": 5.0, "A": -20.0, "B": -20.0, "C": -20.0}, "SEP": {"A": 3.0, "B": 1.0}}
+        model = Markov(len(tok), {i(a): {i(b): v for b, v in row.items()} for a, row in chain.items()})
+        got = SC.AfterReasoningBackend(PR.LocalModel(model, tok), "m", 6).ask(
+            VAL_RECS[0]["rendering"], P.ACTION_QUESTION, P.ACTION_OPTIONS)
+        self.assertEqual(got["answered"], "A")  # read after </think> SEP, not at SEP's position
+        self.assertAlmostEqual(got["probs"]["confirm"] / got["probs"]["reject"], math.exp(2.0), places=4)
 
     def test_no_end_within_the_cap_or_end_of_turn_first_has_no_mass(self):
         for name, chain in (("cap", {"assistant": {"<think>": 5.0}, "<think>": {"weigh": 5.0}, "weigh": {"weigh": 5.0},

@@ -203,8 +203,7 @@ def verify_training_run(run_dir: str | os.PathLike) -> TrainedRun:
     try:
         mbytes = mpath.read_bytes()
         m = json.loads(mbytes.decode("utf-8"))
-        T.validate_manifest(m)
-        T.validate_heldout(m)
+        T.validate_heldout(m)  # track.validate_manifest first, then no held-out dataset
     except (OSError, ValueError, T.TrackingError) as e:
         raise Refused(f"{where}: {mpath} is not a readable run manifest without held-out data: {e}") from e
     if m.get("backend", "torch") != "torch":
