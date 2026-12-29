@@ -51,7 +51,10 @@ prompt, greedy reasoning until ``</think>`` or ``--reasoning-cap`` tokens (defau
 ``REASONING_CAP_WHY``), then the same top-10 letter rule at the position after ``</think>`` and the chat template's
 separator (``reader_setup``: the text the template renders between ``</think>`` and a final turn's content). No
 ``</think>`` within the cap: no letter mass, scored 0.5 by the harness's low-mass rule, counted in
-``config.reasoning``. Recorded as ``reading: "after-reasoning"`` with thinking on, the cap and the separator; the
+``config.reasoning`` (``reasoning_counts``), which also counts calls whose reasoning ended but put no mass, or less
+than MinOptionMass, on a letter at the decision position, with their top-1 tokens. The arm trains exactly that
+shape: distill.py's tier-1 reasoning target is the reasoning, then the letter ``parse_letter`` reads from the
+teacher's completion. Recorded as ``reading: "after-reasoning"`` with thinking on, the cap and the separator; the
 technique stays ``distill-reasoning``. Confirmatory follows the normal rule (the decided reading). A tier-2
 distill-reasoning run is scored thinking off and is not confirmatory (D-19(ii) decides tier 1 only).
 
@@ -60,7 +63,8 @@ records, but ``technique`` = the arm (``arm_technique``: the training technique,
 for distillation ``distill-answer`` | ``distill-reasoning``, as ``loop.default_run_id`` names the arm, so the two
 distillation arms never share a harness group) and ``seed`` = the training run's seed (the model seed, SCHEMA.md).
 ``model_id`` is the student repo (the injected identity in tests) + ``+<training run_id>@<adapter sha256[:12]>``,
-so two checkpoints of one arm and seed never share a ``(model_id, technique, seed)`` group (the harness and
+so two checkpoints of one arm and seed never share a ``(model_id, technique, seed)`` group (and P-07 groups an
+arm's seeds by technique, student and seed, not by model_id, which is per checkpoint) (the harness and
 calibrate take any non-empty model_id; calibrate checks it equals the manifest's); ``config.checkpoint_id`` is
 ``<run_id>@<full adapter sha256>``. Run id ``<training run_id>-val``; outputs
 ``<out>/<run id>/{predictions.jsonl, summary.json, manifest.json}`` and the index ``<out>/score-<run id>.json``.
@@ -79,8 +83,13 @@ train on mps (an mps run is allowed and scored as a smoke run: its hours are not
 ``loop.MPS_BUDGET_NOTE``); ``git_dirty`` false; ``budget.overran`` false; a DPO/GRPO run records its warm start; the
 training manifest lists no dataset changed since read; a tier-2 ``sft``/``grpo`` run records ``data.gate_pinned:
 true`` (missing = not pinned; DPO refuses unpinned tier-2 samples when it loads them and distill has no gate step
-of its own, so neither records the field); at tier 2 the scoring gate is the pinned release; not a tier-2
-distill-reasoning run. The
+of its own, so neither records the field); at tier 2 the scoring gate is the pinned release; not a tier-2 distill
+run (either variant: the traces' ``gate_passed`` carries no labelgen provenance; the trace generator, T-04, must
+record it); not a tier-2 distill-reasoning run (D-19(ii) is tier 1 only). A DPO/GRPO run's warm-start SFT parent is
+read from its warm-start record's ``run_dir`` (``verify_warm_start_parent``: a valid finished ``sft`` manifest, read
+from where it was written, whose adapter hashes to the record's ``adapter_sha256``; refused otherwise) and must meet
+the same record conditions (``provenance_reasons``: base not injected, clean tree, no overrun, not mps, no dataset
+changed since read, tier-2 gate pinned); its status is in ``lineage.warm_start_parent``. The
 verification above is a precondition (a failure refuses the run). ``--require-confirmatory`` refuses a run that
 would not be confirmatory, before any model work, naming the reasons.
 
@@ -103,6 +112,7 @@ import os
 import sys
 import time
 import types
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -120,6 +130,7 @@ import manifest as MF  # noqa: E402
 import prompts as P  # noqa: E402
 import sft  # noqa: E402
 import tier1_llm as T1  # noqa: E402
+import metrics as M  # noqa: E402
 
 T = PR.T
 Refused = PR.Refused
@@ -133,9 +144,10 @@ CONFIRMATORY_RULE = (
     "missing record is not evidence) and this runner loaded the pin too (not injected); student is "
     f"{CONFIRMATORY_STUDENT}; the run did not train on mps; its git tree was clean; its budget did not overrun; a "
     "dpo/grpo run records its warm start; no training dataset changed since read; a tier-2 sft/grpo run records "
-    "data.gate_pinned true; at tier 2 the scoring gate is the pinned release; not a tier-2 distill-reasoning run "
-    "(D-19(ii) decides the tier-1 reading only). The training run's full verification is a precondition (else "
-    "refused)")
+    "data.gate_pinned true; at tier 2 the scoring gate is the pinned release; not a tier-2 distill run (trace gate "
+    "provenance not recorded; distill-reasoning also: D-19(ii) decides the tier-1 reading only); a dpo/grpo run's "
+    "warm-start SFT parent meets the same record conditions (base, clean tree, no overrun, not mps, no dataset "
+    "changed, tier-2 gate). The training run's full verification is a precondition (else refused)")
 GATE_RECORDING = ("sft", "grpo")  # the techniques that run labelgen while building their data and record gate_pinned
 # D-19(ii) (2026-12-28, backlog, verbatim): "the reasoning-distilled tier-1 model is evaluated with thinking on, the
 # letter read after the reasoning ends, reported as its own condition."
@@ -166,6 +178,7 @@ class TrainedRun:
     manifest_sha256: str
     adapter_sha256: str
     pin: C.Student
+    parent: Optional[dict] = None  # a DPO/GRPO run's warm-start SFT run, verified (verify_warm_start_parent)
 
     @property
     def tier(self) -> int:
@@ -245,7 +258,42 @@ def verify_training_run(run_dir: str | os.PathLike) -> TrainedRun:
     if not isinstance(recorded, str) or now != recorded:
         raise Refused(f"{where}: the adapter files do not hash to the manifest's training.adapter_sha256 "
                       f"({recorded!r}); the checkpoint is not the one that run saved")
-    return TrainedRun(str(rd.resolve()), str(adir.resolve()), m, hashlib.sha256(mbytes).hexdigest(), recorded, pin)
+    return TrainedRun(str(rd.resolve()), str(adir.resolve()), m, hashlib.sha256(mbytes).hexdigest(), recorded, pin,
+                      verify_warm_start_parent(m, where))
+
+
+def verify_warm_start_parent(m: dict, where: str) -> Optional[dict]:
+    """A DPO/GRPO run's warm-start SFT run, read from its warm-start record's ``run_dir``: a valid manifest with no
+    held-out dataset, a finished ``sft`` run read from the directory it records, whose ``adapter/`` hashes to the
+    warm-start record's ``adapter_sha256`` (refused otherwise). None for other techniques, or when there is no
+    warm-start record (``confirmatory_status`` then says so)."""
+    ws = m.get("warm_start")
+    if m["technique"] not in C.WARM_STARTED or not isinstance(ws, dict):
+        return None
+    if not isinstance(ws.get("run_dir"), str) or not isinstance(ws.get("adapter_sha256"), str):
+        raise Refused(f"{where}: its warm_start record {ws!r} names no run_dir and adapter_sha256")
+    pdir = Path(ws["run_dir"])
+    pwhere = f"{where}: warm-start parent {pdir}"
+    try:
+        pbytes = (pdir / MF.MANIFEST_NAME).read_bytes()
+        pm = json.loads(pbytes.decode("utf-8"))
+        T.validate_heldout(pm)
+    except (OSError, ValueError, T.TrackingError) as e:
+        raise Refused(f"{pwhere}: not a readable run manifest without held-out data: {e}") from e
+    if pm["technique"] != L.WARM_START_TECHNIQUE or pm["status"] != "finished":
+        raise Refused(f"{pwhere}: a {pm['status']} {pm['technique']!r} run; a warm start is a finished sft run")
+    if pm.get("run_dir") != str(pdir.resolve()):
+        raise Refused(f"{pwhere}: its manifest records run_dir {pm.get('run_dir')!r}; a copied or moved run is refused")
+    adir = pdir / L.ADAPTER_DIR
+    try:
+        now = L.adapter_sha256(adir)
+    except L.WarmStartError as e:
+        raise Refused(f"{pwhere}: {e}") from e
+    if now != ws["adapter_sha256"]:
+        raise Refused(f"{pwhere}: its adapter files do not hash to the warm-start record's adapter_sha256 "
+                      f"({ws['adapter_sha256']!r}); the run did not start from this checkpoint")
+    return {"run_id": pm["run_id"], "run_dir": str(pdir.resolve()), "manifest": pm,
+            "manifest_sha256": hashlib.sha256(pbytes).hexdigest(), "adapter_sha256": now}
 
 
 def confirmatory_status(run: TrainedRun, injected: bool, scoring_gate_pinned: Optional[bool]) -> tuple[bool, list]:
@@ -254,35 +302,53 @@ def confirmatory_status(run: TrainedRun, injected: bool, scoring_gate_pinned: Op
     why = []
     if injected:
         why.append("the base model was injected (tests), not the STUDY.lock pin loaded by this runner")
-    base = m.get("base")
-    if not isinstance(base, dict) or "injected" not in base:
-        why.append("the training manifest has no base record (base.injected): no evidence the pinned weights were "
-                   "the ones trained")
-    elif base["injected"] is not False:
-        why.append("the training run trained an injected base model (base.injected true), not the pin it loads")
-    if m.get("git_dirty") is not False:
-        why.append(f"the training run's git tree was dirty (git_dirty {m.get('git_dirty')!r}): its code is not a "
-                   "commit")
-    if (m.get("budget") or {}).get("overran") is not False:
-        why.append(f"the training run's budget overran or does not say (budget.overran "
-                   f"{(m.get('budget') or {}).get('overran')!r}): not a matched-budget arm")
+    why += provenance_reasons(m)
     if run.student != CONFIRMATORY_STUDENT:
         why.append(f"student {run.student} is not the Stage-1 size {CONFIRMATORY_STUDENT}")
-    if run.trained_on == "mps":
-        why.append("trained on mps: a smoke run (its hours are not CSC GPU-hours)")
     if m["technique"] in C.WARM_STARTED and not isinstance(m.get("warm_start"), dict):
         why.append(f"a {m['technique']} run without a warm_start record")
-    if m.get("datasets_changed_since_read"):
-        why.append(f"training datasets changed since read: {m['datasets_changed_since_read']}")
-    if run.tier == 2 and m["technique"] in GATE_RECORDING and (m.get("data") or {}).get("gate_pinned") is not True:
-        why.append(f"the training data were not shown to be built with the pinned labelgen (data.gate_pinned "
-                   f"{(m.get('data') or {}).get('gate_pinned')!r}, unpinned labelgen or not recorded)")
     if scoring_gate_pinned is False:
         why.append("the scoring gate is not the pinned labelgen release")
+    if run.tier == 2 and m["technique"] == "distill":
+        why.append("a tier-2 distill run: trace gate provenance not recorded (the teacher traces' gate_passed carries "
+                   "no labelgen sha256 or pin; T-04 must record it)")
     if run.tier == 2 and (m.get("config") or {}).get("distill_variant") == "reasoning":
         why.append("a tier-2 distill-reasoning run: D-19(ii) decides the tier-1 reading only; scored thinking off "
                    "pending a decision")
+    if run.parent is not None:
+        why += parent_reasons(run)
     return not why, why
+
+
+def provenance_reasons(m: dict, who: str = "the training run") -> list:
+    """The conditions on one training manifest's own record: a runner-loaded base, a clean tree, no overrun, not
+    mps, no dataset changed since read, a tier-2 sft/grpo run's pinned gate."""
+    why = []
+    base = m.get("base")
+    if not isinstance(base, dict) or "injected" not in base:
+        why.append(f"{who}'s manifest has no base record (base.injected): no evidence the pinned weights were "
+                   "the ones trained")
+    elif base["injected"] is not False:
+        why.append(f"{who} trained an injected base model (base.injected {base['injected']!r}), not the pin it loads")
+    if m.get("git_dirty") is not False:
+        why.append(f"{who}'s git tree was dirty (git_dirty {m.get('git_dirty')!r}): its code is not a commit")
+    if (m.get("budget") or {}).get("overran") is not False:
+        why.append(f"{who}'s budget overran or does not say (budget.overran "
+                   f"{(m.get('budget') or {}).get('overran')!r}): not a matched-budget arm")
+    if (m.get("device") or {}).get("resolved") == "mps":
+        why.append(f"{who} trained on mps: a smoke run (its hours are not CSC GPU-hours)")
+    if m.get("datasets_changed_since_read"):
+        why.append(f"{who}'s training datasets changed since read: {m['datasets_changed_since_read']}")
+    if (str(m.get("tier")) == "2" and m.get("technique") in GATE_RECORDING
+            and (m.get("data") or {}).get("gate_pinned") is not True):
+        why.append(f"{who}'s training data were not shown to be built with the pinned labelgen (data.gate_pinned "
+                   f"{(m.get('data') or {}).get('gate_pinned')!r}, unpinned labelgen or not recorded)")
+    return why
+
+
+def parent_reasons(run: TrainedRun) -> list:
+    """``provenance_reasons`` of a DPO/GRPO run's warm-start SFT parent."""
+    return provenance_reasons(run.parent["manifest"], f"warm-start parent {run.parent['run_id']}")
 
 
 def check_prompt(run: TrainedRun, explain: Optional[str]) -> str:
@@ -334,6 +400,13 @@ def lineage(run: TrainedRun) -> dict:
             "datasets": [{"path": d["path"], "sha256": d["sha256"]} for d in m["datasets"]],
             "prompt_sha256": m["prompt_sha256"], "teacher_version_id": m["teacher_version_id"],
             "warm_start": m.get("warm_start"), "base": m.get("base"),
+            "warm_start_parent": None if run.parent is None else {
+                k: run.parent[k] for k in ("run_id", "run_dir", "manifest_sha256", "adapter_sha256")} | {
+                "base": run.parent["manifest"].get("base"), "git_dirty": run.parent["manifest"].get("git_dirty"),
+                "budget_overran": (run.parent["manifest"].get("budget") or {}).get("overran"),
+                "device": run.parent["manifest"].get("device"),
+                "gate_pinned": (run.parent["manifest"].get("data") or {}).get("gate_pinned"),
+                "not_confirmatory_because": parent_reasons(run)},
             "generation": {k: m["config"].get(k) for k in ("max_new_tokens", "grpo_group_size", "grpo_temperature")
                            if m["config"].get(k) is not None} or None,
             "scoring_git_commit": None}  # filled from the scored manifest (track.create_manifest's git_commit)
@@ -445,6 +518,21 @@ class AfterReasoningBackend(T1.LogprobsBackend):
         return {"probs": probs, "mass": mass, "seconds": time.perf_counter() - t,
                 "answered": top[0]["token"] if top else "", "prompt_tokens": len(ctx),
                 "completion_tokens": len(gen), "reasoning_ended": ended}
+
+
+def reasoning_counts(decided: list) -> dict:
+    """What the after-reasoning reading saw, over every call (``AfterReasoningBackend.ask`` results) of every item
+    (``decide`` results): calls whose reasoning never ended (no letter mass), calls whose reasoning ended but put
+    no mass (or less than MinOptionMass) on a letter at the decision position and their top-1 tokens, items with any
+    call that did not end, and the longest generation."""
+    calls = [c for d in decided for c in d["calls"]]
+    low = [c for c in calls if c["reasoning_ended"] and c["mass"] < M.MIN_OPTION_MASS]
+    return {"n_calls": len(calls), "n_calls_no_end": sum(not c["reasoning_ended"] for c in calls),
+            "n_calls_ended_no_letter": sum(c["mass"] == 0 for c in low), "n_calls_ended_low_mass": len(low),
+            "min_option_mass": M.MIN_OPTION_MASS,
+            "top1_ended_low_mass": dict(Counter(c["answered"] for c in low).most_common(20)),
+            "n_items_no_letter": sum(any(not c["reasoning_ended"] for c in d["calls"]) for d in decided),
+            "max_tokens": max((c["completion_tokens"] for c in calls), default=0)}
 
 
 def run_id_for(run: TrainedRun) -> str:
@@ -565,17 +653,13 @@ def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, de
         cfg = {**common_cfg, "variant": "zeroshot", "renderer": sft.RENDERER,
                "prompt": P.DECIDE_PROMPT + "/" + sft.RENDERER, "n_val": len(recs)}
         if after_reasoning:
-            calls = [c for d in decided for c in d["calls"]]
             tpl = PR.template_record(tokenizer, False)
             cfg.update(reading=READING_AFTER_REASONING, decision="D-19(ii)",
                        decoding={"greedy": True, "temperature": 0, "reasoning_cap": reasoning_cap,
                                  "reasoning_cap_why": REASONING_CAP_WHY, "top_logprobs": PR.TOP_LOGPROBS},
                        chat_template={**tpl, "kwargs": dict(THINKING_ON)}, letter_rule=AFTER_REASONING_RULE,
                        separator={"text": be.sep, "token_ids": be.sep_ids, "think_end_id": be.end_id},
-                       reasoning={"n_calls": len(calls), "n_calls_no_end": sum(not c["reasoning_ended"] for c in calls),
-                                  "n_items_no_letter": sum(any(not c["reasoning_ended"] for c in d["calls"])
-                                                           for d in decided),
-                                  "max_tokens": max((c["completion_tokens"] for c in calls), default=0)})
+                       reasoning=reasoning_counts(decided))
             ptext = PR.canonical({**json.loads(PR.tier1_prompt_text("zeroshot", None)),
                                   "decoding": AFTER_REASONING_RULE, "reasoning_cap": reasoning_cap})
         else:

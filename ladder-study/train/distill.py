@@ -11,9 +11,8 @@ the frozen +1/−1/−0.3 reward with the gate step read as 'a parseable decisio
 (unparseable → −1) [...] Same reading for tier-1 DPO pairs (Task 1.7) and tier-1
 distillation rejection (Task 1.6)."), so a tier-1 trace is kept only when its letter is
 readable and correct (``readable_letter``: the ``answer`` arm by ``strict_letter``, the
-evaluation decider's reading; the ``reasoning`` arm, whose completion is the whole
-answer text, by ``tier1_llm.parse_letter``, the reader its correctness cross-check
-uses). Unreadable is counted before wrong, as tier 2 counts a gate failure first. Before that, the whole file is refused when any
+evaluation decider's reading; the ``reasoning`` arm, whose completion is free answer
+text, by ``tier1_llm.parse_letter``, the reader its correctness cross-check uses). Unreadable is counted before wrong, as tier 2 counts a gate failure first. Before that, the whole file is refused when any
 trace names an item that is not in the config's training files, comes from a teacher
 other than STUDY.lock's ``teacher_version_id``, is of another tier than the config, has
 an unknown or missing field, or repeats an (item, question, variant).
@@ -61,8 +60,15 @@ only in ``reasoning`` fields; a ``<think>`` tag in any content is refused.
   contents (tool calls and the cited JSON answer the gate checked) stay as the teacher
   wrote them. Free-text reasoning inside the answer's own fields (``analysis``) is part
   of the answer and cannot be stripped mechanically.
-* ``reasoning``: the full completion and the reasoning (passed to the chat template as
-  ``reasoning_content``), thinking on; reasoning is required in the trace.
+* ``reasoning``, tier 1: the target is the reasoning (passed to the chat template as
+  ``reasoning_content``) and then exactly the decision letter, as ``parse_letter`` reads
+  it from the completion (``"**B**"``, ``"The answer is B"`` train content ``B``), thinking
+  on; reasoning is required in the trace. So the student learns "reasoning, then the
+  letter", which is what D-19(ii)'s evaluation reads (the letter right after the reasoning
+  ends, ``train/score_checkpoint.py``); an unreadable completion is dropped and counted,
+  as before (lead decision, P-09 round 3).
+* ``reasoning``, tier 2: the full assistant contents and their reasoning
+  (``reasoning_content``), thinking on.
 
 For tier 1 the trace's ``decision_correct`` is cross-checked against the gold letter
 (``sft.action_letter`` / ``sft.orientation_letter``): an ``answer`` trace's letter as
@@ -345,7 +351,7 @@ def check_tier1_correctness(t: dict, rec: dict, where: str) -> None:
     gold = sft.action_letter(rec) if t["question"] == "action" else sft.orientation_letter(rec)
     n_opts = n_options(t["question"])
     # the answer arm trains the decider's first-token letter, so it is read that way (else
-    # the sampled reader's parse); the reasoning arm trains the whole completion, read as a
+    # the sampled reader's parse); the reasoning arm's completion is free text, read as a
     # sampled answer is -- a completion opening with the article "a" is not the letter A
     if t["variant"] == "answer":
         got = strict_letter(t["completion"], n_opts) or parse_letter(t["completion"], n_opts)
@@ -367,8 +373,11 @@ def tier1_conversation(t: dict, rec: dict, variant: str) -> Conversation:
         if letter is None:  # select() drops these; a direct call must not train on prose
             raise TraceError(f"{t['item_id']}#{t['question']}: no strict decision letter in the completion")
         turn = {"role": "assistant", "content": letter}
-    else:
-        turn = {"role": "assistant", "content": t["completion"]}
+    else:  # reasoning: the letter the arm's reader (parse_letter) takes from the completion, after the reasoning
+        letter = parse_letter(t["completion"], n_options(t["question"]))
+        if letter is None:  # select() drops these as unreadable
+            raise TraceError(f"{t['item_id']}#{t['question']}: no decision letter in the completion")
+        turn = {"role": "assistant", "content": letter}
     if variant == "reasoning":
         if not (t["reasoning"] or "").strip():
             raise TraceError(f"{t['item_id']}#{t['question']}: a reasoning-variant trace without reasoning")

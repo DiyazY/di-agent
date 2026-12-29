@@ -345,6 +345,45 @@ class TestTier1Refusals(Tier1Fixture):
         (self.run / "manifest.json").write_text(json.dumps(m))
         self.refused("held-out dataset paths refused before analysis-run")
 
+    def warm_child(self, **ws):
+        """A second toy SFT run relabelled as a DPO run warm-started from ``self.run`` (prompt hashes equal:
+        every technique records distill.prompt_text)."""
+        child = self.train_sft("child")
+        pm = json.loads((self.run / "manifest.json").read_text())
+        rec = {"run_id": pm["run_id"], "run_dir": str(self.run.resolve()), "technique": "sft",
+               "adapter_sha256": pm["training"]["adapter_sha256"], "gpu_hours": pm["gpu_hours"]}
+        rec.update(ws)
+        edit_manifest(child, technique="dpo", warm_start=rec)
+        return child
+
+    def test_warm_start_parent_is_read_and_its_record_applied(self):
+        child = self.warm_child()
+        edit_manifest(self.run, git_dirty=True)
+        rd = Path(self.score(child, model=self.base()[0], tokenizer=self.base()[1])["runs"][0]["dir"])
+        cfg = json.loads((rd / "manifest.json").read_text())["config"]
+        why = " ".join(cfg["not_confirmatory_because"])
+        pid = json.loads((self.run / "manifest.json").read_text())["run_id"]
+        self.assertIn(f"warm-start parent {pid} trained an injected base model", why)
+        self.assertIn(f"warm-start parent {pid}'s git tree was dirty", why)
+        par = cfg["lineage"]["warm_start_parent"]
+        self.assertEqual((par["run_id"], par["run_dir"], par["git_dirty"], par["base"]["injected"]),
+                         (pid, str(self.run.resolve()), True, True))
+        self.assertEqual(par["manifest_sha256"], hashlib.sha256((self.run / "manifest.json").read_bytes()).hexdigest())
+        self.assertEqual(len(par["not_confirmatory_because"]), 2)
+
+    def test_warm_start_parent_refusals(self):
+        self.refused("do not hash to the warm-start record's adapter_sha256", run=self.warm_child(adapter_sha256="0" * 64))
+        shutil.rmtree(self.root / "child")
+        self.refused("names no run_dir and adapter_sha256", run=self.warm_child(run_dir=None))
+        shutil.rmtree(self.root / "child")
+        self.refused("not a readable run manifest", run=self.warm_child(run_dir=str(self.root / "nowhere")))
+        shutil.rmtree(self.root / "child")
+        child = self.warm_child()
+        edit_manifest(self.run, technique="distill")
+        self.refused("a warm start is a finished sft run", run=child)
+        edit_manifest(self.run, technique="sft", run_dir="/elsewhere")
+        self.refused("a copied or moved run is refused", run=child)
+
     def test_unknown_technique(self):
         edit_manifest(self.run, technique="lora")
         self.refused("not a Stage-1 training technique")
@@ -421,13 +460,16 @@ class TestConfirmatoryRule(unittest.TestCase):
                  "git_dirty None": (self.run_(git_dirty=None), False, None),
                  "budget overran": (self.run_(budget={"overran": True}), False, None),
                  "budget.overran None": (self.run_(budget={}), False, None),
-                 "tier-2 distill-reasoning": (self.run_(tier=2, technique="distill",
-                                                        config={"student": "student_1_7b", "distill_variant": "reasoning"}),
-                                              False, True)}
+                 "trace gate provenance not recorded": (self.run_(tier=2, technique="distill", config={
+                     "student": "student_1_7b", "distill_variant": "answer"}), False, True),
+                 "base 'false'": (self.run_(base={"injected": "false"}), False, None),
+                 "base None": (self.run_(base={"injected": None}), False, None),
+                 "base 0": (self.run_(base={"injected": 0}), False, None)}
         texts = {"gate_pinned False": "data.gate_pinned False", "gate_pinned None": "data.gate_pinned None",
                  "grpo gate_pinned None": "data.gate_pinned None", "no base record": "has no base record",
                  "base.injected missing": "has no base record", "git_dirty None": "git_dirty None",
-                 "budget.overran None": "budget.overran None"}
+                 "budget.overran None": "budget.overran None", "base 'false'": "base.injected 'false'",
+                 "base None": "base.injected None", "base 0": "base.injected 0"}
         for name, args in cases.items():
             with self.subTest(name):
                 ok, why = SC.confirmatory_status(*args)
@@ -444,6 +486,47 @@ class TestConfirmatoryRule(unittest.TestCase):
         # the decided D-19(ii) reading: a tier-1 distill-reasoning run follows the normal rule
         self.assertEqual(SC.confirmatory_status(self.run_(technique="distill", config={
             "student": "student_1_7b", "distill_variant": "reasoning"}), False, None), (True, []))
+
+    def test_tier2_distill_reasoning_has_both_reasons(self):
+        ok, why = SC.confirmatory_status(self.run_(tier=2, technique="distill", config={
+            "student": "student_1_7b", "distill_variant": "reasoning"}), False, True)
+        self.assertFalse(ok)
+        self.assertEqual(len(why), 2)
+        self.assertIn("trace gate provenance not recorded", why[0])
+        self.assertIn("D-19(ii) decides the tier-1 reading only", why[1])
+
+    def test_warm_start_parent_conditions(self):
+        good_parent = {"technique": "sft", "tier": 1, "base": {"injected": False}, "git_dirty": False,
+                       "budget": {"overran": False}, "device": {"resolved": "cuda"}, "datasets_changed_since_read": []}
+
+        def child(**pkw):
+            r = self.run_(technique="dpo", warm_start={"run_id": "p"})
+            return SC.TrainedRun(r.run_dir, r.adapter_dir, r.manifest, r.manifest_sha256, r.adapter_sha256, r.pin,
+                                 {"run_id": "p", "manifest": {**good_parent, **pkw}})
+
+        self.assertEqual(SC.confirmatory_status(child(), False, None), (True, []))
+        cases = {"trained an injected base": {"base": {"injected": True}}, "has no base record": {"base": None},
+                 "git tree was dirty": {"git_dirty": True}, "budget overran": {"budget": {"overran": True}},
+                 "trained on mps": {"device": {"resolved": "mps"}},
+                 "data.gate_pinned None": {"tier": 2, "data": {}}}
+        for text, pkw in cases.items():
+            with self.subTest(text):
+                ok, why = SC.confirmatory_status(child(**pkw), False, None)
+                self.assertFalse(ok)
+                self.assertEqual(len(why), 1, why)
+                self.assertIn("warm-start parent p", why[0])
+                self.assertIn(text, why[0])
+
+    def test_reasoning_counts(self):
+        def call(ended, mass, answered="A", n=5):
+            return {"reasoning_ended": ended, "mass": mass, "answered": answered, "completion_tokens": n}
+        decided = [{"calls": [call(True, 0.9, n=3)]}, {"calls": [call(False, 0.0, "", n=8)]},
+                   {"calls": [call(True, 0.0, "**"), call(True, 0.2, "The", n=6)]},
+                   {"calls": [call(True, 0.95), call(False, 0.0, "", n=4)]}]
+        self.assertEqual(SC.reasoning_counts(decided), {
+            "n_calls": 6, "n_calls_no_end": 2, "n_calls_ended_no_letter": 1, "n_calls_ended_low_mass": 2,
+            "min_option_mass": 0.5, "top1_ended_low_mass": {"**": 1, "The": 1}, "n_items_no_letter": 2,
+            "max_tokens": 8})
 
     def test_lineage_records_grpo_generation(self):
         r = self.run_(technique="grpo", config={"student": "student_1_7b", "max_new_tokens": 512, "grpo_group_size": 8,
@@ -542,9 +625,63 @@ class TestAfterReasoningReader(unittest.TestCase):
                     "actions": got["probs"], "option_mass": got["mass"], "calls": [got]})
                 self.assertEqual(pred["option_mass"], 1e-12)  # the harness's low-mass rule scores it 0.5
 
+    def test_undirected_second_call_is_read_after_its_reasoning(self):
+        import math
+        chain = {"assistant": {"<think>": 5.0}, "<think>": {"weigh": 5.0}, "weigh": {"</think>": 5.0},
+                 "</think>": {"A": 3.0, "B": 1.0, "weigh": 2.0}}
+        rec = dict(VAL_RECS[0], undirected=True, label_reverse="spurious")
+        d = self.backend(chain).decide(rec)
+        self.assertEqual(len(d["calls"]), 2)
+        self.assertTrue(all(c["reasoning_ended"] for c in d["calls"]))
+        o = d["orientation"]
+        self.assertAlmostEqual(o[rec["from"]] / o[rec["to"]], math.exp(2.0), places=4)  # A = from, B = to
+        self.assertEqual(d["option_mass"], min(c["mass"] for c in d["calls"]))
+        # the orientation call without an end: no orientation mass, and the item's option mass is that minimum
+        chain2 = dict(chain)
+        be = self.backend(chain2)
+        real = be.ask
+        n = []
+
+        def second_has_no_end(state, question, opts):
+            n.append(question)
+            if question == P.ORIENTATION_QUESTION:
+                be.policy.stop = frozenset(be.policy.stop - {be.end_id})
+            return real(state, question, opts)
+        be.ask = second_has_no_end
+        d = be.decide(rec)
+        self.assertEqual(n, [P.ACTION_QUESTION, P.ORIENTATION_QUESTION])
+        self.assertEqual((d["calls"][1]["reasoning_ended"], d["option_mass"]), (False, 0.0))
+
+    def test_separator_that_merges_with_a_letter_is_refused(self):
+        class Tok:
+            def __call__(self, text, add_special_tokens=False):
+                table = {"</think>": [1], "\n": [2], "A": [3], "B": [4], "C": [5], "\nA": [6]}
+                return {"input_ids": table.get(text, [9])}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "</think>" if ids == [1] else "?"
+
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, **kw):
+                return "<think> r </think>\n" + msgs[-1]["content"]
+        with self.assertRaises(PR.Refused) as cm:
+            SC.reader_setup(Tok())
+        self.assertIn("merges with option letter 'A'", str(cm.exception))
+
+    def test_think_end_must_decode_to_itself(self):
+        class Tok:
+            def __call__(self, text, add_special_tokens=False):
+                return {"input_ids": [1]}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "<unk>"
+        with self.assertRaises(PR.Refused) as cm:
+            SC.reader_setup(Tok())
+        self.assertIn("is not one token", str(cm.exception))
+
     def test_cap_must_be_a_positive_integer(self):
-        with self.assertRaises(PR.RO.RolloutError):
+        with self.assertRaises(PR.RO.RolloutError) as cm:
             self.backend({}, cap=0)
+        self.assertIn("max_new_tokens must be an integer >= 1", str(cm.exception))
 
     def test_think_end_must_be_one_token(self):
         class Tok:
@@ -575,8 +712,9 @@ class TestAfterReasoningRun(Tier1Fixture):
     STEPS = 150
 
     def train_distill(self) -> Path:
+        # free-text completions, as a teacher writes them: the arm trains the letter parse_letter reads (distill.py)
         traces = [{"item_id": r["id"], "tier": 1, "variant": "reasoning", "question": "action",
-                   "completion": "A" if r["label"] == "causal" else "B",
+                   "completion": "The answer is A" if r["label"] == "causal" else "**B**",
                    "reasoning": "evidence " + ("strong" if r["label"] == "causal" else "weak"), "gate_passed": None,
                    "decision_correct": True, "teacher_version_id": TEACHER} for r in self.train_recs]
         tp = write_jsonl(self.root / "teacher" / "traces.jsonl", traces)
@@ -604,7 +742,13 @@ class TestAfterReasoningRun(Tier1Fixture):
         self.assertEqual(cfg["decoding"]["reasoning_cap"], 8)
         self.assertEqual(cfg["letter_rule"], SC.AFTER_REASONING_RULE)
         self.assertEqual(cfg["reasoning"]["n_calls"], len(self.val_recs))
-        self.assertLess(cfg["reasoning"]["n_items_no_letter"], len(self.val_recs))  # the toy model closes its reasoning
+        rc = cfg["reasoning"]
+        self.assertEqual((rc["n_calls_no_end"], rc["n_items_no_letter"], rc["n_calls_ended_low_mass"]), (0, 0, 0))
+        preds_ = read_lines(rd / "predictions.jsonl")
+        self.assertEqual(rc["max_tokens"], max(p["completion_tokens"] for p in preds_))
+        self.assertGreater(rc["max_tokens"], 1)
+        self.assertTrue(all(p["option_mass"] >= 0.5 for p in preds_))  # the letter is read right after </think>
+        self.assertEqual(json.loads((run / "manifest.json").read_text())["data"]["kept"], len(self.train_recs))
         self.assertNotIn("thinking_note", cfg)
         self.assertFalse(any("distill" in w for w in cfg["not_confirmatory_because"]))  # the decided reading
         preds = read_lines(rd / "predictions.jsonl")
@@ -618,6 +762,14 @@ class TestAfterReasoningRun(Tier1Fixture):
         with contextlib.redirect_stdout(io.StringIO()):
             rc = CAL.main(["--val", self.val, "--run", str(rd), "--out", str(self.root / "calibration")])
         self.assertEqual(rc, 0)
+
+    def test_reasoning_cut_by_the_cap_is_counted(self):
+        run = self.train_distill()
+        rd = Path(self.score(run, "cut", reasoning_cap=1)["runs"][0]["dir"])
+        rc = json.loads((rd / "manifest.json").read_text())["config"]["reasoning"]
+        n = len(self.val_recs)
+        self.assertEqual((rc["n_calls"], rc["n_calls_no_end"], rc["n_items_no_letter"], rc["max_tokens"]), (n, n, n, 1))
+        self.assertTrue(all(p["option_mass"] == 1e-12 for p in read_lines(rd / "predictions.jsonl")))
 
     def test_reasoning_cap_must_be_a_positive_integer(self):
         run = self.train_distill()
