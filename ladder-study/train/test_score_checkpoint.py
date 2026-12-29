@@ -198,6 +198,18 @@ class TestTier1(Tier1Fixture):
         self.assertEqual(rc, 2)
         self.assertIn("exists", err.getvalue())
 
+    def test_adapter_is_loaded_non_trainable_and_rehashed(self):
+        run = self.train_sft()
+        tr = SC.verify_training_run(run)
+        base, _ = self.base()
+        model = SC.load_adapter(base, tr)
+        self.assertFalse(model.training)
+        self.assertFalse(any(p.requires_grad for p in model.parameters()))
+        self.assertTrue(any("lora_B" in n for n, _ in model.named_parameters()))
+        f = next(p for p in (run / L.ADAPTER_DIR).iterdir() if p.is_file())
+        f.write_bytes(f.read_bytes() + b"\n")  # changed between verification and loading
+        self.assertRefused(lambda: SC.load_adapter(self.base()[0], tr), "changed after it was verified")
+
     def test_mps_trained_run_is_scored_as_smoke(self):
         run = self.train_sft()
         edit_manifest(run, device={"requested": "mps", "resolved": "mps", "class": "mps", "dtype": "float32",
