@@ -283,10 +283,20 @@ class TestAnswerVariantIsTheLetter(DistillFixture):
         self.assertEqual(convs[R[2]["id"] + "#orientation"].messages[-1], {"role": "assistant", "content": "B"})
         self.assertEqual((rep["unreadable"], rep["kept"]), (1, 2))
 
-    def test_reasoning_variant_keeps_the_full_completion(self):
-        rows = [tr1(R[0], "action", self.PROSE, True, variant="reasoning")]
-        (c,), rep, _ = D.build(self.dcfg(rows, variant="reasoning"))
-        self.assertEqual((c.messages[-1]["content"], rep["unreadable"]), (self.PROSE, 0))
+    def test_reasoning_variant_trains_the_letter_after_the_reasoning(self):
+        # lead decision (P-09 round 3): content = the letter parse_letter reads, the reasoning kept
+        for completion in (self.PROSE, "**A**", "The answer is A", "Answer: A"):
+            with self.subTest(completion):
+                rows = [tr1(R[0], "action", completion, True, variant="reasoning")]
+                (c,), rep, _ = D.build(self.dcfg(rows, variant="reasoning"))
+                self.assertEqual(c.messages[-1], {"role": "assistant", "content": "A",
+                                                  "reasoning_content": "the source drives the target"})
+                self.assertEqual(rep["unreadable"], 0)
+        rows = [tr1(R[1], "action", "**B**", True, variant="reasoning")]
+        (c,), _, _ = D.build(self.dcfg(rows, variant="reasoning"))
+        self.assertEqual(c.messages[-1]["content"], "B")
+        with self.assertRaises(D.TraceError):  # a direct call on an unreadable completion
+            D.tier1_conversation(tr1(R[0], "action", "no idea", False, variant="reasoning"), R[0], "reasoning")
 
     def test_strict_letter_is_the_decider_rule(self):
         for text, want in (("A", "A"), ("b", "B"), ("C)", "C"), ("B.", "B"), (" A\n", None), ("\nA", None), ("(B)", None),

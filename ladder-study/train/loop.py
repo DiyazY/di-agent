@@ -321,6 +321,20 @@ def load_student(cfg: TrainConfig, device: Optional[str] = None):
     return place(model, device), tok
 
 
+def base_record(cfg: TrainConfig, model=None) -> dict:
+    """The manifest's ``base`` record: how the model that was trained was obtained. ``{"injected": false, "repo",
+    "revision"}`` when the run loads the pinned student itself (``load_student``); ``{"injected": true,
+    "name_or_path"}`` (the injected model's ``config._name_or_path``, or null) when a model was passed in (tests, the
+    Python API). The manifest's ``student_checkpoint_id``/``revision`` always name the config's pin; only this record
+    says whether those weights were the ones trained (``train/score_checkpoint.py`` requires ``injected: false``
+    for a confirmatory score)."""
+    if model is None:
+        pin = cfg.student_pin
+        return {"injected": False, "repo": pin.repo, "revision": pin.revision}
+    name = getattr(getattr(model, "config", None), "_name_or_path", None)
+    return {"injected": True, "name_or_path": name if isinstance(name, str) and name else None}
+
+
 def place(model, device: str):
     """``model`` moved to ``device`` (in place, as ``nn.Module.to`` does)."""
     return model.to(device)
@@ -587,6 +601,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
     if not data:
         raise ValueError("no training data")
     device = resolve_device(cfg.device)  # an unavailable or unknown device: refused before any model work
+    base = base_record(cfg, model)  # before the model is wrapped
     MF.check_read_hashes(cfg, read_hashes)  # before the out dir, the clock and any model work
     warm = check_warm_start(cfg, read_hashes, device) if cfg.technique in WARM_STARTED else None
     # a template refusal before any model work; the per-turn example count goes to the manifest
@@ -652,6 +667,7 @@ def run(cfg: TrainConfig, out_dir: str | os.PathLike, data: Sequence, *,
                              "n_turn_examples": n_turn_examples, "adapter_sha256": adapter_hash}
             m["budget"]["pre_charged_gpu_hours"] = budget.pre_charged_hours
             m["run_dir"] = str(out.resolve())  # a warm start checks it: a copied or moved run is refused
+            m["base"] = base  # whether the trained base was the pin loaded here or an injected model
             m["device"] = device_record(cfg.device, device, dtype)
             if device == "mps":
                 m["budget"]["note"] = MPS_BUDGET_NOTE
