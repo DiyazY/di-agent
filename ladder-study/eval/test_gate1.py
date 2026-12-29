@@ -595,6 +595,9 @@ class TestGate1Refusals(unittest.TestCase):
         forged = dataclasses.replace(self.base, bootstrap=forged_b, p_greater=pg, p_value=min(1.0, 2 * pg),
                                      ci_low=lo, ci_high=hi)
         self.refused("digest does not match", h2r=forged)
+        # the samples themselves are digested: a reordered sample set leaves every recomputed number unchanged
+        perm = dataclasses.replace(self.base, bootstrap=dataclasses.replace(b, samples=b.samples[::-1].copy()))
+        self.refused("digest does not match", h2r=perm)
 
     def test_not_h2result(self):
         self.refused("must be an H2Result", h2r={"p_value": 0.01})
