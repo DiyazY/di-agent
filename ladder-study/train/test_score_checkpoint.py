@@ -1069,5 +1069,117 @@ class TestTier2(unittest.TestCase):
                                               tokenizer=Untouchable()), "tier mismatch")
 
 
+# --- held-out mode (P-07b) -------------------------------------------------------------
+
+HELDOUT_RECS = [t1(s, i, sig, lab) for s in range(201, 204) for i, (sig, lab) in enumerate(VAL_PATTERN)]
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestHeldoutMode(Tier1Fixture):
+    """score_checkpoint.score_heldout: a P-09 scored run's checkpoint and configuration on a held-out file."""
+
+    def setUp(self):
+        super().setUp()
+        import test_classical as TC
+        self.TC = TC
+        lock = TC.lock_patch(self.root)
+        lock.start()
+        self.addCleanup(lock.stop)
+        self.test = write_jsonl(self.root / "heldout" / "test" / "tier1" / "test.jsonl", HELDOUT_RECS)
+        self.run = self.train_sft()
+        with mock.patch.object(SC.T, "_git_info", return_value=TC.FAKE_GIT):
+            (row,) = self.score(self.run)["runs"]
+        self.vdir = row["dir"]
+
+    @property
+    def analysis(self):
+        return self.TC.analysis_fixture(self.root, {"t1-sft": [self.vdir]}, [self.test])
+
+    def base(self):
+        model, tok = super().base()
+        model.config._name_or_path = "tiny-test"  # a named injected base, so the analysis run sees a base (student pin)
+        return model, tok
+
+    def heldout(self, analysis=None, path=None, split="test_sim", out="held", **kw):
+        if "model" not in kw:
+            kw["model"], kw["tokenizer"] = self.base()
+        with mock.patch.object(SC.T, "_git_info", return_value=self.TC.FAKE_GIT):
+            return SC.score_heldout(self.vdir, analysis or self.analysis, path or self.test, split,
+                                    str(self.root / out), **kw)
+
+    def forge(self, edit, name):
+        mp = Path(self.vdir) / "manifest.json"
+        m = json.loads(mp.read_text())
+        edit(m)
+        mp.write_text(json.dumps(m))
+        return self.TC.analysis_fixture(self.root, {"t1-sft": [self.vdir]}, [self.test], name=name)
+
+    def test_end_to_end_meets_the_analysis_runs_contract(self):
+        res = self.heldout()
+        preds = read_lines(res["predictions"])
+        vm = json.loads((Path(self.vdir) / "manifest.json").read_text())
+        self.assertEqual([p["item_id"] for p in preds], [r["id"] for r in HELDOUT_RECS])
+        self.assertEqual({(p["model_id"], p["technique"], p["seed"]) for p in preds},
+                         {(vm["model_id"], "sft", TRAIN_SEED)})
+        cfg = self.TC.check_with_analysis_run(self, res["manifest"], res["predictions"], self.vdir, self.test, 1, "llm")
+        self.assertEqual(cfg["adapter"]["sha256"], vm["config"]["adapter"]["sha256"])
+        self.assertIs(cfg["confirmatory"], False)
+        self.assertIn("the base model was injected", cfg["not_confirmatory_because"][0])
+
+    def test_not_a_score_checkpoint_run(self):
+        a = self.forge(lambda m: m["config"].update(task="1.2"), "a2")
+        self.assertRefused(lambda: self.heldout(analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "is not a train/score_checkpoint.py (P-09) run")
+
+    def test_adapter_must_be_the_scored_one(self):
+        a = self.forge(lambda m: m["config"]["adapter"].update(sha256="0" * 64), "a3")
+        self.assertRefused(lambda: self.heldout(analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "the training run or its adapter is not the one the validation run scored")
+
+    def test_reading_must_be_the_validation_runs(self):
+        a = self.forge(lambda m: m["config"].update(reading="after-reasoning"), "a4")
+        self.assertRefused(lambda: self.heldout(analysis=a), "configuration: ['reading']")
+
+    def test_heldout_shares_no_scenario_with_the_training_data(self):
+        p = write_jsonl(self.root / "heldout2" / "test" / "tier1" / "test.jsonl", TRAIN_RECS[:6])
+        a = self.TC.analysis_fixture(self.root, {"t1-sft": [self.vdir]}, [p], name="a5")
+        self.assertRefused(lambda: self.heldout(path=p, analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "share scenario")
+
+    def test_adapter_changed_while_scoring(self):
+        f = next(p for p in (self.run / L.ADAPTER_DIR).iterdir() if p.is_file())
+        real = PR.tier1_prediction
+
+        def touch_then(*a, **kw):
+            if not f.read_bytes().endswith(b"\n\n"):
+                f.write_bytes(f.read_bytes() + b"\n\n")
+            return real(*a, **kw)
+        with mock.patch.object(PR, "tier1_prediction", side_effect=touch_then):
+            self.assertRefused(lambda: self.heldout(), "changed while the run was scored")
+        self.assertFalse((self.root / "held").exists())
+
+    def test_validation_tier_must_be_the_training_runs(self):
+        a = self.forge(lambda m: m.update(tier=2), "a6")
+        self.assertRefused(lambda: self.heldout(analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "tier 2, its training run tier 1")
+
+    def test_generation_identity(self):
+        self.assertRefused(lambda: self.heldout(device="cpu", model=Untouchable(), tokenizer=Untouchable()),
+                           "generation: --device cpu is not the validation run's requested device")
+        a = self.forge(lambda m: m["config"]["versions"].update(peft="0.0.1"), "a7")
+        self.assertRefused(lambda: self.heldout(analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "generation: versions of ['peft']")
+
+    def test_cli(self):
+        model, tok = self.base()
+        argv = ["--validation-run", self.vdir, "--analysis-manifest", self.analysis, "--heldout", self.test,
+                "--heldout-split", "test_sim", "--out", str(self.root / "cli")]
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(SC.T, "_git_info",
+                                                                          return_value=self.TC.FAKE_GIT):
+            self.assertEqual(SC.main(argv, model=model, tokenizer=tok), 0)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            SC.main(argv + ["--run", str(self.run)], model=model, tokenizer=tok)
+
+
 if __name__ == "__main__":
     unittest.main()

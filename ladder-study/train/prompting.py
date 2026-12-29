@@ -118,6 +118,13 @@ Guards (both tiers; house style of ``train/classical.py``)
   the pinned default student loaded by the runner; with an injected model (tests) it is false, and the
   student checkpoint id is the model's ``config._name_or_path`` (or null) with a null revision. ``<out>/prompting-tier<tier>-<student>.json`` indexes the
   invocation.
+
+Held-out mode (P-07b, ``run_heldout``; ``--validation-run`` ``--analysis-manifest`` ``--heldout`` ``--heldout-split``)
+---------------------------------------------------------------------------------------------------------------
+Scores one frozen held-out file with a selected Task 1.2 validation run's configuration for the analysis run: guards
+and output shape in ``train/heldout.py``; variant, shots (re-selected from the recorded train file), decoding, chat
+template, student and prompt come from the validation run and a differing value is refused. Tier-1 runs record
+``reading: "first-token"`` (``READING``), which the analysis run requires of a tier-1 LLM.
 """
 
 from __future__ import annotations
@@ -141,6 +148,7 @@ import common  # noqa: E402  (pilot)
 import gold  # noqa: E402  (snapshots_digest, as the D-19(i) build records it)
 import gate as G  # noqa: E402  (eval)
 import harness as H  # noqa: E402
+import heldout as HO  # noqa: E402  (P-07b held-out mode, shared with score_checkpoint.py and classical.py)
 import loop as L  # noqa: E402
 import metrics as M  # noqa: E402
 import prompts as P  # noqa: E402
@@ -176,6 +184,7 @@ LETTER_RULE = ("tier1_llm.letter_probs on the top-10 next tokens of log_softmax(
 CONSTRAINED_RULE = ("next token restricted to the question's option-letter token ids: log_softmax over those logits "
                     "only, read by tier1_llm.letter_probs (option mass 1 by construction)")
 SEED_DEPENDENCE = "none: greedy decoding (temperature 0); seed is a recorded parameter (0)"
+READING = "first-token"  # the letter is read at the first generated position (eval/analysis_run's tier-1 identity)
 
 
 class Refused(RuntimeError):
@@ -465,7 +474,7 @@ def _now() -> str:
 
 def versions() -> dict:
     v = {"python": platform.python_version()}
-    for mod in ("torch", "transformers", "tokenizers"):
+    for mod in ("torch", "transformers", "tokenizers", "peft"):
         try:
             v[mod] = __import__(mod).__version__
         except ImportError:
@@ -587,6 +596,8 @@ def _guarded(fn) -> dict:
         return fn()
     except Refused:
         raise
+    except HO.HeldoutRefused as e:
+        raise Refused(f"held-out mode: {e}") from e
     except (ValueError, T.TrackingError, H.DataError, H.HeldOutError, common.HeldOutRefused, G.GateUnavailable,
             G.GateError, RO.ToolServerError, OSError, subprocess.CalledProcessError) as e:
         raise Refused(f"{type(e).__name__}: {e}") from e
@@ -670,7 +681,7 @@ def _run_tier1(train_path, val_path, out_dir, variants, student, device, model, 
                "confirmatory_source": CONFIRMATORY_SOURCE, "student": student,
                "renderer": sft.RENDERER, "prompt": P.DECIDE_PROMPT + "/" + sft.RENDERER,
                "decoding": {"greedy": True, "temperature": 0, "max_tokens": 1, "top_logprobs": TOP_LOGPROBS},
-               "chat_template": template_record(tokenizer, False),
+               "chat_template": template_record(tokenizer, False), "reading": READING,
                "letter_rule": CONSTRAINED_RULE if v == "constrained" else LETTER_RULE,
                "calibration": CALIBRATION, "seed_dependence": SEED_DEPENDENCE,
                "n_train": len(train), "n_val": len(val), "versions": versions(),
@@ -818,9 +829,149 @@ def _write(out: Path, plans: list, index: dict, idx_name: str, n: int) -> dict:
     return index
 
 
+# --- held-out mode (P-07b) -------------------------------------------------------------
+
+# what a held-out manifest repeats from its validation run's config (heldout.py: the compared keys are checked first)
+HELDOUT_VERSIONS = ("torch", "transformers", "tokenizers", "peft")  # what generates (heldout.check_versions)
+HELDOUT_INHERIT = ("technique", "tier", "variant", "reading", "decoding", "chat_template", "letter_rule", "renderer",
+                   "prompt", "student", "shots", "letter_token_ids", "confirmatory_source", "seed_dependence", "prompts",
+                   "explain_prompt_sha256", "tool_budget")
+
+
+def run_heldout(validation_run: str, analysis_manifest: str, heldout_path: str, split: str, out_dir: str, *,
+                device: Optional[str] = None, real_candidates: Optional[str] = None, labelgen: Optional[str] = None,
+                snapshots: Optional[str] = None, explain_prompt: Optional[str] = None, model=None, tokenizer=None,
+                repo_dir=STUDY.parent, allow_unpinned_gate: bool = False) -> dict:
+    """P-07b: score one frozen held-out file with the configuration of ``validation_run`` (a Task 1.2 run that is
+    one of ``analysis_manifest``'s selected runs); ``train/heldout.py`` holds the guards and the output shape.
+    Variant, shots, decoding, chat template, student, prompt (and at tier 2 the explain prompt, the tool budgets and
+    registries, the per-turn token cap) come from the validation run; ``labelgen``/``snapshots``/``explain_prompt``
+    are inputs whose sha256s must be the recorded ones."""
+    return _guarded(lambda: _heldout(validation_run, analysis_manifest, heldout_path, split, out_dir, device,
+                                     real_candidates, labelgen, snapshots, explain_prompt, model, tokenizer, repo_dir,
+                                     allow_unpinned_gate))
+
+
+def _heldout(validation_run, analysis_manifest, path, split, out_dir, device, real_candidates, labelgen, snapshots,
+             explain_prompt, model, tokenizer, repo_dir, allow_unpinned_gate) -> dict:
+    analysis = HO.load_analysis(analysis_manifest)
+    val = HO.load_validation(validation_run, analysis)
+    vm, vcfg = val["manifest"], val["config"]
+    if vcfg.get("task") != TASK or vm["technique"] not in set(TECHNIQUE.values()) | {TIER2_TECHNIQUE}:
+        raise Refused(f"held-out mode: validation run: {vm['run_id']!r} is not a train/prompting.py (Task 1.2) run "
+                      f"(task {vcfg.get('task')!r}, technique {vm['technique']!r})")
+    student = vcfg.get("student")
+    device = HO.validation_device(val, device)
+    _check_common_args(student, device)
+    HO.check_code(val, repo_dir)
+    HO.check_versions(val, versions(), HELDOUT_VERSIONS)
+    tier = int(vm["tier"])
+    heldout = HO.load_heldout_file(path, split, tier, analysis, real_candidates)
+    rd = HO.preflight(out_dir, val, split)
+    started, t0 = _now(), time.perf_counter()
+    if tier == 1:
+        if labelgen or snapshots or explain_prompt:
+            raise Refused("held-out mode: --labelgen, --snapshots and --explain-prompt are tier-2 arguments; the "
+                          "validation run is tier 1")
+        for r in heldout["records"]:
+            if r.get("renderer") != sft.RENDERER or not isinstance(r.get("rendering"), str) or not r["rendering"]:
+                raise Refused(f"held-out mode: held-out file: record {r.get('id')!r} has no {sft.RENDERER} rendering")
+        variant = vcfg.get("variant")
+        if variant not in VARIANTS:
+            raise Refused(f"held-out mode: validation run: variant {variant!r} is not one of {VARIANTS}")
+        shots = ids = None
+        if variant == "4shot":
+            src = (vcfg.get("shots") or {}).get("source")
+            rows = {r["path"]: r["sha256"] for r in vm["datasets"]}
+            if src not in rows:
+                raise Refused(f"held-out mode: configuration: the validation run's shot source {src!r} is not one of "
+                              "its datasets")
+            train, train_sha = load_file(src, "train", 1)
+            if train_sha != rows[src]:
+                raise Refused(f"held-out mode: configuration: the shot source {src} changed since the validation run")
+            shots, ids = select_shots(train, heldout["records"])
+            if ids != (vcfg.get("shots") or {}).get("ids"):
+                raise Refused("held-out mode: configuration: the 4 shots are not the validation run's")
+        ptext = tier1_prompt_text(variant, shots)
+        if hashlib.sha256(ptext.encode("utf-8")).hexdigest() != vm["prompt_sha256"]:
+            raise Refused("held-out mode: configuration: the prompt this run would send hashes differently from the "
+                          "validation run's prompt_sha256")
+        model, tokenizer, resolved, injected = _model(student, device, model, tokenizer)
+        HO.check_device(val, L.device_record(device, resolved, L.base_dtype(model)))
+        ident = identity(student, model, injected)
+        tech = vm["technique"]
+        letter_ids = letter_token_ids(tokenizer) if variant == "constrained" else None
+        if letter_ids is not None and vcfg.get("letter_token_ids") != {P.LETTERS[i]: t for i, t in enumerate(letter_ids)}:
+            raise Refused("held-out mode: configuration: the option-letter token ids differ from the validation run's")
+        mine = {"variant": variant, "reading": READING, "renderer": sft.RENDERER, "student": student,
+                "prompt": P.DECIDE_PROMPT + "/" + sft.RENDERER, "chat_template": template_record(tokenizer, False),
+                "decoding": {"greedy": True, "temperature": 0, "max_tokens": 1, "top_logprobs": TOP_LOGPROBS},
+                "letter_rule": CONSTRAINED_RULE if variant == "constrained" else LETTER_RULE,
+                "thinking": TEMPLATE_KWARGS["enable_thinking"]}
+        HO.check_configuration(val, mine, {"model_id": ident["model_id"], "student_checkpoint_id": ident["checkpoint_id"],
+                                           "student_checkpoint_revision": ident["revision"], "technique": tech,
+                                           "seed": SEED, "tier": 1}, vm["prompt_sha256"])
+        local = LocalModel(model, tokenizer)
+        if variant == "constrained":
+            be = ConstrainedBackend(local, ident["model_id"], letter_ids)
+        else:
+            be = T1.LogprobsBackend(ident["model_id"], post=local.post, keep_alive=None, shots=shots,
+                                    top_logprobs=TOP_LOGPROBS)
+        preds = [tier1_prediction(r, ident["model_id"], tech, be.decide(r)) for r in heldout["records"]]
+        extra = {}
+    else:
+        if not (snapshots and labelgen):
+            raise Refused("held-out mode: a tier-2 validation run needs --snapshots (the held-out set's) and --labelgen")
+        trained_regs = sorted(vcfg.get("registries") or {})
+        explain, labelgen, lg, gate_pinned, prompts, registries = tier2_setup(heldout["records"], snapshots, labelgen,
+                                                                               explain_prompt, allow_unpinned_gate)
+        HO.check_tier2_inputs(val, explain, lg, registries)
+        ptext = tier2_prompt_text(explain, labelgen, trained_regs)
+        if hashlib.sha256(ptext.encode("utf-8")).hexdigest() != vm["prompt_sha256"]:
+            raise Refused("held-out mode: configuration: the prompt this run would send hashes differently from the "
+                          "validation run's prompt_sha256")
+        max_new = (vcfg.get("decoding") or {}).get("max_new_tokens")
+        if isinstance(max_new, bool) or not isinstance(max_new, int) or max_new < 1:
+            raise Refused(f"held-out mode: validation run: decoding.max_new_tokens {max_new!r}")
+        model, tokenizer, resolved, injected = _model(student, device, model, tokenizer)
+        HO.check_device(val, L.device_record(device, resolved, L.base_dtype(model)))
+        ident = identity(student, model, injected)
+        tech = vm["technique"]
+        mine = {"variant": TIER2_VARIANT, "student": student, "chat_template": template_record(tokenizer, True),
+                "decoding": {"greedy": True, "temperature": 0, "max_new_tokens": max_new},
+                "thinking": TEMPLATE_KWARGS["enable_thinking"]}
+        HO.check_configuration(val, mine, {"model_id": ident["model_id"], "student_checkpoint_id": ident["checkpoint_id"],
+                                           "student_checkpoint_revision": ident["revision"], "technique": tech,
+                                           "seed": SEED, "tier": 2}, vm["prompt_sha256"])
+        snaps = gold.snapshots_digest(snapshots, [t["snapshot_id"] for t in heldout["records"]])
+        policy = GreedyPolicy(model, tokenizer, max_new)
+        preds = tier2_predictions(policy, tokenizer, prompts, labelgen, ident["model_id"], tech)
+        RO.verify_labelgen(lg, registries)
+        check_snapshots(snapshots, heldout["records"], snaps)
+        extra = {"labelgen": lg, "gate_pinned": gate_pinned, "registries_used": registries,
+                 "snapshots": str(Path(snapshots).resolve()), **snaps}
+    seconds = time.perf_counter() - t0
+    HO.guard_predictions(heldout, preds)
+    why = []
+    if not ident["confirmatory"]:
+        why.append("this run's model is not the runner-loaded pinned default student (injected or another size)")
+    if vcfg.get("confirmatory") is not True:
+        why.append(f"the validation run records confirmatory {vcfg.get('confirmatory')!r}")
+    if tier == 2 and extra.get("gate_pinned") is not True:
+        why.append("the tool server is not the pinned labelgen release")
+    pbytes = predictions_bytes(preds)
+    m = HO.build_manifest(val=val, analysis=analysis, heldout=heldout, preds_bytes=pbytes,
+                          inherited={k: vcfg[k] for k in HELDOUT_INHERIT if k in vcfg}, confirmatory=not why,
+                          not_confirmatory_because=why, prompt_text=ptext, repo_dir=repo_dir, started=started,
+                          seconds=seconds, gpu_hours=seconds / 3600 if resolved == "cuda" else 0.0,
+                          extra={**extra, "versions": versions(), "model_injected": injected,
+                                 "device": L.device_record(device, resolved, L.base_dtype(model))})
+    return HO.write(rd, pbytes, m)
+
+
 def main(argv=None, **inject) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--tier", type=int, choices=[1, 2], required=True)
+    ap.add_argument("--tier", type=int, choices=[1, 2], help="required except in held-out mode (taken from the run)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--split", help="tier 1: split directory holding tier1/train.jsonl and tier1/val.jsonl")
     ap.add_argument("--train", help="tier 1: <split>/tier1/train.jsonl (instead of --split)")
@@ -831,12 +982,32 @@ def main(argv=None, **inject) -> int:
     ap.add_argument("--labelgen", help="tier 2: labelgen built at STUDY.lock's di_agent_commit (tools + gate)")
     ap.add_argument("--explain-prompt", help="tier 2: the filled explain-v2 prompt (Explain tasks)")
     ap.add_argument("--max-new-tokens", type=int, default=TIER2_MAX_NEW_TOKENS, help="tier 2: per turn")
-    ap.add_argument("--device", default="auto", choices=DEVICES)
+    ap.add_argument("--device", default=None, choices=DEVICES,
+                    help="default auto; held-out mode: the validation run's (another value is refused)")
     ap.add_argument("--student", default=DEFAULT_STUDENT, choices=STUDENT_KEYS,
                     help="the pinned student (default the plan's 1.7B; another size is not confirmatory)")
+    ap.add_argument("--validation-run", help="held-out mode (P-07b): the selected Task 1.2 validation run directory")
+    ap.add_argument("--analysis-manifest", help="held-out mode: the analysis run's manifest (selected_configs)")
+    ap.add_argument("--heldout", help="held-out mode: the frozen held-out file to score")
+    ap.add_argument("--heldout-split", choices=HO.SPLITS, help="held-out mode: which split --heldout is")
+    ap.add_argument("--real-candidates", help="held-out mode, real tier 2: the frozen candidates.jsonl")
     a = ap.parse_args(argv)
+    heldout_args = (a.validation_run, a.analysis_manifest, a.heldout, a.heldout_split, a.real_candidates)
     try:
-        if a.tier == 1:
+        if any(heldout_args):
+            if a.tier or a.split or a.train or a.val or a.tasks or a.student != DEFAULT_STUDENT \
+                    or a.variants != ",".join(VARIANTS) or a.max_new_tokens != TIER2_MAX_NEW_TOKENS:
+                ap.error("held-out mode takes its tier, variant, student, data and decoding from --validation-run; "
+                         "give only --validation-run, --analysis-manifest, --heldout, --heldout-split, --out, --device "
+                         "(tier 2: --snapshots, --labelgen, --explain-prompt; real tier 2: --real-candidates)")
+            if not (a.validation_run and a.analysis_manifest and a.heldout and a.heldout_split):
+                ap.error("held-out mode needs --validation-run, --analysis-manifest, --heldout and --heldout-split")
+            index = run_heldout(a.validation_run, a.analysis_manifest, a.heldout, a.heldout_split, a.out,
+                                device=a.device, real_candidates=a.real_candidates, labelgen=a.labelgen,
+                                snapshots=a.snapshots, explain_prompt=a.explain_prompt, **inject)
+        elif a.tier is None:
+            ap.error("--tier is required (or held-out mode: --validation-run ...)")
+        elif a.tier == 1:
             if a.tasks or a.snapshots or a.labelgen or a.explain_prompt:
                 ap.error("--tasks, --snapshots, --labelgen and --explain-prompt are tier-2 arguments")
             if a.split and (a.train or a.val) or not a.split and not (a.train and a.val):
@@ -844,14 +1015,14 @@ def main(argv=None, **inject) -> int:
             train = a.train or os.path.join(a.split, "tier1", "train.jsonl")
             val = a.val or os.path.join(a.split, "tier1", "val.jsonl")
             index = run_tier1(train, val, a.out, [v for v in a.variants.split(",") if v], student=a.student,
-                              device=a.device, **inject)
+                              device=a.device or "auto", **inject)
         else:
             if a.split or a.train or a.val:
                 ap.error("--split, --train and --val are tier-1 arguments; tier 2 takes --tasks")
             if not (a.tasks and a.snapshots and a.labelgen):
                 ap.error("tier 2 needs --tasks, --snapshots and --labelgen")
             index = run_tier2(a.tasks, a.snapshots, a.labelgen, a.explain_prompt, a.out, student=a.student,
-                              device=a.device, max_new_tokens=a.max_new_tokens, **inject)
+                              device=a.device or "auto", max_new_tokens=a.max_new_tokens, **inject)
     except Refused as e:
         print(f"prompting: {e}", file=sys.stderr)
         return 2

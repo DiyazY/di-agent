@@ -99,6 +99,45 @@ Out of scope: the `prompting-constrained` tier-1 variant (P-03 measures the conf
 row per item, warm-up rows flagged), `manifest.json` (`track`), and outside a real-set run `predictions.jsonl`,
 `harness_summary.json` and, for the LLM, `server.log`.
 
+## Task 2.2 results file
+
+```sh
+python ladder-study/deploy/tier1-latency/latency.py ratios --analysis-manifest results/stage1/manifest.json \
+    --inputs results/stage1/inputs.json --gbt rpi4=<dir> --gbt jetson_8gb=<dir> \
+    --llm rpi4=<config id>=<dir> --llm jetson_8gb=<config id>=<dir> [one --llm per tier-1 LLM arm and machine] \
+    [--best-llm-list <["config id", ...]>] --out results/stage2/tier1_latency.json
+```
+
+From saved `<out>` directories it writes the file `eval/analysis_run.py` reads as `h1_latency_results`:
+`{"task": "2.2", "ratios_by_arm": {machine: {config_id: ratio}}, "ratios": {machine: minimum}, "confirmatory": bool,
+"not_confirmatory_because": [...], "analysis_manifest": {path, sha256}, "inputs": {...}, ...}`. Per LLM arm and machine
+the ratio is that arm's median latency per decision / GBT's on the same machine. The analysis run refuses a file made
+against another analysis manifest, refuses one that lacks a ratio for any tier-1 LLM arm, and gives
+`stats.h1_verdict` the per-arm ratios (H1 row: "for every X ... latency ratio >= 100 on both machines"; the minimum
+in `ratios` is descriptive only). Checks here:
+
+- the configurations come from the analysis run, not the operator: `--analysis-manifest` (its `selected_configs`)
+  and `--inputs` (the analysis inputs spec; each listed run's manifest re-hashed to its selected `manifest_sha256`
+  and of the spec's tier); the arms are exactly the spec's tier-1 LLM configurations, or exactly `--best-llm-list`,
+  whose ids must all be tier-1 LLM configurations of that run (an invented, tier-2 or classical id is refused; such a
+  partial file is `arms_complete: false`, and the analysis run refuses it);
+- each directory's `summary.json` equals its manifest's config; `latency.jsonl` hashes to `latency_jsonl_sha256` and
+  gives the summary's median again; malformed results are refused (exit 2), never a traceback;
+- GBT is the LightGBM classical arm and measured a run of the spec's `gbt_config` (run_id and manifest sha256); a
+  GBT other than `classical-temperature` is not confirmatory;
+- every LLM result is the llm arm of its configuration, of the configuration's prompt variant; one GGUF per
+  configuration, the same on both machines, never shared; the same arms on both machines;
+- machine identity from the results' own host record (`TASK22_MACHINE_RULE`): rpi4 = aarch64 with a device-tree (or
+  CPU) model "Raspberry Pi 4..."; jetson_8gb = aarch64, device-tree model containing "Jetson", 6-9 GiB memory (an x86
+  host or swapped machines are refused); GBT and LLMs of one machine share a host, the two machines do not;
+- one items file across all results.
+
+`confirmatory` is true only when every result is confirmatory under the rules above, each is a `--real-set-run`
+(Task 2.2: "over the real set"), and GBT is `classical-temperature`. Every input's sha256 is recorded; an existing
+`--out` is never overwritten. `host_facts` records `/proc/device-tree/model` for the machine check (results measured
+before it lack the field and must be re-measured). The GGUF build record does not yet name its source checkpoint, so
+the GGUF-to-configuration binding is by configuration id, prompt variant and one digest per configuration.
+
 ## Tests
 
 ```sh

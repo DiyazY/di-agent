@@ -592,3 +592,52 @@ conversation (they fail loudly, never silently).
 **Next slice:** D-18 is implemented (tier-1 reward, tier-1 GRPO, tier-1 DPO/distillation rejection); D-19(i) is
 implemented (tier-2 gold trajectories, tier-2 SFT: the tier-2 DPO/GRPO warm start); a batched or vLLM generation path if
 the HF sampler is too slow under the cap.
+
+## Held-out mode (P-07b; `heldout.py`)
+
+The analysis run (`eval/analysis_run.py`, Task 1.10) scores held-out predictions once; the runners write them, each
+from one selected validation run's configuration:
+
+```sh
+python ladder-study/train/classical.py --validation-run <classical run dir> --analysis-manifest results/stage1/manifest.json \
+    --heldout <frozen tier-1 file> --heldout-split test_sim|real|sensitivity --out <dir>
+python ladder-study/train/prompting.py --validation-run <prompting run dir> --analysis-manifest ... --heldout ... \
+    --heldout-split ... --out <dir> [--device ...] [tier 2: --snapshots <held-out snapshots> --labelgen ... --explain-prompt ...]
+python ladder-study/train/score_checkpoint.py --validation-run <scored run dir (<training run>-val)> --analysis-manifest ... \
+    --heldout ... --heldout-split ... --out <dir> [--device ...] [tier 2: as prompting; real tier 2: --real-candidates]
+```
+
+Guards (each a `held-out mode: <guard>: ...` refusal, before any model work unless it needs the model): the analysis
+manifest is what phase 1 loads (`analysis_run.load_analysis_manifest`); `ANALYSIS_MANIFEST_RULE`: it is
+`<STUDY.lock dir>/results/stage1/manifest.json` and no other analysis manifest (a `manifest.json` anywhere under
+`results/stage1` with `analysis_run: true` and a `config.audit` object) exists there; phase 1 has not started there (no
+ledger), and its selected-configs file is unchanged (the analysis run in turn refuses held-out manifests generated
+under another analysis manifest); the validation run is finished, not an analysis run, and its run_id + manifest sha256 are one of the
+selected runs (at its seed), of that entry's technique; the held-out file is a held-out path and exactly one of the
+analysis manifest's datasets (path + sha256); `--heldout-split real` exactly for a real-set file; real records are
+verified against the frozen candidates from the bytes read (no copy is written; real Explain items are not scored)
+and the predictions pass `harness.guard_real_predictions` (C-09). The configuration is the validation run's: the
+runner computes what it would record (variant, reading, decoding, chat template and thinking flag, letter rule,
+renderer, prompt, student, checkpoint id, adapter sha256) and refuses any key that differs from, or is recorded on
+only one side of, the validation run, and refuses an identity (model_id, student pin, technique, seed, tier,
+prompt_sha256) that differs; at tier 2 the explain prompt, labelgen binary and registries must be the validation
+run's. Generation identity: the checkout is at the validation run's git commit (a dirty tree, here or recorded by the
+validation run -- `git_dirty` not false -- makes the output non-confirmatory, with the reason), the generating libraries (torch, transformers, tokenizers, peft; classical: numpy, scipy,
+scikit-learn, lightgbm) are the recorded versions, and the device is the validation run's (`--device` may only repeat
+it; requested, resolved, class and dtype compared); a validation run that records none of this is refused.
+`prompting.py` re-selects the 4 shots from the recorded train file (same sha256, same ids, none among the held-out
+items); `score_checkpoint.py` re-verifies the training run from `lineage.run_dir` (same manifest and adapter sha256)
+and its scenario-disjointness from the held-out file; `classical.py` reloads the saved model (`score_saved`, hashes
+checked) and writes raw p (the analysis run applies `T_all`, D-16). Items: tier 1 not settled by tier 0, tier 1,
+review; tier 2 every record (real: review tasks only).
+
+Output `<out>/<validation run_id>-<split>/{predictions.jsonl, manifest.json}` (no harness summary: the analysis run
+scores), the manifest meeting `analysis_run.HELDOUT_MANIFEST_FIELDS`: `analysis_run` true with the analysis
+manifest's selected-configs file, datasets = the held-out file, `config.predictions_sha256`, `config.validation_run`
+`{run_id, manifest_sha256}`, `config.calibration` `"none: ..."`, `config.confirmatory` (this run's rule AND the
+validation run's; classical: `CONFIRMATORY_RULE`, true only for `classical-temperature`, also recorded on every
+classical validation run since P-07b), the compared keys copied from the validation run. Since P-07b
+`prompting.py` tier-1 runs record `reading: "first-token"` and classical runs a `prompt_sha256` (of the feature
+definition, `classical.feature_text`), both of which the analysis run requires; validation runs written before then
+must be re-run to be scored.
+

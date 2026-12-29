@@ -105,6 +105,11 @@ it is opened), must still hash to its manifest's record, and must share no scena
 (``prompting._plan`` / ``_write``): predictions, in-memory harness evaluation and manifest are computed before
 anything is written; an existing run directory or index is refused before model work; a refusal is
 ``prompting.Refused`` (CLI exit 2, a message, nothing written).
+
+Held-out mode (P-07b, ``score_heldout``): one frozen held-out file scored with a selected scored run's checkpoint
+(re-verified from its ``lineage.run_dir``: same manifest and adapter sha256) and configuration (reading, decoding,
+reasoning cap, chat template, prompt; tier 2 also explain prompt, labelgen, registries); guards and output shape in
+``train/heldout.py``. ``confirmatory`` = ``confirmatory_status`` now AND the validation run's.
 """
 
 from __future__ import annotations
@@ -129,6 +134,7 @@ import distill  # noqa: E402  (prompt_text: what every technique's manifest hash
 import gate as G  # noqa: E402
 import gold  # noqa: E402
 import harness as H  # noqa: E402
+import heldout as HO  # noqa: E402  (P-07b held-out mode)
 import loop as L  # noqa: E402
 import manifest as MF  # noqa: E402
 import prompts as P  # noqa: E402
@@ -730,9 +736,147 @@ def _score(run_dir, out_dir, val, tasks, snapshots, labelgen, explain_prompt, de
                      index_name(run_id), len(recs))
 
 
+# --- held-out mode (P-07b) -------------------------------------------------------------
+
+HELDOUT_INHERIT = ("technique", "tier", "variant", "reading", "decoding", "chat_template", "letter_rule", "renderer",
+                   "prompt", "student", "adapter", "checkpoint_id", "lineage", "training_prompt_sha256",
+                   "confirmatory_rule", "decision", "separator", "seed_dependence", "prompts", "explain_prompt_sha256",
+                   "tool_budget", "sent_vs_trained")
+
+
+def score_heldout(validation_run: str, analysis_manifest: str, heldout_path: str, split: str, out_dir: str, *,
+                  device: Optional[str] = None, real_candidates: Optional[str] = None, labelgen: Optional[str] = None,
+                  snapshots: Optional[str] = None, explain_prompt: Optional[str] = None, model=None, tokenizer=None,
+                  repo_dir=PR.STUDY.parent, allow_unpinned_gate: bool = False) -> dict:
+    """P-07b: score one frozen held-out file with the checkpoint and configuration of ``validation_run`` (a P-09
+    scored run that is one of ``analysis_manifest``'s selected runs). The training run is re-verified from the
+    validation run's ``lineage.run_dir`` (``verify_training_run``) and must be the one it scored (manifest and adapter
+    sha256); reading, decoding, reasoning cap, chat template, prompt and (tier 2) explain prompt, labelgen and
+    registries come from the validation run. ``confirmatory`` is ``confirmatory_status`` now AND the validation run's.
+    Guards and output shape: ``train/heldout.py``."""
+    return PR._guarded(lambda: _score_heldout(validation_run, analysis_manifest, heldout_path, split, out_dir, device,
+                                              real_candidates, labelgen, snapshots, explain_prompt, model, tokenizer,
+                                              repo_dir, allow_unpinned_gate))
+
+
+def _score_heldout(validation_run, analysis_manifest, path, split, out_dir, device, real_candidates, labelgen,
+                   snapshots, explain_prompt, model, tokenizer, repo_dir, allow_unpinned_gate) -> dict:
+    if (model is None) != (tokenizer is None):
+        raise Refused("inject both a model and a tokenizer, or neither")
+    analysis = HO.load_analysis(analysis_manifest)
+    val = HO.load_validation(validation_run, analysis)
+    vm, vcfg = val["manifest"], val["config"]
+    if vcfg.get("task") != TASK:
+        raise Refused(f"held-out mode: validation run: {vm['run_id']!r} is not a train/score_checkpoint.py (P-09) run "
+                      f"(task {vcfg.get('task')!r})")
+    device = HO.validation_device(val, device)
+    if device not in C.DEVICES:
+        raise Refused(f"device must be one of {C.DEVICES}, got {device!r}")
+    HO.check_code(val, repo_dir)
+    HO.check_versions(val, PR.versions(), PR.HELDOUT_VERSIONS)
+    lin = vcfg.get("lineage") or {}
+    run = verify_training_run(lin.get("run_dir") or "")
+    if run.manifest_sha256 != lin.get("manifest_sha256") or run.adapter_sha256 != (vcfg.get("adapter") or {}).get(
+            "sha256"):
+        raise Refused("held-out mode: configuration: the training run or its adapter is not the one the validation run "
+                      "scored (manifest or adapter sha256 differs)")
+    tier = run.tier
+    if str(vm["tier"]) != str(tier):
+        raise Refused(f"held-out mode: validation run: tier {vm['tier']!r}, its training run tier {tier}")
+    heldout = HO.load_heldout_file(path, split, tier, analysis, real_candidates)
+    recs = heldout["records"]
+    check_disjoint(run, recs)
+    explain = lg = gate_pinned = prompts = registries = None
+    if tier == 2:
+        if not (snapshots and labelgen):
+            raise Refused("held-out mode: a tier-2 run needs --snapshots (the held-out set's) and --labelgen")
+        explain, labelgen, lg, gate_pinned, prompts, registries = PR.tier2_setup(recs, snapshots, labelgen,
+                                                                                 explain_prompt, allow_unpinned_gate)
+        HO.check_tier2_inputs(val, explain, lg, registries)
+    elif snapshots or labelgen or explain_prompt:
+        raise Refused("held-out mode: --snapshots, --labelgen and --explain-prompt are tier-2 arguments; this run is "
+                      "tier 1")
+    train_prompt_sha = check_prompt(run, explain)
+    after_reasoning = tier == 1 and run.manifest["config"].get("distill_variant") == "reasoning"
+    dec = vcfg.get("decoding") or {}
+    rd = HO.preflight(out_dir, val, split)
+    tech = arm_technique(run.manifest)
+    started, t0 = PR._now(), time.perf_counter()
+    base, tokenizer, resolved, injected = PR._model(run.student, device, model, tokenizer)
+    HO.check_device(val, L.device_record(device, resolved, L.base_dtype(base)))
+    confirmatory, why = confirmatory_status(run, injected, gate_pinned)
+    model = load_adapter(base, run)
+    ident = PR.identity(run.student, base, injected)
+    ident = {**ident, "model_id": f"{ident['model_id']}+{run.run_id}@{run.adapter_sha256[:12]}"}
+    checkpoint_id = f"{run.run_id}@{run.adapter_sha256}"
+    common = {"student": run.student, "checkpoint_id": checkpoint_id, "adapter_sha256": run.adapter_sha256}
+    if tier == 1:
+        local = PR.LocalModel(model, tokenizer)
+        if after_reasoning:
+            cap = dec.get("reasoning_cap")
+            if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+                raise Refused(f"held-out mode: validation run: decoding.reasoning_cap {cap!r}")
+            be = AfterReasoningBackend(local, ident["model_id"], cap)
+            mine = {**common, "reading": READING_AFTER_REASONING, "letter_rule": AFTER_REASONING_RULE,
+                    "decoding": {"greedy": True, "temperature": 0, "reasoning_cap": cap,
+                                 "reasoning_cap_why": REASONING_CAP_WHY, "top_logprobs": PR.TOP_LOGPROBS},
+                    "chat_template": {**PR.template_record(tokenizer, False), "kwargs": dict(THINKING_ON)},
+                    "thinking": True}
+            ptext = PR.canonical({**json.loads(PR.tier1_prompt_text("zeroshot", None)),
+                                  "decoding": AFTER_REASONING_RULE, "reasoning_cap": cap})
+        else:
+            be = T1.LogprobsBackend(ident["model_id"], post=local.post, keep_alive=None, shots=None,
+                                    top_logprobs=PR.TOP_LOGPROBS)
+            mine = {**common, "reading": "first-token", "letter_rule": PR.LETTER_RULE,
+                    "decoding": {"greedy": True, "temperature": 0, "max_tokens": 1, "top_logprobs": PR.TOP_LOGPROBS},
+                    "chat_template": PR.template_record(tokenizer, False), "thinking": False}
+            ptext = PR.tier1_prompt_text("zeroshot", None)
+        mine.update(variant="zeroshot", renderer=sft.RENDERER, prompt=P.DECIDE_PROMPT + "/" + sft.RENDERER)
+        HO.check_configuration(val, mine, {"model_id": ident["model_id"], "student_checkpoint_id": ident["checkpoint_id"],
+                                           "student_checkpoint_revision": ident["revision"], "technique": tech,
+                                           "seed": run.seed, "tier": 1},
+                               hashlib.sha256(ptext.encode("utf-8")).hexdigest())
+        decided = [be.decide(r) for r in recs]
+        preds = [{**PR.tier1_prediction(r, ident["model_id"], tech, d), "seed": run.seed} for r, d in zip(recs, decided)]
+        recheck_adapter(run)
+        extra = {"reasoning": reasoning_counts(decided)} if after_reasoning else {}
+    else:
+        max_new = dec.get("max_new_tokens")
+        if isinstance(max_new, bool) or not isinstance(max_new, int) or max_new < 1:
+            raise Refused(f"held-out mode: validation run: decoding.max_new_tokens {max_new!r}")
+        ptext = PR.tier2_prompt_text(explain, labelgen, sorted(vcfg.get("registries") or {}))
+        mine = {**common, "variant": PR.TIER2_VARIANT, "chat_template": PR.template_record(tokenizer, True),
+                "decoding": {"greedy": True, "temperature": 0, "max_new_tokens": max_new}, "thinking": False}
+        HO.check_configuration(val, mine, {"model_id": ident["model_id"], "student_checkpoint_id": ident["checkpoint_id"],
+                                           "student_checkpoint_revision": ident["revision"], "technique": tech,
+                                           "seed": run.seed, "tier": 2},
+                               hashlib.sha256(ptext.encode("utf-8")).hexdigest())
+        snaps = gold.snapshots_digest(snapshots, [t["snapshot_id"] for t in recs])
+        policy = PR.GreedyPolicy(model, tokenizer, max_new)
+        preds = PR.tier2_predictions(policy, tokenizer, prompts, labelgen, ident["model_id"], tech, run.seed)
+        recheck_adapter(run)
+        PR.RO.verify_labelgen(lg, registries)
+        PR.check_snapshots(snapshots, recs, snaps)
+        extra = {"labelgen": lg, "gate_pinned": gate_pinned, "registries_used": registries,
+                 "snapshots": str(Path(snapshots).resolve()), **snaps}
+    seconds = time.perf_counter() - t0
+    HO.guard_predictions(heldout, preds)
+    if vcfg.get("confirmatory") is not True:
+        why = why + [f"the validation run records confirmatory {vcfg.get('confirmatory')!r}"]
+    pbytes = HO.predictions_bytes(preds)
+    m = HO.build_manifest(val=val, analysis=analysis, heldout=heldout, preds_bytes=pbytes,
+                          inherited={k: vcfg[k] for k in HELDOUT_INHERIT if k in vcfg}, confirmatory=not why,
+                          not_confirmatory_because=why, prompt_text=ptext, repo_dir=repo_dir, started=started,
+                          seconds=seconds, gpu_hours=seconds / 3600 if resolved == "cuda" else 0.0,
+                          extra={**extra, "training_prompt_sha256_now": train_prompt_sha, "versions": PR.versions(),
+                                 "model_injected": injected,
+                                 "device": L.device_record(device, resolved, L.base_dtype(base))})
+    return HO.write(rd, pbytes, m)
+
+
 def main(argv=None, **inject) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--run", required=True, help="the training run's output directory (manifest.json, adapter/)")
+    ap.add_argument("--run", help="the training run's output directory (manifest.json, adapter/); not in held-out mode")
     ap.add_argument("--out", required=True)
     ap.add_argument("--val", help="tier 1: <split>/tier1/val.jsonl")
     ap.add_argument("--tasks", help="tier 2: <split>/tier2/val.jsonl")
@@ -740,15 +884,40 @@ def main(argv=None, **inject) -> int:
     ap.add_argument("--labelgen", help="tier 2: labelgen built at STUDY.lock's di_agent_commit (tools + gate)")
     ap.add_argument("--explain-prompt", help="tier 2: the filled explain-v2 prompt the run was trained with")
     ap.add_argument("--max-new-tokens", type=int, default=PR.TIER2_MAX_NEW_TOKENS, help="tier 2: per turn")
-    ap.add_argument("--device", default="auto", choices=C.DEVICES)
+    ap.add_argument("--device", default=None, choices=C.DEVICES,
+                    help="default auto; held-out mode: the validation run's (another value is refused)")
     ap.add_argument("--reasoning-cap", type=int, default=REASONING_CAP,
                     help="tier-1 distill-reasoning (D-19(ii)): the most reasoning tokens before the letter")
     ap.add_argument("--require-confirmatory", action="store_true",
                     help="refuse a run that would not be confirmatory (before any model work)")
+    ap.add_argument("--validation-run", help="held-out mode (P-07b): the selected scored run directory (<run>-val)")
+    ap.add_argument("--analysis-manifest", help="held-out mode: the analysis run's manifest (selected_configs)")
+    ap.add_argument("--heldout", help="held-out mode: the frozen held-out file to score")
+    ap.add_argument("--heldout-split", choices=HO.SPLITS, help="held-out mode: which split --heldout is")
+    ap.add_argument("--real-candidates", help="held-out mode, real tier 2: the frozen candidates.jsonl")
     a = ap.parse_args(argv)
+    if a.validation_run or a.analysis_manifest or a.heldout or a.heldout_split or a.real_candidates:
+        if a.run or a.val or a.tasks or a.require_confirmatory or a.reasoning_cap != REASONING_CAP \
+                or a.max_new_tokens != PR.TIER2_MAX_NEW_TOKENS:
+            ap.error("held-out mode takes its checkpoint, data and decoding from --validation-run; give only "
+                     "--validation-run, --analysis-manifest, --heldout, --heldout-split, --out, --device (tier 2: "
+                     "--snapshots, --labelgen, --explain-prompt; real tier 2: --real-candidates)")
+        if not (a.validation_run and a.analysis_manifest and a.heldout and a.heldout_split):
+            ap.error("held-out mode needs --validation-run, --analysis-manifest, --heldout and --heldout-split")
+        try:
+            index = score_heldout(a.validation_run, a.analysis_manifest, a.heldout, a.heldout_split, a.out,
+                                  device=a.device, real_candidates=a.real_candidates, labelgen=a.labelgen,
+                                  snapshots=a.snapshots, explain_prompt=a.explain_prompt, **inject)
+        except Refused as e:
+            print(f"score_checkpoint: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(index, indent=1, sort_keys=True))
+        return 0
+    if not a.run:
+        ap.error("--run is required (or held-out mode: --validation-run ...)")
     try:
         index = score(a.run, a.out, val=a.val, tasks=a.tasks, snapshots=a.snapshots, labelgen=a.labelgen,
-                      explain_prompt=a.explain_prompt, device=a.device, max_new_tokens=a.max_new_tokens,
+                      explain_prompt=a.explain_prompt, device=a.device or "auto", max_new_tokens=a.max_new_tokens,
                       require_confirmatory=a.require_confirmatory, reasoning_cap=a.reasoning_cap, **inject)
     except Refused as e:
         print(f"score_checkpoint: {e}", file=sys.stderr)

@@ -119,7 +119,7 @@ def tier2_pred(rec: dict, model: str, technique: str, seed: int, acc: float, gro
 
 # id: (tier, technique, model_class, seeds, prompt variant, quality on val, on simulated test, on real)
 CONFIGS = {
-    "t1-gbt": (1, "classical-raw", "classical", [0], None, 1.5, 1.5, 1.4),
+    "t1-gbt": (1, "classical-temperature", "classical", [0], None, 1.5, 1.5, 1.4),
     "t1-sft": (1, "sft", "llm", SEEDS5, "zeroshot", 2.5, 2.5, 2.2),
     "t1-zeroshot": (1, "prompting-zeroshot", "llm", [0], "zeroshot", 0.6, 0.6, 0.5),
     "t2-grpo": (2, "grpo", "llm", SEEDS5, "cite", 0.85, 0.85, 0.8),
@@ -181,9 +181,9 @@ class Study:
             self.namecells.write_text(json.dumps({"cells": {}, "mixed": []}))
             self.build_runs()
             self.write_selected()
+            self.write_manifest()  # held-out manifests are generated under the analysis manifest
             self.build_predictions()
             self.write_calibration()
-            self.write_manifest()
             self.write_spec()
         return self
 
@@ -222,6 +222,8 @@ class Study:
                        predictions_resolved=str(pf.resolve()), predictions_sha256=sha(pf))
         sf.write_text(json.dumps(summary, indent=2, sort_keys=True))
         cfg = {"predictions_sha256": sha(pf), "calibration": "none: raw", "variant": variant}
+        if cls == "classical":  # train/classical.py's rule (CONFIRMATORY_RULE)
+            cfg["confirmatory"] = tech == "classical-temperature"
         if cls == "llm":
             cfg["confirmatory"] = cid not in self.nonconfirmatory
             cfg["not_confirmatory_because"] = [] if cfg["confirmatory"] else ["budget overran"]
@@ -288,6 +290,7 @@ class Study:
         vcfg = vm["config"]
         cfg = {k: vcfg[k] for k in ("variant", "chat_template", "adapter", "reading") if k in vcfg}
         cfg.update(predictions_sha256=sha(pred_path), calibration="none: raw", confirmatory=True,
+                   analysis_manifest={"path": str(self.manifest), "sha256": sha(self.manifest)},
                    validation_run={"run_id": vm["run_id"],
                                    "manifest_sha256": sha(Path(self.runs[(cid, seed)]) / "manifest.json")})
         if edit:
@@ -343,6 +346,16 @@ class Study:
                                   ended_at="2026-01-01T00:00:01+00:00", status="finished", analysis_run=True,
                                   selected_configs_path=str(self.sel_path))
         T.write_manifest(self.manifest, m)
+        self.rebind_heldout()
+
+    runner_cids: tuple = ()
+
+    def rebind_heldout(self):
+        """Fixture held-out manifests regenerated under the current analysis manifest (as the runners would
+        generate them under it); runner-made ones (``runner_cids``) are left alone."""
+        for key in list(getattr(self, "hms", {})):
+            if key[0] not in self.runner_cids:
+                self.hms[key] = self.heldout_manifest(*key, self.preds[key])
 
     def write_spec(self):
         configs = {}
@@ -863,6 +876,14 @@ def forge_run(st: Study, cid: str, seed: int, edit_manifest=None, edit_summary=N
         st.write_spec()
 
 
+def set_datasets(st: Study, cid: str, seed: int, paths: list) -> None:
+    """A validation run's manifest datasets (and its summary's, so track.bind_summary still binds) set to ``paths``."""
+    rows = [{"path": str(Path(p).resolve()), "sha256": sha(p)} for p in paths]
+    forge_run(st, cid, seed, lambda m: m.update(datasets=rows),
+              lambda s: s.update(dataset_sha256={r["path"]: r["sha256"] for r in rows},
+                                 dataset_resolved=[r["path"] for r in rows]))
+
+
 class StudyCase(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -963,7 +984,7 @@ class TestGuards(StudyCase):
         self.run_cfg("t1-zeroshot")["run_dir"] = rd
         self.st.save_spec()
         self.st.write_selected(edit=lambda s: s["t1-zeroshot"].update(
-            technique="classical-raw", prompt_variant=None, base=None, runs=dict(s["t1-gbt"]["runs"])))
+            technique="classical-temperature", prompt_variant=None, base=None, runs=dict(s["t1-gbt"]["runs"])))
         self.st.write_manifest()
         self.refused("belongs to one configuration and seed")
 
@@ -1029,12 +1050,70 @@ class TestGuards(StudyCase):
         self.refused("manifest technique 'prompting-zeroshot', the configuration says 'prompting-4shot'")
 
     def test_common_validation_file(self):
-        other = write_jsonl(self.st.root / "split2" / "tier1" / "val.jsonl", self.st.val1[:10])
-        forge_run(self.st, "t1-zeroshot", 0,
-                  lambda m: m.update(datasets=[{"path": other, "sha256": sha(other)}]),
-                  lambda s: s.update(dataset_sha256={str(Path(other).resolve()): sha(other)},
-                                     dataset_resolved=[str(Path(other).resolve())]))
+        # another file holding every item the run answers (so it is that run's validation file), other bytes
+        other = write_jsonl(self.st.root / "split2" / "tier1" / "val.jsonl", self.st.val1[::-1])
+        set_datasets(self.st, "t1-zeroshot", 0, [other])
         self.refused("scored on different validation files")
+
+    # the validation file of a run (AR.VALIDATION_FILE_RULE)
+    def train_file(self):
+        return write_jsonl(self.st.root / "split" / "tier1" / "train.jsonl",
+                           [t1rec("tr", "linear", s, j) for s in range(4) for j in range(5)])
+
+    def test_validation_file_with_train_listed_too_passes(self):
+        # regression: classical.py and prompting.py record [train, val], score_checkpoint.py records [val] only; GBT
+        # (classical-style) plus a tier-1 checkpoint arm (t1-sft, val only) must be accepted
+        set_datasets(self.st, "t1-gbt", 0, [self.train_file(), self.st.val1_path])
+        rec = self.st.score()
+        self.assertEqual(rec["status"], "audit-pending")
+        self.assertEqual(json.loads(Path(self.st.runs[("t1-sft", 0)], "manifest.json").read_text())["datasets"][0]
+                         ["sha256"], sha(self.st.val1_path))
+
+    def test_validation_file_several_candidates(self):
+        copy = write_jsonl(self.st.root / "split3" / "tier1" / "val.jsonl", self.st.val1[::-1])
+        set_datasets(self.st, "t1-gbt", 0, [self.st.val1_path, copy])
+        self.refused("2 of its datasets have exactly the items its predictions answer")
+
+    def test_validation_file_none(self):
+        set_datasets(self.st, "t1-gbt", 0, [self.train_file()])
+        self.refused("0 of its datasets have exactly the items its predictions answer")
+
+    def test_validation_file_answered_in_part(self):
+        bigger = write_jsonl(self.st.root / "split4" / "tier1" / "val.jsonl", self.st.val1 + [t1rec("x", "linear", 9, 9)])
+        set_datasets(self.st, "t1-gbt", 0, [bigger])
+        self.refused(f"its predictions answer {len(self.st.val1)} of the {len(self.st.val1) + 1} items")
+
+    def test_validation_predictions_empty(self):
+        rd = Path(self.st.runs[("t1-gbt", 0)])
+        (rd / "predictions.jsonl").write_text("")
+        empty = sha(rd / "predictions.jsonl")
+        forge_run(self.st, "t1-gbt", 0, edit_summary=lambda s: s.update(predictions_sha256=empty))
+        self.refused("its predictions file names no item")
+
+    def test_train_file_that_is_a_frozen_file(self):
+        tr = self.train_file()
+        set_datasets(self.st, "t1-gbt", 0, [tr, self.st.val1_path])
+        self.st.paths[("sensitivity", 1)] = tr
+        self.st.write_lock()
+        self.refused("run's dataset is a frozen held-out file")
+
+    def test_train_files_must_agree_within_a_tier(self):
+        other = write_jsonl(self.st.root / "split5" / "tier1" / "train.jsonl",
+                            [t1rec("tz", "linear", s, j) for s in range(4) for j in range(5)])
+        set_datasets(self.st, "t1-gbt", 0, [self.train_file(), self.st.val1_path])
+        set_datasets(self.st, "t1-zeroshot", 0, [other, self.st.val1_path])
+        self.refused("record different train files (TRAIN_FILE_RULE)")
+
+    def test_same_train_file_within_a_tier_passes_the_rule(self):
+        tr = self.train_file()
+        set_datasets(self.st, "t1-gbt", 0, [tr, self.st.val1_path])
+        set_datasets(self.st, "t1-zeroshot", 0, [tr, self.st.val1_path])
+        self.assertEqual(self.st.score()["status"], "audit-pending")
+
+    def test_validation_file_changed(self):
+        set_datasets(self.st, "t1-gbt", 0, [self.train_file(), self.st.val1_path])
+        Path(self.train_file()).write_text("")
+        self.refused("no longer hashes to its manifest's digest")
 
     # lineage, comparator, D-24, D-19(ii)
     def test_comparator_required(self):
@@ -1236,13 +1315,77 @@ class TestGuards(StudyCase):
     def test_val_file_is_frozen_file(self):
         self.st.paths[("sensitivity", 1)] = self.st.val1_path
         self.st.write_lock()
-        self.refused("validation file is a frozen held-out file")
+        self.refused("run's dataset is a frozen held-out file")
 
     # held-out generation manifests
     def hm(self, cid, seed, split, edit):
         p = self.st.heldout_manifest(cid, seed, split, self.st.preds[(cid, seed, split)], edit)
         self.run_cfg(cid, seed)[split]["manifest"] = p
         self.st.save_spec()
+
+    def test_heldout_manifest_bound_to_this_analysis_manifest(self):
+        self.hm("t1-sft", 1, "test_sim", lambda c: c.update(analysis_manifest={"path": "/tmp/m.json",
+                                                                               "sha256": "0" * 64}))
+        self.refused("are not this analysis run's; held-out predictions are generated under the study's one")
+
+    def test_heldout_manifest_selected_configs_file_bound(self):
+        # generated under another selected-configs file (and so another analysis manifest)
+        other = self.st.root / "elsewhere" / "sel.json"
+        other.parent.mkdir(parents=True)
+        other.write_text(json.dumps({"t1-sft": self.st.selected["t1-sft"]}))
+        real, self.st.sel_path = self.st.sel_path, other
+        p = self.st.heldout_manifest("t1-sft", 1, "test_sim", self.st.preds[("t1-sft", 1, "test_sim")])
+        self.st.sel_path = real
+        self.run_cfg("t1-sft", 1)["test_sim"]["manifest"] = p
+        self.st.save_spec()
+        self.refused("are not this analysis run's")
+
+    def test_classical_run_without_confirmatory_is_not_confirmatory(self):  # round 2, item 6
+        forge_run(self.st, "t1-gbt", 0, lambda m: m["config"].pop("confirmatory"))
+        rec = self.st.score()
+        self.assertIn("seed 0 validation run confirmatory None", rec["configs"]["t1-gbt"]["not_confirmatory"])
+
+    def latency_file(self, **over):
+        rec = {"task": "2.2", "ratios": {"rpi4": 200.0, "jetson_8gb": 120.0},
+               "ratios_by_arm": {"rpi4": {"t1-sft": 300.0, "t1-zeroshot": 200.0},
+                                 "jetson_8gb": {"t1-sft": 120.0, "t1-zeroshot": 150.0}},
+               "confirmatory": True, "not_confirmatory_because": [],
+               "analysis_manifest": {"path": str(self.st.manifest), "sha256": sha(self.st.manifest)}}
+        rec.update(over)
+        rec = {k: v for k, v in rec.items() if v is not None}
+        lat = self.st.root / "lat.json"
+        lat.write_text(json.dumps(rec))
+        self.st.spec["h1_latency_results"] = str(lat)
+        self.st.save_spec()
+
+    def test_latency_file_needs_its_confirmatory_flag(self):
+        self.latency_file(confirmatory=None)
+        self.refused("records no boolean confirmatory")
+
+    def test_latency_file_bound_to_this_analysis_manifest(self):  # round 3, N1(b)
+        self.latency_file(analysis_manifest={"path": "/tmp/x/manifest.json", "sha256": "0" * 64})
+        self.refused("was made against analysis manifest '0000")
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())
+
+    def test_latency_file_per_arm_shape(self):
+        self.latency_file(ratios_by_arm={"rpi4": 200.0, "jetson_8gb": {"t1-sft": 1.0, "t1-zeroshot": 2.0}})
+        self.refused("is not a Task 2.2 results file with per-arm ratios")
+
+    def test_latency_file_needs_every_tier1_llm_arm(self):  # round 3, N1(a)
+        self.latency_file(ratios_by_arm={"rpi4": {"t1-sft": 300.0}, "jetson_8gb": {"t1-sft": 120.0}})
+        self.refused("H1 needs one for every tier-1 LLM arm ['t1-sft', 't1-zeroshot']")
+        self.assertFalse((self.st.mdir / AR.LEDGER_NAME).exists())
+
+    def test_latency_file_per_arm_ratios_reach_h1_verdict(self):  # round 3, N1(a)
+        self.latency_file(confirmatory=False, not_confirmatory_because=["rpi4 llm: not a --real-set-run"])
+        rec = self.st.score()
+        h1 = json.loads((self.st.mdir / AR.PHASE1_RECORD).read_text())["preliminary_h1"]
+        self.assertEqual(h1["h1_verdict"]["latency"]["given"]["rpi4"], {"t1-sft": 300.0, "t1-zeroshot": 200.0})
+        self.assertEqual(h1["h1_verdict"]["latency"]["ratios"], {"rpi4": 200.0, "jetson_8gb": 120.0})
+        self.assertIs(h1["latency_confirmatory"], False)
+        self.assertEqual(h1["latency_not_confirmatory_because"], ["rpi4 llm: not a --real-set-run"])
+        self.assertIn("The Task 2.2 latency file is not confirmatory", (self.st.mdir / AR.PHASE1_REPORT).read_text())
+        self.assertEqual(rec["status"], "audit-pending")
 
     def test_heldout_manifest_predictions_sha(self):
         self.hm("t1-sft", 1, "test_sim", lambda c: c.update(predictions_sha256="0" * 64))
@@ -1331,7 +1474,7 @@ class TestGuards(StudyCase):
 
     def test_latency_file_machines(self):
         bad = self.st.root / "lat.json"
-        bad.write_text(json.dumps({"task": "2.2", "ratios": {"rpi4": 200.0}}))
+        bad.write_text(json.dumps({"task": "2.2", "ratios_by_arm": {"rpi4": {"t1-sft": 200.0}}}))
         self.st.spec["h1_latency_results"] = str(bad)
         self.st.save_spec()
         self.refused("is not a Task 2.2 results file")

@@ -53,7 +53,7 @@ and uses that score. A confirmatory Gate-1 record exists only after phase 2.
 
 **Confirmatory status propagates.** The Gate-1 block is labelled non-confirmatory (with every reason) when any run
 it uses (H2's arms, H4's configurations; validation run or held-out generation manifest) records ``confirmatory``
-other than true (a classical run, whose runner records no such field, is accepted and noted), the gate is not the
+other than true (every runner records it, train/classical.py included since P-07b), the gate is not the
 pinned release or was injected, D-24 is ``a`` for an arm it uses, or the audit is pending (phase 1).
 
 STUDY.lock keys read (``LOCK_KEYS``, ``SNAPSHOT_LOCK_KEYS``): ``real_set_candidates_sha256``,
@@ -132,6 +132,7 @@ HELDOUT_MANIFEST_FIELDS = (
     "config.chat_template.kwargs.enable_thinking; tier-1 LLM: config.reading; trained: config.adapter.sha256",
     f"config.{{{', '.join(COMPARED_CONFIG)}}} equal to the validation run's where it records them",
     "config.calibration starting with 'none' (raw predictions; T_all is applied here)",
+    "config.analysis_manifest.sha256 and selected_configs_file.sha256 = this analysis manifest's (generated under it)",
 )
 PHASE1_RECORD, PHASE1_REPORT = "analysis-phase1.json", "report-phase1.md"
 FINAL_RECORD, FINAL_REPORT = "analysis.json", "report.md"
@@ -665,8 +666,65 @@ def load_val_run(run_dir: str, cid: str, c: dict, sel: dict, seed: int) -> dict:
     if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
         raise Refused(f"validation run: {where}: no finite validation {metric}")
     return {"dir": run_dir, "manifest": m, "manifest_sha256": msha, "val_metric": metric, "val_score": float(val),
-            "model_id": m["model_id"], "val_datasets": sorted(r["sha256"] for r in m["datasets"]),
+            "model_id": m["model_id"], "val_datasets": [validation_file_sha256(m, pf, where, c["tier"])],
+            "all_datasets": sorted(r["sha256"] for r in m["datasets"]),
             "confirmatory": cfg.get("confirmatory"), "not_confirmatory_because": cfg.get("not_confirmatory_because")}
+
+
+def validation_file_sha256(m: dict, pf: Path, where: str, tier: int) -> str:
+    """The sha256 of the one file a validation run was scored against (``VALIDATION_FILE_RULE``). A run manifest may
+    list more datasets than it scored (``train/classical.py`` and ``train/prompting.py`` record train and val,
+    ``train/score_checkpoint.py`` val only), so comparing every listed digest would refuse a tier with both kinds of
+    run. Bound by content: the run's own predictions file (already bound to its summary by ``track.bind_summary``)
+    names the items scored; the validation file is the listed dataset, re-hashed to its manifest digest, whose
+    scorable population (tier 1: ``_tier1_ids``; tier 2: every record) is exactly those items -- every item answered,
+    not a subset. Zero or several such datasets are refused."""
+    preds = _jsonl(str(pf), _read(pf, "validation predictions"))
+    ids = [str(p.get("item_id")) for p in preds]
+    if not ids:
+        raise Refused(f"validation: {where}: its predictions file names no item")
+    hits = []
+    for row in m["datasets"]:
+        data = _read(row["path"], "validation run dataset")
+        if _sha(data) != row["sha256"]:
+            raise Refused(f"validation: {where}: dataset {row['path']} no longer hashes to its manifest's digest")
+        recs = _jsonl(row["path"], data)
+        pop = {str(x) for x in (_tier1_ids(recs) if tier == 1 else (r.get("id") for r in recs))}
+        if set(ids) & pop and (len(set(ids)) != len(ids) or set(ids) != pop):
+            raise Refused(f"validation: {where}: its predictions answer {len(set(ids) & pop)} of the {len(pop)} items "
+                          f"of {row['path']} ({len(ids)} rows); a validation run answers every item of its "
+                          "validation file once (VALIDATION_FILE_RULE)")
+        if set(ids) == pop:
+            hits.append(row["sha256"])
+    if len(hits) != 1:
+        raise Refused(f"validation: {where}: {len(hits)} of its datasets have exactly the items its predictions "
+                      "answer; the validation file must be exactly one (VALIDATION_FILE_RULE)")
+    return hits[0]
+
+
+def train_file_sha256s(m: dict, val_sha: str, tier: int) -> list:
+    """``TRAIN_FILE_RULE``: the tier-``tier`` train files a validation run records -- datasets named
+    ``tier<tier>/train.jsonl`` other than its validation file, and for a checkpoint run (train/score_checkpoint.py)
+    the same in ``config.lineage.datasets`` (the training run's) -- as sorted sha256s (empty when it records none)."""
+    rows = list(m["datasets"]) + list(((m.get("config") or {}).get("lineage") or {}).get("datasets") or [])
+    out = set()
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        p = Path(str(r.get("path")))
+        if p.name == "train.jsonl" and p.parent.name == f"tier{tier}" and r.get("sha256") != val_sha:
+            out.add(str(r.get("sha256")))
+    return sorted(out)
+
+
+VALIDATION_FILE_RULE = ("a validation run's validation file is the one dataset of its manifest (re-hashed to the "
+                        "recorded digest) whose scorable population (tier 1: not tier-0-settled tier-1 review "
+                        "records; tier 2: every record) is exactly the item_ids of its predictions file (bound to its "
+                        "summary), each answered once; a dataset answered only in part, or zero or several matching "
+                        "datasets, are refused; tiers compare these digests")
+TRAIN_FILE_RULE = ("the runs of a tier that record a train file (a dataset, or a training run's dataset in "
+                   "config.lineage.datasets, named tier<t>/train.jsonl, other than the validation file) must record "
+                   "the same train-file digests; runs that record none are not compared")
 
 
 def check_runs(configs: dict, runs: dict, frozen: set) -> None:
@@ -689,8 +747,14 @@ def check_runs(configs: dict, runs: dict, frozen: set) -> None:
         if len(set(vals.values())) > 1:
             raise Refused(f"validation: the tier-{tier} runs were scored on different validation files; best-model "
                           "selection needs one common validation set")
-        if any(set(v) & frozen for v in vals.values()):
-            raise Refused(f"validation: a tier-{tier} run's validation file is a frozen held-out file")
+        trains = {(cid, s): tuple(train_file_sha256s(r["manifest"], r["val_datasets"][0], tier)) for cid in runs
+                  if configs[cid]["tier"] == tier for s, r in runs[cid].items()}
+        if len({t for t in trains.values() if t}) > 1:
+            raise Refused(f"validation: the tier-{tier} runs record different train files (TRAIN_FILE_RULE): "
+                          f"{sorted(((k, [x[:12] for x in v]) for k, v in trains.items() if v), key=str)}")
+        if any(set(r["all_datasets"]) & frozen for cid in runs if configs[cid]["tier"] == tier
+               for r in runs[cid].values()):
+            raise Refused(f"validation: a tier-{tier} run's dataset is a frozen held-out file")
 
 
 def check_lineage(configs: dict, selected: dict, runs: dict, arms: dict) -> tuple:
@@ -762,14 +826,28 @@ def load_name_cells(data: bytes, path: str) -> dict:
     return {"mixed": set(d["mixed"]), "seen": set(d["cells"])}
 
 
-def load_latency(data: bytes, path: str) -> dict:
-    """A Task 2.2 latency results file: ``{"task": "2.2", "ratios": {"rpi4": x, "jetson_8gb": y}}`` (a ratio, or
-    ``{arm: ratio}``); free values in the spec are not accepted."""
+def load_latency(data: bytes, path: str, manifest_sha: Optional[str] = None) -> dict:
+    """A Task 2.2 latency results file (``deploy/tier1-latency/latency.py ratios``): ``{"task": "2.2",
+    "ratios_by_arm": {"rpi4": {config_id: ratio}, "jetson_8gb": {...}}, "confirmatory": bool,
+    "not_confirmatory_because": [...], "analysis_manifest": {"sha256": ...}, ...}``; free values in the spec are not
+    accepted. The file must have been made against THIS analysis manifest (``manifest_sha``); its per-arm ratios go to
+    ``stats.h1_verdict`` (which requires one per tier-1 LLM arm, H1 row "for every X"), so no minimum over a chosen
+    subset can stand in for them; its ``confirmatory`` flag is required and carried into the preliminary H1 view."""
     d = _loads(data, f"latency results {path}")
-    if not isinstance(d, dict) or d.get("task") != "2.2" or not isinstance(d.get("ratios"), dict) \
-            or set(d["ratios"]) != set(S.H1_MACHINES):
-        raise Refused(f"latency: {path} is not a Task 2.2 results file with ratios for {list(S.H1_MACHINES)}")
-    return d["ratios"]
+    by_arm = d.get("ratios_by_arm") if isinstance(d, dict) else None
+    if not isinstance(d, dict) or d.get("task") != "2.2" or not isinstance(by_arm, dict) \
+            or set(by_arm) != set(S.H1_MACHINES) or not all(isinstance(v, dict) and v for v in by_arm.values()):
+        raise Refused(f"latency: {path} is not a Task 2.2 results file with per-arm ratios (ratios_by_arm) for "
+                      f"{list(S.H1_MACHINES)}")
+    if manifest_sha is not None and (d.get("analysis_manifest") or {}).get("sha256") != manifest_sha:
+        raise Refused(f"latency: {path} was made against analysis manifest "
+                      f"{(d.get('analysis_manifest') or {}).get('sha256')!r}, not this one ({manifest_sha[:12]}...); "
+                      "its arms are bound to this analysis run's selected configurations")
+    why = d.get("not_confirmatory_because", [])
+    if not isinstance(d.get("confirmatory"), bool) or not isinstance(why, list):
+        raise Refused(f"latency: {path} records no boolean confirmatory (and not_confirmatory_because list); the "
+                      "file's confirmatory status is part of H1's latency condition")
+    return {"ratios": by_arm, "confirmatory": d["confirmatory"], "not_confirmatory_because": why}
 
 
 # --- held-out generation manifests ----------------------------------------------------------------------------------
@@ -797,7 +875,7 @@ REQUIRED_IDENTITY = "model_id, technique, prompt_sha256; LLM: base, thinking; ti
 
 
 def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha: str, tier: int,
-                           model_class: str, technique: str) -> dict:
+                           model_class: str, technique: str, *, analysis: dict) -> dict:
     """``HELDOUT_MANIFEST_FIELDS``: the held-out predictions' own generation manifest, bound to the selected
     validation run (same checkpoint, prompt and reading: so D-19(ii)'s after-reasoning reading, checked on the
     validation run, holds for the held-out predictions too)."""
@@ -810,6 +888,11 @@ def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha
     if [r["sha256"] for r in hm["datasets"]] != [dataset_sha]:
         raise Refused(f"held-out manifest: {where}: datasets are not exactly the split's frozen file")
     cfg = hm.get("config") or {}
+    if (cfg.get("analysis_manifest") or {}).get("sha256") != analysis["sha256"] \
+            or (hm.get("selected_configs_file") or {}).get("sha256") != analysis["selected_configs_sha256"]:
+        raise Refused(f"held-out manifest: {where}: config.analysis_manifest.sha256 / selected_configs_file.sha256 are "
+                      "not this analysis run's; held-out predictions are generated under the study's one analysis "
+                      "manifest")
     if cfg.get("predictions_sha256") != pred_sha:
         raise Refused(f"held-out manifest: {where}: config.predictions_sha256 is not the predictions file's")
     vm, vcfg = run["manifest"], run["manifest"].get("config") or {}
@@ -1085,7 +1168,7 @@ def vs_gbt_real(x_rows: list, g_rows: list) -> dict:
         raise Refused(f"preliminary H1 (real): bootstrap refused: {e}") from e
 
 
-def preliminary_h1(rows: dict, llm_ids: list, gbt: str, split: str, latency) -> dict:
+def preliminary_h1(rows: dict, llm_ids: list, gbt: str, split: str, latency, latency_status=None) -> dict:
     """stats.h1_verdict, every tier-1 LLM arm vs GBT on the H1 population, no selection step. Without a Task 2.2
     results file the latency conditions are not evaluated: h1_verdict needs a number, so it gets the threshold
     (100) only to compute the per-arm part, and its verdict and latency block are dropped."""
@@ -1103,6 +1186,9 @@ def preliminary_h1(rows: dict, llm_ids: list, gbt: str, split: str, latency) -> 
            "design": PLAN["real_intervals"] if split == "real" else PLAN["interval"]}
     if measured:
         out.update(verdict=v["verdict"], h1_verdict=v)
+        st = latency_status or {"confirmatory": None, "not_confirmatory_because": ["latency status not recorded"]}
+        out.update(latency_confirmatory=st["confirmatory"],
+                   latency_not_confirmatory_because=list(st["not_confirmatory_because"]))
     else:
         part = {k: v[k] for k in v if k not in ("verdict", "latency", "failed", "refuted_by")}
         failed = [f for f in v["failed"] if not f.startswith("latency.")]
@@ -1221,8 +1307,8 @@ def analyses(ctx: dict, rows: dict, audit: Optional[dict], audit_arms: Optional[
                                   for k, b in c.items()})
     llm1 = sorted(c for c in cfgs if cfgs[c]["tier"] == 1 and cfgs[c]["model_class"] == "llm")
     if llm1:
-        h1 = preliminary_h1(rows, llm1, gbt, "real", ctx["latency_ratios"])
-        h1_sim = preliminary_h1(rows, llm1, gbt, "test_sim", ctx["latency_ratios"])
+        h1 = preliminary_h1(rows, llm1, gbt, "real", ctx["latency_ratios"], ctx.get("latency_status"))
+        h1_sim = preliminary_h1(rows, llm1, gbt, "test_sim", ctx["latency_ratios"], ctx.get("latency_status"))
     else:
         h1 = h1_sim = {"not_run": "no tier-1 LLM configuration selected"}
     test_scores = {}
@@ -1347,7 +1433,13 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
     latency = None
     if spec["h1_latency_results"] is not None:
         data = _read(spec["h1_latency_results"], "latency results")
-        latency = load_latency(data, spec["h1_latency_results"])
+        latency = load_latency(data, spec["h1_latency_results"], manifest_sha)
+        llm1 = sorted(cid for cid, c in configs.items() if c["tier"] == 1 and c["model_class"] == "llm")
+        for m, arms_m in latency["ratios"].items():
+            if sorted(arms_m) != llm1:
+                raise Refused(f"latency: {spec['h1_latency_results']}: {m} has ratios for {sorted(arms_m)}; H1 needs one "
+                              f"for every tier-1 LLM arm {llm1} (\"for every X ... latency ratio >= 100 on both "
+                              "machines\")")
         inputs["h1_latency_results"] = {"path": spec["h1_latency_results"], "sha256": _sha(data)}
     include_expl = spec.get("include_exploratory_arms", False)
     cfg_meta = {}
@@ -1355,7 +1447,7 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
         tech = selected[cid]["technique"]
         nc_reasons = []
         for seed, r in sorted(runs[cid].items()):
-            if r["confirmatory"] is not True and not (c["model_class"] == "classical" and r["confirmatory"] is None):
+            if r["confirmatory"] is not True:
                 nc_reasons.append(f"seed {seed} validation run confirmatory {r['confirmatory']!r}"
                                   + (f" ({r['not_confirmatory_because']})" if r["not_confirmatory_because"] else ""))
         if c["tier"] == 2 and tech == "distill-reasoning" and spec.get("d24_tier2_distill_reasoning") == "a":
@@ -1381,7 +1473,9 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
     env = {"spec": spec, "configs": configs, "runs": runs, "selected": selected, "inputs": inputs, "out": out,
            "lock_text": lock_text, "lock_path": lock_path, "manifest": manifest, "cfg_meta": cfg_meta, "nc": nc,
            "t_all": t_all, "gate": gate, "gate_info": gate_info, "gate_reasons": gate_reasons,
-           "include_expl": include_expl, "latency": latency, "lineage": lineage, "repo_dir": repo_dir}
+           "include_expl": include_expl, "latency": latency, "lineage": lineage, "repo_dir": repo_dir,
+           "analysis_binding": {"sha256": manifest_sha,
+                                "selected_configs_sha256": (manifest.get("selected_configs_file") or {}).get("sha256")}}
     # ---- from here on held-out data is read: the ledger first ----
     progress = {"step": "ledger", "n_scored": 0}
     led = Ledger.create(led_path, {"event": "start", "phase": 1, "inputs": dict(inputs),
@@ -1444,7 +1538,8 @@ def _phase1_body(v: dict, progress: dict) -> dict:
                     hm = _loads(hm_bytes, f"held-out manifest {e['manifest']}")
                     held[key] = check_heldout_manifest(hm, f"{cid} seed {r['seed']} {split}", runs[cid][r["seed"]],
                                                        sha, data.sha[(split, c["tier"])], c["tier"],
-                                                       c["model_class"], selected[cid]["technique"])
+                                                       c["model_class"], selected[cid]["technique"],
+                                                       analysis=v["analysis_binding"])
                     if held[key]["confirmatory"] is not True and split != "sensitivity":
                         v["cfg_meta"][cid]["not_confirmatory"].append(
                             f"seed {r['seed']} {split} generation manifest confirmatory false")
@@ -1481,7 +1576,9 @@ def _phase1_body(v: dict, progress: dict) -> dict:
                "d24_tier2_distill_reasoning": spec.get("d24_tier2_distill_reasoning"),
                "sha": {f"{s}.tier{t}": data.sha[(s, t)] for (s, t) in LOCK_KEYS},
                "lock": {f"{s}.tier{t}": lock_sha256(lock_text, k, lock_path) for (s, t), k in LOCK_KEYS.items()},
-               "item_set": data.item_set, "real_target": target, "latency_ratios": v["latency"],
+               "item_set": data.item_set, "real_target": target, "latency_ratios": v["latency"]["ratios"] if v["latency"] else None,
+               "latency_status": ({k: v["latency"][k] for k in ("confirmatory", "not_confirmatory_because")}
+                                  if v["latency"] else None),
                "real_explain_items_not_scored": data.n_real_explain_not_scored, "gate_reasons": v["gate_reasons"],
                "gate": {k: gi.get(k) for k in ("path", "sha256", "pinned", "injected", "vcs_revision",
                                                "pinned_commit", "pin_problems")},
@@ -1810,6 +1907,9 @@ def render_report(r: dict) -> str:
         verdict = h1["verdict"] if h1["verdict"] else \
             h1["accuracy_calibration_verdict"] + " (ΔF1/ΔBrier only; latency not measured)"
         lines.append(f"- Verdict: {verdict}.")
+        if h1.get("latency_confirmatory") is not None and h1["latency_confirmatory"] is not True:
+            lines.append("- **The Task 2.2 latency file is not confirmatory:** "
+                         + "; ".join(map(str, h1["latency_not_confirmatory_because"])) + ".")
     lines += ["", "## Selection on validation (to Stage 3 / Gate-1 decision)", ""]
     for t in (1, 2):
         b = sel[f"tier{t}"]
