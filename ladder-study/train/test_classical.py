@@ -630,8 +630,11 @@ def check_with_analysis_run(test, hm_path: str, pred_path: str, val_dir: str, da
     hm = json.loads(Path(hm_path).read_text())
     vm = json.loads((Path(val_dir) / "manifest.json").read_text())
     run = {"manifest": vm, "manifest_sha256": sha256_file(Path(val_dir) / "manifest.json")}
+    am_path = hm["config"]["analysis_manifest"]["path"]
+    am = json.loads(Path(am_path).read_text())
+    analysis = {"sha256": sha256_file(am_path), "selected_configs_sha256": am["selected_configs_file"]["sha256"]}
     return AR.check_heldout_manifest(hm, "test", run, sha256_file(pred_path), sha256_file(dataset), tier, model_class,
-                                     vm["technique"])
+                                     vm["technique"], analysis=analysis)
 
 
 class HeldoutMode(unittest.TestCase):

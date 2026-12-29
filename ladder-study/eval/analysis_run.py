@@ -875,7 +875,7 @@ REQUIRED_IDENTITY = "model_id, technique, prompt_sha256; LLM: base, thinking; ti
 
 
 def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha: str, tier: int,
-                           model_class: str, technique: str, analysis: Optional[dict] = None) -> dict:
+                           model_class: str, technique: str, *, analysis: dict) -> dict:
     """``HELDOUT_MANIFEST_FIELDS``: the held-out predictions' own generation manifest, bound to the selected
     validation run (same checkpoint, prompt and reading: so D-19(ii)'s after-reasoning reading, checked on the
     validation run, holds for the held-out predictions too)."""
@@ -888,12 +888,11 @@ def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha
     if [r["sha256"] for r in hm["datasets"]] != [dataset_sha]:
         raise Refused(f"held-out manifest: {where}: datasets are not exactly the split's frozen file")
     cfg = hm.get("config") or {}
-    if analysis is not None:  # bound to THIS analysis run (phase 1 always passes it)
-        if (cfg.get("analysis_manifest") or {}).get("sha256") != analysis["sha256"] \
-                or (hm.get("selected_configs_file") or {}).get("sha256") != analysis["selected_configs_sha256"]:
-            raise Refused(f"held-out manifest: {where}: config.analysis_manifest.sha256 / selected_configs_file.sha256 "
-                          "are not this analysis run's; held-out predictions are generated under the study's one "
-                          "analysis manifest")
+    if (cfg.get("analysis_manifest") or {}).get("sha256") != analysis["sha256"] \
+            or (hm.get("selected_configs_file") or {}).get("sha256") != analysis["selected_configs_sha256"]:
+        raise Refused(f"held-out manifest: {where}: config.analysis_manifest.sha256 / selected_configs_file.sha256 are "
+                      "not this analysis run's; held-out predictions are generated under the study's one analysis "
+                      "manifest")
     if cfg.get("predictions_sha256") != pred_sha:
         raise Refused(f"held-out manifest: {where}: config.predictions_sha256 is not the predictions file's")
     vm, vcfg = run["manifest"], run["manifest"].get("config") or {}
