@@ -380,6 +380,54 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python train/prompting.py --tier 2 --tasks <spl
   Explain system prompts from `tier2_llm.task_prompts`, the budget turn, the budgets and the tool-schema JSON per
   registry (`tier2_prompt_text`). The harness summary is bound with `track.bind_summary`.
 
+## Scoring a trained checkpoint on val (backlog P-09)
+
+`score_checkpoint.py` (`.venv-train`) scores the checkpoint of one finished torch training run (`sft.py`,
+`distill.py`, `dpo.py`, `grpo.py`: `manifest.json` + the peft adapter in `adapter/`) on val at the run's tier, and
+writes a run that `eval/calibrate.py` (P-06, tier 1) and P-07 read like a `prompting.py` run. The module docstring is
+the full specification.
+
+```bash
+cd ladder-study
+HF_HUB_OFFLINE=1 .venv-train/bin/python train/score_checkpoint.py --run <training run dir> \
+    --val <split>/tier1/val.jsonl --out <results/stage1/scored> [--device cuda] [--require-confirmatory]
+HF_HUB_OFFLINE=1 .venv-train/bin/python train/score_checkpoint.py --run <tier-2 training run dir> \
+    --tasks <split>/tier2/val.jsonl --snapshots <dir> --labelgen <labelgen at di_agent_commit> \
+    --explain-prompt <the explain-v2 filled prompt the run was trained with> --out <results/stage1/scored>
+.venv-train/bin/python -m unittest discover -s train -p 'test_score_checkpoint.py' -v   # toy checkpoints, labelgen built here
+```
+
+- **Verified before any model work** (the pattern of `loop.check_warm_start`, which is unchanged): a valid manifest
+  with no held-out dataset; a torch run (an MLX run is refused: its adapter is not peft's); a Stage-1 technique;
+  `status: finished`; read from its own `run_dir` (a copied or moved run is refused: score it where it was trained);
+  `adapter/` hashes to `training.adapter_sha256` (re-hashed again right before loading and after the last item);
+  the manifest's student checkpoint id and revision are STUDY.lock's pin for its `config.student` (always refused
+  otherwise: the adapter belongs to its base); a well-formed device record; and the sha256 of the prompt text every
+  technique records (`distill.prompt_text(tier, explain)`) equals the manifest's `prompt_sha256` (a different
+  explain prompt or a changed decider prompt is refused).
+- **Model.** The pinned base (`from_pretrained(repo, revision=...)`) with the adapter loaded non-trainable
+  (`PeftModel.from_pretrained(..., is_trainable=False)`, eval mode); `--device` as `prompting.py`.
+- **Prompts: as trained.** Every technique's tier-1 training prompt is `sft.decide_messages` (system
+  `LOGPROBS_SYSTEM`, text-v2 rendering + lettered options, zero-shot), which is `prompting.py`'s `zeroshot`
+  messages; tier 1 is scored by that path (top-10 letter probabilities, the pilot rule). Tier 2 is `prompting.py`'s
+  tier-2 path (`cite` prompts, `GreedyPolicy`, `rollout.run_tier2`, pinned labelgen with the test-only hatch,
+  snapshots hashed before and after). Greedy, thinking off; a `distill-reasoning` arm (trained with thinking on) is
+  scored with thinking off, as the decision tier runs, and its manifest says so (`thinking_note`).
+- **Predictions and manifest.** `technique` = the arm (`sft`, `dpo`, `grpo`, `distill-answer`,
+  `distill-reasoning`), `seed` = the training seed, `model_id` the student repo. `config.calibration: "none"`,
+  `config.predictions_sha256`, the harness summary bound, and `config.lineage`: training run id, run dir, manifest
+  sha256, adapter sha256, datasets, prompt sha256, budget, device, teacher version, warm-start record. Outputs
+  `<out>/<training run_id>-val/{predictions.jsonl, summary.json, manifest.json}` and `<out>/score-<run id>.json`.
+- **Confirmatory** (training manifests do not record it; decided here): true only when the base is the pin loaded by
+  this runner (never with an injected model), the student is `student_1_7b`, the run did not train on mps (an mps
+  run is scored as a smoke run), a DPO/GRPO run records its warm start, no training dataset changed since read, a
+  tier-2 SFT run's trajectories used the pinned labelgen, and at tier 2 the scoring gate is pinned. The reasons it
+  is not are in `config.not_confirmatory_because`; `--require-confirmatory` refuses such a run before model work.
+- **Refused** (exit 2, nothing written): the verification failures above; a val file at another tier than the run
+  (tier mismatch), or not `<split>/tier<tier>/val.jsonl`; test, held-out or real paths and records (`prompting.py`'s
+  predicates); training data that no longer hash to the training manifest or share a scenario with val; an existing
+  run directory or index.
+
 ## Device (torch path; T-03 follow-up)
 
 The config key `device` picks where `loop.run` (SFT, distillation, DPO, GRPO) and `sample.py` put the model:
