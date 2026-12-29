@@ -181,9 +181,9 @@ class Study:
             self.namecells.write_text(json.dumps({"cells": {}, "mixed": []}))
             self.build_runs()
             self.write_selected()
+            self.write_manifest()  # held-out manifests are generated under the analysis manifest
             self.build_predictions()
             self.write_calibration()
-            self.write_manifest()
             self.write_spec()
         return self
 
@@ -290,6 +290,7 @@ class Study:
         vcfg = vm["config"]
         cfg = {k: vcfg[k] for k in ("variant", "chat_template", "adapter", "reading") if k in vcfg}
         cfg.update(predictions_sha256=sha(pred_path), calibration="none: raw", confirmatory=True,
+                   analysis_manifest={"path": str(self.manifest), "sha256": sha(self.manifest)},
                    validation_run={"run_id": vm["run_id"],
                                    "manifest_sha256": sha(Path(self.runs[(cid, seed)]) / "manifest.json")})
         if edit:
@@ -345,6 +346,16 @@ class Study:
                                   ended_at="2026-01-01T00:00:01+00:00", status="finished", analysis_run=True,
                                   selected_configs_path=str(self.sel_path))
         T.write_manifest(self.manifest, m)
+        self.rebind_heldout()
+
+    runner_cids: tuple = ()
+
+    def rebind_heldout(self):
+        """Fixture held-out manifests regenerated under the current analysis manifest (as the runners would
+        generate them under it); runner-made ones (``runner_cids``) are left alone."""
+        for key in list(getattr(self, "hms", {})):
+            if key[0] not in self.runner_cids:
+                self.hms[key] = self.heldout_manifest(*key, self.preds[key])
 
     def write_spec(self):
         configs = {}
@@ -1297,6 +1308,43 @@ class TestGuards(StudyCase):
         p = self.st.heldout_manifest(cid, seed, split, self.st.preds[(cid, seed, split)], edit)
         self.run_cfg(cid, seed)[split]["manifest"] = p
         self.st.save_spec()
+
+    def test_heldout_manifest_bound_to_this_analysis_manifest(self):
+        self.hm("t1-sft", 1, "test_sim", lambda c: c.update(analysis_manifest={"path": "/tmp/m.json",
+                                                                               "sha256": "0" * 64}))
+        self.refused("are not this analysis run's; held-out predictions are generated under the study's one")
+
+    def test_heldout_manifest_selected_configs_file_bound(self):
+        # generated under another selected-configs file (and so another analysis manifest)
+        other = self.st.root / "elsewhere" / "sel.json"
+        other.parent.mkdir(parents=True)
+        other.write_text(json.dumps({"t1-sft": self.st.selected["t1-sft"]}))
+        real, self.st.sel_path = self.st.sel_path, other
+        p = self.st.heldout_manifest("t1-sft", 1, "test_sim", self.st.preds[("t1-sft", 1, "test_sim")])
+        self.st.sel_path = real
+        self.run_cfg("t1-sft", 1)["test_sim"]["manifest"] = p
+        self.st.save_spec()
+        self.refused("are not this analysis run's")
+
+    def test_latency_file_needs_its_confirmatory_flag(self):
+        lat = self.st.root / "lat.json"
+        lat.write_text(json.dumps({"task": "2.2", "ratios": {"rpi4": 200.0, "jetson_8gb": 300.0}}))
+        self.st.spec["h1_latency_results"] = str(lat)
+        self.st.save_spec()
+        self.refused("records no boolean confirmatory")
+
+    def test_latency_file_not_confirmatory_is_carried(self):
+        lat = self.st.root / "lat.json"
+        lat.write_text(json.dumps({"task": "2.2", "ratios": {"rpi4": 200.0, "jetson_8gb": 300.0},
+                                   "confirmatory": False, "not_confirmatory_because": ["rpi4 llm: not a --real-set-run"]}))
+        self.st.spec["h1_latency_results"] = str(lat)
+        self.st.save_spec()
+        rec = self.st.score()
+        h1 = json.loads((self.st.mdir / AR.PHASE1_RECORD).read_text())["preliminary_h1"]
+        self.assertIs(h1["latency_confirmatory"], False)
+        self.assertEqual(h1["latency_not_confirmatory_because"], ["rpi4 llm: not a --real-set-run"])
+        self.assertIn("The Task 2.2 latency file is not confirmatory", (self.st.mdir / AR.PHASE1_REPORT).read_text())
+        self.assertEqual(rec["status"], "audit-pending")
 
     def test_heldout_manifest_predictions_sha(self):
         self.hm("t1-sft", 1, "test_sim", lambda c: c.update(predictions_sha256="0" * 64))

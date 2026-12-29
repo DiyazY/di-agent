@@ -132,6 +132,7 @@ HELDOUT_MANIFEST_FIELDS = (
     "config.chat_template.kwargs.enable_thinking; tier-1 LLM: config.reading; trained: config.adapter.sha256",
     f"config.{{{', '.join(COMPARED_CONFIG)}}} equal to the validation run's where it records them",
     "config.calibration starting with 'none' (raw predictions; T_all is applied here)",
+    "config.analysis_manifest.sha256 and selected_configs_file.sha256 = this analysis manifest's (generated under it)",
 )
 PHASE1_RECORD, PHASE1_REPORT = "analysis-phase1.json", "report-phase1.md"
 FINAL_RECORD, FINAL_REPORT = "analysis.json", "report.md"
@@ -866,7 +867,7 @@ REQUIRED_IDENTITY = "model_id, technique, prompt_sha256; LLM: base, thinking; ti
 
 
 def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha: str, tier: int,
-                           model_class: str, technique: str) -> dict:
+                           model_class: str, technique: str, analysis: Optional[dict] = None) -> dict:
     """``HELDOUT_MANIFEST_FIELDS``: the held-out predictions' own generation manifest, bound to the selected
     validation run (same checkpoint, prompt and reading: so D-19(ii)'s after-reasoning reading, checked on the
     validation run, holds for the held-out predictions too)."""
@@ -879,6 +880,12 @@ def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha
     if [r["sha256"] for r in hm["datasets"]] != [dataset_sha]:
         raise Refused(f"held-out manifest: {where}: datasets are not exactly the split's frozen file")
     cfg = hm.get("config") or {}
+    if analysis is not None:  # bound to THIS analysis run (phase 1 always passes it)
+        if (cfg.get("analysis_manifest") or {}).get("sha256") != analysis["sha256"] \
+                or (hm.get("selected_configs_file") or {}).get("sha256") != analysis["selected_configs_sha256"]:
+            raise Refused(f"held-out manifest: {where}: config.analysis_manifest.sha256 / selected_configs_file.sha256 "
+                          "are not this analysis run's; held-out predictions are generated under the study's one "
+                          "analysis manifest")
     if cfg.get("predictions_sha256") != pred_sha:
         raise Refused(f"held-out manifest: {where}: config.predictions_sha256 is not the predictions file's")
     vm, vcfg = run["manifest"], run["manifest"].get("config") or {}
@@ -1453,7 +1460,9 @@ def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: 
     env = {"spec": spec, "configs": configs, "runs": runs, "selected": selected, "inputs": inputs, "out": out,
            "lock_text": lock_text, "lock_path": lock_path, "manifest": manifest, "cfg_meta": cfg_meta, "nc": nc,
            "t_all": t_all, "gate": gate, "gate_info": gate_info, "gate_reasons": gate_reasons,
-           "include_expl": include_expl, "latency": latency, "lineage": lineage, "repo_dir": repo_dir}
+           "include_expl": include_expl, "latency": latency, "lineage": lineage, "repo_dir": repo_dir,
+           "analysis_binding": {"sha256": manifest_sha,
+                                "selected_configs_sha256": (manifest.get("selected_configs_file") or {}).get("sha256")}}
     # ---- from here on held-out data is read: the ledger first ----
     progress = {"step": "ledger", "n_scored": 0}
     led = Ledger.create(led_path, {"event": "start", "phase": 1, "inputs": dict(inputs),
@@ -1516,7 +1525,8 @@ def _phase1_body(v: dict, progress: dict) -> dict:
                     hm = _loads(hm_bytes, f"held-out manifest {e['manifest']}")
                     held[key] = check_heldout_manifest(hm, f"{cid} seed {r['seed']} {split}", runs[cid][r["seed"]],
                                                        sha, data.sha[(split, c["tier"])], c["tier"],
-                                                       c["model_class"], selected[cid]["technique"])
+                                                       c["model_class"], selected[cid]["technique"],
+                                                       analysis=v["analysis_binding"])
                     if held[key]["confirmatory"] is not True and split != "sensitivity":
                         v["cfg_meta"][cid]["not_confirmatory"].append(
                             f"seed {r['seed']} {split} generation manifest confirmatory false")
