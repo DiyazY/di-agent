@@ -1059,13 +1059,31 @@ class TestGuards(StudyCase):
                          ["sha256"], sha(self.st.val1_path))
 
     def test_validation_file_several_candidates(self):
-        copy = write_jsonl(self.st.root / "split3" / "tier1" / "val.jsonl", self.st.val1 + [t1rec("x", "linear", 9, 9)])
+        copy = write_jsonl(self.st.root / "split3" / "tier1" / "val.jsonl", self.st.val1[::-1])
         set_datasets(self.st, "t1-gbt", 0, [self.st.val1_path, copy])
-        self.refused("2 of its datasets hold every item its predictions answer")
+        self.refused("2 of its datasets have exactly the items its predictions answer")
 
     def test_validation_file_none(self):
         set_datasets(self.st, "t1-gbt", 0, [self.train_file()])
-        self.refused("0 of its datasets hold every item its predictions answer")
+        self.refused("0 of its datasets have exactly the items its predictions answer")
+
+    def test_validation_file_answered_in_part(self):
+        bigger = write_jsonl(self.st.root / "split4" / "tier1" / "val.jsonl", self.st.val1 + [t1rec("x", "linear", 9, 9)])
+        set_datasets(self.st, "t1-gbt", 0, [bigger])
+        self.refused(f"its predictions answer {len(self.st.val1)} of the {len(self.st.val1) + 1} items")
+
+    def test_train_files_must_agree_within_a_tier(self):
+        other = write_jsonl(self.st.root / "split5" / "tier1" / "train.jsonl",
+                            [t1rec("tz", "linear", s, j) for s in range(4) for j in range(5)])
+        set_datasets(self.st, "t1-gbt", 0, [self.train_file(), self.st.val1_path])
+        set_datasets(self.st, "t1-zeroshot", 0, [other, self.st.val1_path])
+        self.refused("record different train files (TRAIN_FILE_RULE)")
+
+    def test_same_train_file_within_a_tier_passes_the_rule(self):
+        tr = self.train_file()
+        set_datasets(self.st, "t1-gbt", 0, [tr, self.st.val1_path])
+        set_datasets(self.st, "t1-zeroshot", 0, [tr, self.st.val1_path])
+        self.assertEqual(self.st.score()["status"], "audit-pending")
 
     def test_validation_file_changed(self):
         set_datasets(self.st, "t1-gbt", 0, [self.train_file(), self.st.val1_path])
