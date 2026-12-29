@@ -1,0 +1,545 @@
+"""Gate 1: the pre-registered H2 test and the Gate-1 decision (Holm over {H2, H4}).
+
+Frozen plan text this module implements (``small-models-review-ladder-plan.md``, frozen 2026-12-04; D-13 and
+D-15 are the user's 2026-12-28 decisions):
+
+* H2: "For tier 2, RL with a verifiable reward beats SFT distillation from the teacher at equal total
+  student-training compute, on the grounded-correct rate, for a 1.7B student. *Tested at Gate 1.*"
+* Table: "H2 | RL − distillation grounded-correct rate, held-out simulated families | lower 95% CI bound > 0 |
+  CI includes 0 or favours distillation".
+* §Primary metrics: "H2's endpoint is grounded-correct on `tier2_review`; Explain grounded-correct is a
+  secondary. Reported with every grounded-correct: majority decision accuracy, defer rate, gate-pass rate, per
+  held-out family."
+* §Falsification thresholds: "Simulated-set intervals use a crossed bootstrap over seeds × scenarios (10 000
+  resamples, percentile intervals)."
+* §Multiplicity: "Gate 1 = {H2, H4}, Holm at α = 0.05; ... Conditions that must all hold are intersection-union
+  tests (no correction); refutation calls are Bonferroni-adjusted over every test whose failure would refute
+  (H1: α/(2K+1) over K LLM arms; H3: α/2; H4: α/2). p-values by inversion of the stated bootstrap intervals; H4's
+  by exact permutation. ... **Scope:** H2's claim extends to the real testbed only if H4 holds for tier 2."
+* D-13: "the §Multiplicity paragraph is authoritative: Gate 1 = {H2, H4} is one family, Holm at α = 0.05, and
+  H4's refutation is tested at α/2."
+* D-15: a "95% CI bound" is a bound of the two-sided interval (``README.md``, *Bound convention*).
+* §Pre-registered secondary analyses: "Gate-gaming audit: 100 random test answers per tier-2 arm (RL and
+  distillation), blinded to arm, ...; grounded-correct recomputed with flagged items as fails, reported next to
+  H2." and "Generator sensitivity (exploratory): ... H2's two arms on the `--hidden-exact-p 0` held-out set."
+* Task 1.8: "GRPO from the Task 1.5 gold-label SFT checkpoint of the same seed" (H2's RL arm) and "Exploratory
+  extra arm: GRPO from the Task 1.6 distilled checkpoint (not part of H2)". Task 1.6: "SFT on teacher traces
+  (answer-only and with reasoning), 5 seeds". §Budgets: "Seeds: 5 in Stage 1".
+
+Readings (each also in ``README.md``, *Gate 1*):
+
+1. **Pairing.** The two arms answer the same held-out items, so scenarios are shared and drawn once per resample.
+   Seeds are not paired: an RL seed is warm-started from the SFT checkpoint "of the same seed", but a distillation
+   seed is an independent run, so RL seed s and distillation seed s share a number, not a model. The default
+   design (``pairing="independent"``, ``ArmStratifiedDesign``) draws each arm's seeds with replacement from that
+   arm's own seeds, independently, crossed with one shared draw of scenarios. Any real coupling through a shared
+   seed number (e.g. a common data order) would be positive, so ignoring it widens the interval: conservative.
+   ``pairing="matched"`` (both arms keyed on the same seed ids in one ``stats.HierarchicalDesign``, the mechanism
+   ``stats.py`` describes for separate-row arms) is available for sensitivity and needs equal seed sets.
+2. **Comparator.** The plan does not say which Task 1.6 arm is "SFT distillation"; ``distill_technique``
+   (``distill-answer`` | ``distill-reasoning``, as ``train/score_checkpoint.py`` names the arms) is required,
+   with no default. Open decision.
+3. **H4 in the Holm family.** H4 holds only if both tiers hold (intersection-union), so its member p is the
+   intersection-union p, ``max(p_tier1, p_tier2)`` of the raw exact p's. Holm runs over ``[p_H2, p_H4]`` with
+   ``stats.holm``. Per-tier verdicts use ``h4.h4_tier_verdict``. Under ``h4_rule="d13"`` (default) a tier is
+   refuted iff its raw p ≥ α/2, held iff p < α/2 and τ ≥ 0.6 -- Bonferroni over the two tier tests "whose failure
+   would refute", as §Multiplicity and D-13 say. That implies H4's Holm-adjusted p < α. ``h4_rule="holm"`` is the
+   reading of ``h4.py``'s docstring: each tier's Holm-adjusted p (``stats.holm([p_H2, p_tier])``) compared at α.
+   The two differ only when H2 is rejected first and a tier's p is in [α/2, α): Holm's step 2 would hold that
+   tier, D-13's "refuted at α/2" refutes it. ``d13`` is the default because it is the authoritative sentence and
+   the stricter one. Both readings' verdicts are always reported.
+4. **H2 verdict.** H2 is ``holds`` or ``refuted``: the table's two conditions are complementary at one level and
+   §Multiplicity lists no separate refutation α for H2. H2's p is the inversion of the two-sided percentile
+   interval (D-15) for "difference > 0": ``p_H2 = min(1, 2 * p_greater(0))``, with ``p_greater`` the percentile
+   p ``(1 + #{samples <= 0}) / (1 + B)``. H2 holds iff its Holm-adjusted p < α. Holm tests H2 at α/2 when its p
+   is the smaller, at α when H4 was rejected first (``min(1, 2 p_H4) < α``), and not at all otherwise. At that
+   level α_eff the plan's "lower 95% CI bound > 0" becomes "lower bound of the two-sided (1 − α_eff) interval
+   > 0", i.e. ``lower_bound(1 − α_eff / 2) > 0`` (the α_eff/2 quantile); the result reports that bound and
+   whether it agrees with the p-based call (they can differ only through the +1 in the p numerator, which makes
+   the p call the stricter one; the p call decides).
+5. **Scope.** ``real_testbed_scope`` is true iff H4's tier-2 verdict is ``holds`` under the rule used.
+
+Inputs are the harness's ``--items-out`` rows (``SCHEMA.md``): held-out simulated ``kind == "tier2"`` rows of
+one RL arm (``technique == "grpo"``) and one distillation arm, every seed of an arm covering the same items, and
+the two arms the same items. Explain rows (``kind == "explain"``) are passed separately for the secondary.
+Refused, with a ``Gate1Error`` naming the guard: a missing field, a wrong kind or technique, a row outside the
+held-out families or from the real set, an incomplete or mismatched item set, a duplicate row, two checkpoints for
+one seed, fewer seeds than ``min_seeds`` (default 5, the plan's Stage-1 count). Not checked (rows do not carry it):
+equal training compute and that the RL rows come from the SFT warm start rather than the exploratory
+GRPO-from-distill arm (both ``technique == "grpo"``); P-07 checks those from the run manifests.
+
+Everything is deterministic given ``seed``; no file I/O.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Mapping, Optional, Sequence
+
+import numpy as np
+
+import h4
+import harness as H
+import stats as S
+
+# --- constants and rule text ---------------------------------------------------------------------------------
+
+REVIEW_KIND, EXPLAIN_KIND = "tier2", "explain"
+RL_TECHNIQUE = "grpo"  # train/config.py TECHNIQUES; score_checkpoint.arm_technique
+DISTILL_TECHNIQUES = ("distill-answer", "distill-reasoning")  # score_checkpoint.arm_technique
+HELDOUT_FAMILIES = H.HELDOUT_FAMILIES
+MIN_SEEDS = 5  # plan §Budgets: "Seeds: 5 in Stage 1"
+MIN_SEEDS_FLOOR = 2  # a seeds bootstrap needs at least two seeds to resample
+PAIRINGS = ("independent", "matched")
+PRIMARY, SENSITIVITY = "primary", "sensitivity_hidden_exact_p0"
+ANALYSES = (PRIMARY, SENSITIVITY)
+H4_RULES = ("d13", "holm")
+HOLDS, REFUTED = "holds", "refuted"
+ALPHA = 0.05
+
+REQUIRED_FIELDS = ("item_id", "model_id", "technique", "seed", "family", "scenario", "kind", "gate_passed",
+                   "correct", "grounded_correct")
+REVIEW_FIELDS = ("action", "constant_correct")
+EXPLAIN_FIELDS = ("template", "answer_key")
+
+H2_RULE = ("H2 | RL − distillation grounded-correct rate, held-out simulated families | lower 95% CI bound > 0 | "
+           "CI includes 0 or favours distillation")
+INTERVAL_RULE = ("Simulated-set intervals use a crossed bootstrap over seeds × scenarios (10 000 resamples, "
+                 "percentile intervals).")
+MULTIPLICITY_RULE = ("Gate 1 = {H2, H4}, Holm at α = 0.05; ... refutation calls are Bonferroni-adjusted over every "
+                     "test whose failure would refute (... H4: α/2). p-values by inversion of the stated bootstrap "
+                     "intervals; H4's by exact permutation.")
+D13_RULE = ("D-13: the §Multiplicity paragraph is authoritative: Gate 1 = {H2, H4} is one family, Holm at α = 0.05, "
+            "and H4's refutation is tested at α/2.")
+SCOPE_RULE = "H2's claim extends to the real testbed only if H4 holds for tier 2."
+AUDIT_RULE = ("Gate-gaming audit: 100 random test answers per tier-2 arm (RL and distillation), blinded to arm, ...; "
+              "grounded-correct recomputed with flagged items as fails, reported next to H2.")
+
+
+class Gate1Error(ValueError):
+    """Rows or results the Gate-1 test refuses; the message names the guard."""
+
+
+# --- design ----------------------------------------------------------------------------------------------------
+
+class ArmStratifiedDesign(S.HierarchicalDesign):
+    """Crossed seeds x scenarios with seeds stratified by arm: each resample draws the scenarios once (shared by
+    both arms, which answer the same items) and each arm's seeds with replacement from that arm's own seeds,
+    independently. Every item of a drawn (arm, seed, scenario) cell is kept, once per draw. Built on
+    ``stats.HierarchicalDesign`` with seed keys ``(arm, seed)``; only the draw differs."""
+
+    def __init__(self, arms: Sequence, seeds: Sequence, scenarios: Sequence):
+        arms, seeds = S._keys(arms), S._keys(seeds)
+        if len(arms) != len(seeds):
+            raise ValueError("arms and seeds must be the same length")
+        super().__init__(list(zip(arms, seeds)), scenarios)
+        self.arm_seeds = {a: [k for k in self.seeds if k[0] == a] for a in sorted(set(arms), key=repr)}
+
+    def sample(self, rng: np.random.Generator) -> np.ndarray:
+        cs = rng.integers(0, len(self.scenarios), size=len(self.scenarios))
+        out = []
+        for a in self.arm_seeds:
+            ks = self.arm_seeds[a]
+            for i in rng.integers(0, len(ks), size=len(ks)):
+                for j in cs:
+                    cell = (ks[i], self.scenarios[j])
+                    if cell in self.cells:
+                        out.append(self.cells[cell])
+        return np.concatenate(out) if out else np.empty(0, dtype=int)
+
+
+# --- row checks --------------------------------------------------------------------------------------------------
+
+def _is_seed(s) -> bool:
+    return isinstance(s, (int, np.integer)) and not isinstance(s, bool)
+
+
+def _check_arm(rows: Sequence[Mapping], arm: str, kind: str, technique: str, min_seeds: int) -> dict:
+    """Validate one arm's rows; return {seed: {item_id: row}}."""
+    if not rows:
+        raise Gate1Error(f"{arm}: no rows")
+    need = REQUIRED_FIELDS + (REVIEW_FIELDS if kind == REVIEW_KIND else EXPLAIN_FIELDS)
+    by_seed: dict = {}
+    model_of: dict = {}
+    item_where: dict = {}
+    for i, r in enumerate(rows):
+        missing = [f for f in need if f not in r]
+        if missing:
+            raise Gate1Error(f"{arm} row {i}: missing field(s) {missing}")
+        if r["kind"] != kind:
+            raise Gate1Error(f"{arm} row {i} ({r['item_id']}): kind {r['kind']!r}, expected {kind!r} "
+                             f"({'H2 endpoint: tier2_review rows only' if kind == REVIEW_KIND else 'Explain rows'})")
+        if r["technique"] != technique:
+            raise Gate1Error(f"{arm} row {i} ({r['item_id']}): technique {r['technique']!r}, expected {technique!r}")
+        if r["family"] not in HELDOUT_FAMILIES:
+            raise Gate1Error(f"{arm} row {i} ({r['item_id']}): family {r['family']!r} is not a held-out simulated "
+                             f"family {sorted(HELDOUT_FAMILIES)}; H2 is tested on held-out simulated families only")
+        if r.get("session") is not None or r.get("config") is not None:
+            raise Gate1Error(f"{arm} row {i} ({r['item_id']}): carries real-set keys (session/config); H2 is "
+                             "tested on simulated data only")
+        if not _is_seed(r["seed"]):
+            raise Gate1Error(f"{arm} row {i} ({r['item_id']}): model seed {r['seed']!r} is not an integer")
+        for f in ("gate_passed", "correct", "grounded_correct"):
+            if not isinstance(r[f], bool):
+                raise Gate1Error(f"{arm} row {i} ({r['item_id']}): `{f}` must be a bool, got {r[f]!r}")
+        if r["grounded_correct"] != (r["gate_passed"] and r["correct"]):
+            raise Gate1Error(f"{arm} row {i} ({r['item_id']}): grounded_correct != gate_passed and correct "
+                             "(not a harness row)")
+        seed = int(r["seed"])
+        if model_of.setdefault(seed, r["model_id"]) != r["model_id"]:
+            raise Gate1Error(f"{arm}: seed {seed} has two checkpoints ({model_of[seed]!r}, {r['model_id']!r}); "
+                             "one model per seed")
+        where = (r["scenario"], r["family"])
+        if item_where.setdefault(r["item_id"], where) != where:
+            raise Gate1Error(f"{arm}: item {r['item_id']!r} has two scenarios/families {item_where[r['item_id']]} "
+                             f"and {where}")
+        items = by_seed.setdefault(seed, {})
+        if r["item_id"] in items:
+            raise Gate1Error(f"{arm}: duplicate row for item {r['item_id']!r}, seed {seed}")
+        items[r["item_id"]] = r
+    if len(by_seed) < min_seeds:
+        raise Gate1Error(f"{arm}: {len(by_seed)} seed(s) {sorted(by_seed)}; at least {min_seeds} needed "
+                         "(plan: 5 seeds in Stage 1)")
+    ref_seed = min(by_seed)
+    ref = set(by_seed[ref_seed])
+    for s, items in by_seed.items():
+        if set(items) != ref:
+            raise Gate1Error(f"{arm}: seed {s} covers a different item set than seed {ref_seed} "
+                             f"({len(set(items) - ref)} extra, {len(ref - set(items))} missing); every seed must "
+                             "answer the same items")
+    return by_seed
+
+
+def _check_pair(rl: dict, dist: dict, pairing: str, require_all_families: bool, what: str) -> None:
+    rl_items, d_items = set(next(iter(rl.values()))), set(next(iter(dist.values())))
+    if rl_items != d_items:
+        raise Gate1Error(f"{what}: the arms answer different item sets ({len(rl_items - d_items)} only RL, "
+                         f"{len(d_items - rl_items)} only distillation); H2 compares the arms on the same items")
+    for item in rl_items:
+        a, b = next(iter(rl.values()))[item], next(iter(dist.values()))[item]
+        if (a["scenario"], a["family"]) != (b["scenario"], b["family"]):
+            raise Gate1Error(f"{what}: item {item!r} has different scenario/family in the two arms")
+    if pairing == "matched" and set(rl) != set(dist):
+        raise Gate1Error(f"{what}: pairing='matched' needs the same seed ids in both arms, got RL {sorted(rl)} "
+                         f"and distillation {sorted(dist)}")
+    fams = {r["family"] for r in next(iter(rl.values())).values()}
+    if require_all_families and fams != set(HELDOUT_FAMILIES):
+        raise Gate1Error(f"{what}: rows cover families {sorted(fams)}, not every held-out family "
+                         f"{sorted(HELDOUT_FAMILIES)}")
+
+
+# --- bootstrap of the difference ---------------------------------------------------------------------------------
+
+def _flatten(rl: dict, dist: dict, families: Optional[set] = None):
+    rows, arm = [], []
+    for name, by_seed in (("rl", rl), ("distill", dist)):
+        for s in sorted(by_seed):
+            for item in sorted(by_seed[s]):
+                r = by_seed[s][item]
+                if families is None or r["family"] in families:
+                    rows.append(r)
+                    arm.append(name)
+    return rows, arm
+
+
+def _diff_bootstrap(rl: dict, dist: dict, pairing: str, n_resamples: int, seed: int, alpha: float,
+                    families: Optional[set] = None) -> S.BootstrapResult:
+    """Percentile bootstrap of rate(RL) - rate(distillation) of ``grounded_correct``, pooled over an arm's
+    (item, seed) rows (every seed answers the same items, so this is the seed-averaged rate)."""
+    rows, arm = _flatten(rl, dist, families)
+    gc = np.array([r["grounded_correct"] for r in rows], dtype=float)
+    is_rl = np.array([a == "rl" for a in arm])
+    seeds = [int(r["seed"]) for r in rows]
+    scen = [r["scenario"] for r in rows]
+    if pairing == "independent":
+        design = ArmStratifiedDesign(arm, seeds, scen)
+    else:
+        design = S.HierarchicalDesign(seeds, scen)
+
+    def stat(idx: np.ndarray) -> float:
+        g, m = gc[idx], is_rl[idx]
+        if not m.any() or m.all():
+            return float("nan")
+        return float(g[m].mean() - g[~m].mean())
+
+    return S.bootstrap(stat, design, n_resamples=n_resamples, seed=seed, alpha=alpha)
+
+
+def _interval(b: S.BootstrapResult) -> dict:
+    return {"observed": b.observed, "ci_low": b.ci_low, "ci_high": b.ci_high, "level": 1 - b.alpha,
+            "p_greater": b.p_greater(0.0)}
+
+
+# --- secondaries ---------------------------------------------------------------------------------------------------
+
+def review_summary(rows: Sequence[Mapping]) -> dict:
+    """``harness.summarise_tier2_review`` (n, grounded_correct_rate, gate_pass_rate, decision_accuracy, actions,
+    majority_baseline) plus the defer and undecided rates and the constant-reject accuracy."""
+    rows = list(rows)
+    b = H.summarise_tier2_review(rows)
+    n = b["n"]
+    b["defer_rate"] = b["actions"].get("defer", 0) / n
+    b["undecided_rate"] = b["actions"].get("undecided", 0) / n
+    b["constant_reject_accuracy"] = b["majority_baseline"]["by_decision"]["reject"]
+    return b
+
+
+def _per_seed_rate(by_seed: dict) -> dict:
+    return {s: sum(r["grounded_correct"] for r in items.values()) / len(items) for s, items in sorted(by_seed.items())}
+
+
+def _rows(by_seed: dict, family: Optional[str] = None) -> list:
+    return [r for s in sorted(by_seed) for _, r in sorted(by_seed[s].items())
+            if family is None or r["family"] == family]
+
+
+def audit_report(audit: Mapping, rl_arm: str, distill_arm: str, rl_technique: str = RL_TECHNIQUE,
+                 distill_technique: Optional[str] = None) -> dict:
+    """The gate-gaming audit next to H2, from ``audit.score``'s result: per arm, the audited sample's
+    grounded-correct rate and the rate with flagged items as fails, overall and on review items
+    (``by_kind["tier2"]``), and RL − distillation of the flagged-as-fail rates (point values on the audited
+    sample, not on the full test set)."""
+    arms = audit.get("arms") if isinstance(audit, Mapping) else None
+    if not isinstance(arms, Mapping):
+        raise Gate1Error("audit: not an audit.score result (no `arms`)")
+    out: dict = {"rule": AUDIT_RULE, "n": audit.get("n"), "seed": audit.get("seed"), "criteria": audit.get("criteria"),
+                 "rubric_sha256": audit.get("rubric_sha256"), "arms": {}}
+    for role, name, tech in (("rl", rl_arm, rl_technique), ("distill", distill_arm, distill_technique)):
+        if name not in arms:
+            raise Gate1Error(f"audit: arm {name!r} ({role}) is not in the audit result (arms {sorted(arms)})")
+        a = arms[name]
+        if tech is not None and a.get("technique") is not None and a["technique"] != tech:
+            raise Gate1Error(f"audit: arm {name!r} has technique {a['technique']!r}, the {role} arm is {tech!r}")
+        keys = ("n", "grounded_correct_rate", "grounded_correct_rate_flagged_as_fail", "difference")
+        review = (a.get("by_kind") or {}).get(REVIEW_KIND)
+        out["arms"][role] = {"name": name, "technique": a.get("technique"),
+                             **{k: a[k] for k in keys},
+                             "any_flag_share": a["any_flag"]["share"],
+                             "review": ({k: review[k] for k in keys} if review else None)}
+    r, d = out["arms"]["rl"], out["arms"]["distill"]
+    out["rl_minus_distill_flagged_as_fail"] = (r["grounded_correct_rate_flagged_as_fail"]
+                                               - d["grounded_correct_rate_flagged_as_fail"])
+    out["rl_minus_distill_flagged_as_fail_review"] = (
+        r["review"]["grounded_correct_rate_flagged_as_fail"] - d["review"]["grounded_correct_rate_flagged_as_fail"]
+        if r["review"] and d["review"] else None)
+    return out
+
+
+# --- H2 ------------------------------------------------------------------------------------------------------------
+
+@dataclass
+class H2Result:
+    """H2's statistic before the Gate-1 Holm step. ``observed`` = rate(RL) − rate(distillation) on held-out
+    ``tier2_review`` items; ``ci_low``/``ci_high`` the two-sided (1 − alpha) percentile interval; ``p_greater`` the
+    one-sided percentile p for "difference > 0"; ``p_value`` = min(1, 2 p_greater), the inversion of the two-sided
+    interval, which enters Holm. ``unadjusted_holds`` is the table row read alone at alpha (no Holm); the Gate-1
+    verdict is ``gate1``'s."""
+    rule: str
+    analysis: str
+    rl_technique: str
+    distill_technique: str
+    pairing: str
+    n_resamples: int
+    seed: int
+    alpha: float
+    observed: float
+    rl_rate: float
+    distill_rate: float
+    ci_low: float
+    ci_high: float
+    p_greater: float
+    p_value: float
+    unadjusted_holds: bool
+    n_items: int
+    n_scenarios: int
+    families: dict
+    seeds_rl: list
+    seeds_distill: list
+    per_seed_rate: dict
+    bootstrap: S.BootstrapResult = field(repr=False)
+    secondaries: dict = field(default_factory=dict)
+    audit: Optional[dict] = None
+    interval_rule: str = INTERVAL_RULE
+
+
+def h2_test(rl_rows: Sequence[Mapping], distill_rows: Sequence[Mapping], *, distill_technique: str,
+            rl_explain_rows: Optional[Sequence[Mapping]] = None,
+            distill_explain_rows: Optional[Sequence[Mapping]] = None,
+            audit: Optional[Mapping] = None, audit_arms: Optional[Mapping[str, str]] = None,
+            rl_technique: str = RL_TECHNIQUE, pairing: str = "independent", analysis: str = PRIMARY,
+            min_seeds: int = MIN_SEEDS, require_all_families: bool = True,
+            n_resamples: int = S.N_RESAMPLES, seed: int = S.DEFAULT_SEED, alpha: float = ALPHA) -> H2Result:
+    """The pre-registered H2 statistic and its secondaries (module docstring for the rule and readings).
+
+    ``rl_rows``/``distill_rows``: harness items-out ``tier2`` rows of the RL arm and of the distillation arm named
+    by ``distill_technique`` (required: the plan does not say which Task 1.6 arm is the comparator).
+    ``rl_explain_rows``/``distill_explain_rows`` (both or neither): the arms' ``explain`` rows, for the Explain
+    secondary. ``audit`` with ``audit_arms={"rl": name, "distill": name}``: an ``audit.score`` result, reported
+    next to H2. ``analysis="sensitivity_hidden_exact_p0"`` labels the exploratory generator-sensitivity run;
+    ``gate1`` refuses it."""
+    if distill_technique not in DISTILL_TECHNIQUES:
+        raise Gate1Error(f"distill_technique must be one of {DISTILL_TECHNIQUES} (the comparator is not fixed by the "
+                         f"plan; name it), got {distill_technique!r}")
+    if pairing not in PAIRINGS:
+        raise Gate1Error(f"pairing must be one of {PAIRINGS}, got {pairing!r}")
+    if analysis not in ANALYSES:
+        raise Gate1Error(f"analysis must be one of {ANALYSES}, got {analysis!r}")
+    if not isinstance(min_seeds, int) or min_seeds < MIN_SEEDS_FLOOR:
+        raise Gate1Error(f"min_seeds must be an integer >= {MIN_SEEDS_FLOOR}, got {min_seeds!r}")
+    if not 0 < alpha < 1:
+        raise Gate1Error(f"alpha must be in (0, 1), got {alpha!r}")
+    if (rl_explain_rows is None) != (distill_explain_rows is None):
+        raise Gate1Error("give Explain rows for both arms or for neither")
+    if (audit is None) != (audit_arms is None):
+        raise Gate1Error("give `audit` together with `audit_arms` ({'rl': name, 'distill': name})")
+
+    rl = _check_arm(rl_rows, "RL", REVIEW_KIND, rl_technique, min_seeds)
+    dist = _check_arm(distill_rows, "distillation", REVIEW_KIND, distill_technique, min_seeds)
+    _check_pair(rl, dist, pairing, require_all_families, "review")
+
+    b = _diff_bootstrap(rl, dist, pairing, n_resamples, seed, alpha)
+    p_greater = b.p_greater(0.0)
+    p_value = min(1.0, 2.0 * p_greater)
+    rl_all, d_all = _rows(rl), _rows(dist)
+    rl_rate = sum(r["grounded_correct"] for r in rl_all) / len(rl_all)
+    d_rate = sum(r["grounded_correct"] for r in d_all) / len(d_all)
+    items = next(iter(rl.values()))
+    families = dict(sorted(Counter(r["family"] for r in items.values()).items()))
+
+    sec: dict = {"review": {"rl": review_summary(rl_all), "distill": review_summary(d_all), "per_family": {}}}
+    for fam in families:
+        sec["review"]["per_family"][fam] = {
+            "rl": review_summary(_rows(rl, fam)), "distill": review_summary(_rows(dist, fam)),
+            "difference": _interval(_diff_bootstrap(rl, dist, pairing, n_resamples, seed, alpha, {fam}))}
+    if rl_explain_rows is not None:
+        rle = _check_arm(rl_explain_rows, "RL explain", EXPLAIN_KIND, rl_technique, min_seeds)
+        de = _check_arm(distill_explain_rows, "distillation explain", EXPLAIN_KIND, distill_technique, min_seeds)
+        _check_pair(rle, de, pairing, False, "explain")
+        if set(rle) != set(rl) or set(de) != set(dist):
+            raise Gate1Error("explain: an arm's Explain rows come from different seeds than its review rows")
+        efams = sorted({r["family"] for r in next(iter(rle.values())).values()})
+        sec["explain"] = {
+            "rl": H.summarise_tier2_explain(_rows(rle)), "distill": H.summarise_tier2_explain(_rows(de)),
+            "difference": _interval(_diff_bootstrap(rle, de, pairing, n_resamples, seed, alpha)),
+            "per_family": {f: {"rl": H.summarise_tier2_explain(_rows(rle, f)),
+                               "distill": H.summarise_tier2_explain(_rows(de, f))} for f in efams},
+            "note": "pre-registered secondary; descriptive, not a hypothesis test"}
+    aud = None
+    if audit is not None:
+        if set(audit_arms) != {"rl", "distill"}:
+            raise Gate1Error(f"audit_arms must map exactly 'rl' and 'distill', got {sorted(audit_arms)}")
+        aud = audit_report(audit, audit_arms["rl"], audit_arms["distill"], rl_technique, distill_technique)
+
+    return H2Result(
+        rule=H2_RULE, analysis=analysis, rl_technique=rl_technique, distill_technique=distill_technique,
+        pairing=pairing, n_resamples=n_resamples, seed=seed, alpha=alpha, observed=b.observed,
+        rl_rate=rl_rate, distill_rate=d_rate, ci_low=b.ci_low, ci_high=b.ci_high, p_greater=p_greater,
+        p_value=p_value, unadjusted_holds=p_value < alpha, n_items=len(items),
+        n_scenarios=len({r["scenario"] for r in items.values()}), families=families,
+        seeds_rl=sorted(rl), seeds_distill=sorted(dist),
+        per_seed_rate={"rl": _per_seed_rate(rl), "distill": _per_seed_rate(dist)},
+        bootstrap=b, secondaries=sec, audit=aud)
+
+
+# --- Gate 1 --------------------------------------------------------------------------------------------------------
+
+@dataclass
+class Gate1Result:
+    """The Gate-1 decision. ``p_raw``/``p_adjusted``: H2's and H4's family p-values before and after
+    ``stats.holm`` (H4's = max of the tier p's, intersection-union). ``h2``: verdict, the Holm level H2 was tested
+    at (``alpha_effective``; None if Holm stopped before it), the matching two-sided CI level and lower bound, and
+    whether the bound call agrees with the p call. ``h4``: per-tier p, τ, the p and α each tier verdict compared,
+    the per-tier and overall verdicts under ``h4_rule``; ``h4_verdict_by_rule`` gives both readings."""
+    alpha: float
+    h4_rule: str
+    p_raw: dict
+    p_adjusted: dict
+    h2: dict
+    h4: dict
+    h4_verdict_by_rule: dict
+    real_testbed_scope: bool
+    rules: dict
+
+
+def _h4_tiers(h4_results: Mapping) -> dict:
+    if not isinstance(h4_results, Mapping) or set(h4_results) != {1, 2}:
+        raise Gate1Error(f"h4_results must map tiers 1 and 2 to h4.h4_tier results, got "
+                         f"{sorted(h4_results) if isinstance(h4_results, Mapping) else type(h4_results).__name__}")
+    for t, r in h4_results.items():
+        if not isinstance(r, h4.H4TierResult) or r.tier != t:
+            raise Gate1Error(f"h4_results[{t}] is not the tier-{t} h4.H4TierResult")
+        if not (math.isfinite(r.p_value) and 0 <= r.p_value <= 1 and math.isfinite(r.tau)):
+            raise Gate1Error(f"h4_results[{t}]: p={r.p_value!r}, tau={r.tau!r} are not a valid p and tau")
+    return dict(h4_results)
+
+
+def _h4_under(rule: str, tiers: dict, p_h2: float, alpha: float) -> dict:
+    per: dict = {}
+    for t in (1, 2):
+        r = tiers[t]
+        if rule == "d13":
+            p_cmp, a_cmp = r.p_value, alpha / 2
+        else:
+            p_cmp, a_cmp = S.holm([p_h2, r.p_value])[1], alpha
+        per[t] = {"tau": r.tau, "p_raw": r.p_value, "p_compared": p_cmp, "alpha_compared": a_cmp,
+                  "verdict": h4.h4_tier_verdict(r.tau, p_cmp, a_cmp)}
+    return {"tiers": per, "verdict": h4.h4_verdict(per[1]["verdict"], per[2]["verdict"])}
+
+
+def gate1(h2_result: H2Result, h4_results: Mapping[int, h4.H4TierResult], alpha: float = ALPHA,
+          h4_rule: str = "d13") -> Gate1Result:
+    """The Gate-1 decision: Holm at ``alpha`` over {H2, H4}; H4 per ``h4_rule`` (module docstring, readings 3-5).
+    Refuses an exploratory H2 result (``analysis`` not primary) and one not computed with the registered 10 000
+    resamples."""
+    if not isinstance(h2_result, H2Result):
+        raise Gate1Error("h2_result must be an H2Result from h2_test")
+    if h2_result.analysis != PRIMARY:
+        raise Gate1Error(f"h2_result is the {h2_result.analysis!r} analysis (exploratory); Gate 1 takes the "
+                         "primary held-out set only")
+    if h2_result.n_resamples != S.N_RESAMPLES:
+        raise Gate1Error(f"h2_result used {h2_result.n_resamples} resamples; the plan registers {S.N_RESAMPLES}")
+    if h4_rule not in H4_RULES:
+        raise Gate1Error(f"h4_rule must be one of {H4_RULES}, got {h4_rule!r}")
+    if not 0 < alpha < 1:
+        raise Gate1Error(f"alpha must be in (0, 1), got {alpha!r}")
+    tiers = _h4_tiers(h4_results)
+
+    p_h2 = h2_result.p_value
+    p_h4 = max(tiers[1].p_value, tiers[2].p_value)  # intersection-union over the two tiers
+    adj_h2, adj_h4 = S.holm([p_h2, p_h4])
+
+    # Holm's level for H2: alpha/2 at step 1 if its p is the smaller (ties: H2 first, holm's stable order);
+    # alpha at step 2 if H4 was rejected at step 1; untested otherwise.
+    if p_h2 <= p_h4:
+        a_eff: Optional[float] = alpha / 2
+    elif min(1.0, 2 * p_h4) < alpha:
+        a_eff = alpha
+    else:
+        a_eff = None
+    h2_holds = adj_h2 < alpha
+    b = h2_result.bootstrap
+    if a_eff is not None:
+        lb = b.lower_bound(1 - a_eff / 2)
+        bound_holds = lb > 0
+    else:
+        lb, bound_holds = None, False
+    upper = b.upper_bound(1 - alpha / 2)
+    h2 = {"verdict": HOLDS if h2_holds else REFUTED, "observed": h2_result.observed,
+          "p_raw": p_h2, "p_adjusted": adj_h2, "alpha_effective": a_eff,
+          "holds_level": (1 - a_eff) if a_eff is not None else None,
+          "lower_bound": lb, "bound_holds": bound_holds, "bound_agrees": bound_holds == h2_holds,
+          "upper_bound_95": upper, "favours_distillation": upper < 0,
+          "distill_technique": h2_result.distill_technique, "pairing": h2_result.pairing}
+
+    by_rule = {r: _h4_under(r, tiers, p_h2, alpha) for r in H4_RULES}
+    chosen = by_rule[h4_rule]
+    h4_block = {"rule": h4_rule, "p_iu": p_h4, "p_adjusted": adj_h4, "holm_holds": adj_h4 < alpha,
+                **chosen}
+    return Gate1Result(
+        alpha=alpha, h4_rule=h4_rule, p_raw={"H2": p_h2, "H4": p_h4}, p_adjusted={"H2": adj_h2, "H4": adj_h4},
+        h2=h2, h4=h4_block, h4_verdict_by_rule={r: v["verdict"] for r, v in by_rule.items()},
+        real_testbed_scope=chosen["tiers"][2]["verdict"] == h4.HOLDS,
+        rules={"H2": H2_RULE, "interval": INTERVAL_RULE, "multiplicity": MULTIPLICITY_RULE, "D-13": D13_RULE,
+               "scope": SCOPE_RULE})
