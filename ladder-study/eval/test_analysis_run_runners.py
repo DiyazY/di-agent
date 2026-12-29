@@ -72,6 +72,8 @@ def train_rec(s, j):
 class RunnerStudy(TAR.Study):
     """``Study`` with ``RUNNER_CONFIGS`` produced by the runners."""
 
+    runner_cids = tuple(RUNNER_CONFIGS)
+
     def __init__(self, root: Path):
         super().__init__(root, configs=RUNNER_CONFIGS)
 
@@ -202,6 +204,68 @@ class TestRunnersFeedTheAnalysisRun(unittest.TestCase):
         self.assertIs(zs["confirmatory"], False)  # an injected model
         reasons = json.dumps(self.disk2)
         self.assertIn("t1-zeroshot: seed 0 validation run confirmatory False", reasons)
+
+class ThrowawayStudy(RunnerStudy):
+    """The adversarial review's exploit (61, H1; scratchpad test_adv_binding.py): held-out predictions generated
+    under a throwaway analysis manifest whose selection differs, then the real analysis manifest written."""
+
+    def __init__(self, root: Path, where: str):
+        super().__init__(root)
+        self.where = where
+
+    def build_predictions(self):
+        import classical as CL
+        fixtures = {k: v for k, v in self.configs.items() if k not in RUNNER_CONFIGS}
+        allc, self.configs = self.configs, fixtures
+        try:
+            TAR.Study.build_predictions(self)
+        finally:
+            self.configs = allc
+        real_sel = self.sel_path
+        throw_sel = self.root / "scratch-sel" / "sel.json"
+        throw_sel.parent.mkdir(parents=True, exist_ok=True)
+        throw_sel.write_text(json.dumps({k: v for k, v in self.selected.items() if k in RUNNER_CONFIGS}))
+        self.sel_path = throw_sel
+        self.write_manifest(where=str(self.root / self.where))
+        throw_manifest = self.manifest
+        self.sel_path = real_sel
+        self.runner_outputs = {}
+        with self.lock_patch():
+            for split in AR.SPLITS:
+                res = CL.run_heldout(self.runs[("t1-gbt", 0)], str(throw_manifest), self.paths[(split, 1)], split,
+                                     str(self.root / "runner-heldout" / split), repo_dir=TAR.REPO)
+                self.preds[("t1-gbt", 0, split)], self.hms[("t1-gbt", 0, split)] = res["predictions"], res["manifest"]
+                self.runner_outputs[("t1-gbt", split)] = res
+        self.write_manifest()  # the real one
+        model, tok = self.tiny_model()
+        import prompting as PR
+        with self.lock_patch():
+            for split in AR.SPLITS:
+                res = PR.run_heldout(self.runs[("t1-zeroshot", 0)], str(self.manifest), self.paths[(split, 1)],
+                                     split, str(self.root / "runner-heldout-zs" / split), model=model, tokenizer=tok,
+                                     repo_dir=TAR.REPO)
+                self.preds[("t1-zeroshot", 0, split)] = res["predictions"]
+                self.hms[("t1-zeroshot", 0, split)] = res["manifest"]
+
+
+@unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
+class TestThrowawayAnalysisManifest(unittest.TestCase):
+    def test_outside_the_results_dir_the_runner_refuses(self):
+        import classical as CL
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(CL.Refused) as cm:
+                ThrowawayStudy(Path(td), "scratch/manifest.json").build()
+        self.assertIn("is not under the study's results directory", str(cm.exception))
+
+    def test_inside_the_results_dir_the_analysis_run_refuses(self):
+        with tempfile.TemporaryDirectory() as td:
+            st = ThrowawayStudy(Path(td), "results/stage1/scratch/manifest.json").build()
+            hm = json.loads(Path(st.hms[("t1-gbt", 0, "test_sim")]).read_text())
+            self.assertNotEqual(hm["config"]["analysis_manifest"]["sha256"], TAR.sha(st.manifest))
+            with self.assertRaises(AR.Refused) as cm:
+                st.score()
+        self.assertIn("are not this analysis run's", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

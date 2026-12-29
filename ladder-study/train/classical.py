@@ -370,14 +370,17 @@ def vector_sha256(p) -> str:
     return hashlib.sha256(np.asarray(p, dtype="<f8").tobytes()).hexdigest()
 
 
-def score_saved(run_dir: str | os.PathLike, records: list[dict]) -> dict:
+def score_saved(run_dir: str | os.PathLike, records: list[dict], cfg: dict | None = None) -> dict:
     """For P-07: reload a raw or temperature run's saved model and orienter (hashes checked against the
     manifest) and score ``records``: raw p, p rescaled by T_all, and orientations. Feeding it the val
     records must reproduce ``config.val_p_raw_sha256`` bit for bit on the same host and build; elsewhere
     compare with a tolerance against the raw run's saved ``p_causal`` (README). Platt runs are refused. It
-    reads no file but the run's own; guarding test or real inputs is the caller's (the analysis run's) job."""
+    reads no file but the run's own; guarding test or real inputs is the caller's (the analysis run's) job.
+    ``cfg``: the run's manifest config as the caller already read and bound it (held-out mode), so the artefacts are
+    checked against those bytes, not a second read of manifest.json."""
     rd = Path(run_dir)
-    cfg = json.loads((rd / "manifest.json").read_text(encoding="utf-8"))["config"]
+    if cfg is None:
+        cfg = json.loads((rd / "manifest.json").read_text(encoding="utf-8"))["config"]
     if cfg.get("technique") not in (TECH_RAW, TECH_TEMP):
         raise Refused(f"{rd} is a {cfg.get('technique')!r} run; score_saved scores only {TECH_RAW!r} and "
                       f"{TECH_TEMP!r} runs (an exploratory Platt run is never used for test or real scoring)")
@@ -666,6 +669,7 @@ def _run(train_path, val_path, out_dir, seed, models, exploratory_platt, repo_di
 
 # --- held-out mode (P-07b) -------------------------------------------------------------
 
+HELDOUT_VERSIONS = ("numpy", "scipy", "scikit-learn")  # what generates (heldout.check_versions); + lightgbm for lgbm
 HELDOUT_INHERIT = ("technique", "tier", "model", "estimator", "feature_set", "features", "artifacts",
                    "val_p_raw_sha256", "seed_dependence", "confirmatory_rule")
 
@@ -710,12 +714,16 @@ def _heldout(validation_run, analysis_manifest, path, split, out_dir, real_candi
             raise Refused(f"held-out mode: held-out file: record {r.get('id')!r} lacks the evidence features "
                           f"({type(e).__name__}: {e})") from e
     rd = HO.preflight(out_dir, val, split)
+    HO.check_code(val, repo_dir)
+    HO.check_versions(val, versions([vcfg["model"]]), HELDOUT_VERSIONS + (("lightgbm",) if vcfg["model"] == "lgbm" else ()))
     HO.check_configuration(val, {}, {"model_id": MODEL_IDS[vcfg["model"]], "student_checkpoint_id": None,
                                      "student_checkpoint_revision": None, "technique": vm["technique"],
                                      "seed": vm["seed"], "tier": TIER},
                            hashlib.sha256(feature_text().encode("utf-8")).hexdigest())
     started, t0 = _now(), time.perf_counter()
-    scored = score_saved(val["dir"], heldout["records"])
+    scored = score_saved(val["dir"], heldout["records"], cfg=vcfg)
+    if hashlib.sha256((Path(val["dir"]) / "manifest.json").read_bytes()).hexdigest() != val["sha256"]:
+        raise Refused("held-out mode: validation run: its manifest.json changed while the run scored")
     preds = [prediction(r, vm["model_id"], vm["seed"], vm["technique"], float(p), o)
              for r, p, o in zip(heldout["records"], scored["p_raw"], scored["orientation"])]
     seconds = time.perf_counter() - t0

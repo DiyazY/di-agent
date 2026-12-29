@@ -608,15 +608,21 @@ python ladder-study/train/score_checkpoint.py --validation-run <scored run dir (
 ```
 
 Guards (each a `held-out mode: <guard>: ...` refusal, before any model work unless it needs the model): the analysis
-manifest is a finished `analysis_run: true` track manifest with a `selected_configs` object and its selected-configs
-file unchanged; the validation run is finished, not an analysis run, and its run_id + manifest sha256 are one of the
+manifest is what phase 1 loads (`analysis_run.load_analysis_manifest`), sits under the study's results directory
+(`<STUDY.lock dir>/results/stage1`), phase 1 has not started there (no ledger), and its selected-configs file is
+unchanged (the analysis run in turn refuses held-out manifests generated under another analysis manifest); the validation run is finished, not an analysis run, and its run_id + manifest sha256 are one of the
 selected runs (at its seed), of that entry's technique; the held-out file is a held-out path and exactly one of the
 analysis manifest's datasets (path + sha256); `--heldout-split real` exactly for a real-set file; real records are
 verified against the frozen candidates from the bytes read (no copy is written; real Explain items are not scored)
 and the predictions pass `harness.guard_real_predictions` (C-09). The configuration is the validation run's: the
 runner computes what it would record (variant, reading, decoding, chat template and thinking flag, letter rule,
-renderer, prompt, student, checkpoint id, adapter sha256) and refuses any key that differs from what the validation
-run records, and refuses an identity (model_id, student pin, technique, seed, tier, prompt_sha256) that differs.
+renderer, prompt, student, checkpoint id, adapter sha256) and refuses any key that differs from, or is recorded on
+only one side of, the validation run, and refuses an identity (model_id, student pin, technique, seed, tier,
+prompt_sha256) that differs; at tier 2 the explain prompt, labelgen binary and registries must be the validation
+run's. Generation identity: the checkout is at the validation run's git commit (a dirty tree makes the output
+non-confirmatory), the generating libraries (torch, transformers, tokenizers, peft; classical: numpy, scipy,
+scikit-learn, lightgbm) are the recorded versions, and the device is the validation run's (`--device` may only repeat
+it; requested, resolved, class and dtype compared); a validation run that records none of this is refused.
 `prompting.py` re-selects the 4 shots from the recorded train file (same sha256, same ids, none among the held-out
 items); `score_checkpoint.py` re-verifies the training run from `lineage.run_dir` (same manifest and adapter sha256)
 and its scenario-disjointness from the held-out file; `classical.py` reloads the saved model (`score_saved`, hashes

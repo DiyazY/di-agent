@@ -1082,6 +1082,9 @@ class TestHeldoutMode(Tier1Fixture):
         super().setUp()
         import test_classical as TC
         self.TC = TC
+        lock = TC.lock_patch(self.root)
+        lock.start()
+        self.addCleanup(lock.stop)
         self.test = write_jsonl(self.root / "heldout" / "test" / "tier1" / "test.jsonl", HELDOUT_RECS)
         self.run = self.train_sft()
         with mock.patch.object(SC.T, "_git_info", return_value=TC.FAKE_GIT):
@@ -1139,6 +1142,30 @@ class TestHeldoutMode(Tier1Fixture):
         a = self.TC.analysis_fixture(self.root, {"t1-sft": [self.vdir]}, [p], name="a5")
         self.assertRefused(lambda: self.heldout(path=p, analysis=a, model=Untouchable(), tokenizer=Untouchable()),
                            "share scenario")
+
+    def test_adapter_changed_while_scoring(self):
+        f = next(p for p in (self.run / L.ADAPTER_DIR).iterdir() if p.is_file())
+        real = PR.tier1_prediction
+
+        def touch_then(*a, **kw):
+            if not f.read_bytes().endswith(b"\n\n"):
+                f.write_bytes(f.read_bytes() + b"\n\n")
+            return real(*a, **kw)
+        with mock.patch.object(PR, "tier1_prediction", side_effect=touch_then):
+            self.assertRefused(lambda: self.heldout(), "changed while the run was scored")
+        self.assertFalse((self.root / "held").exists())
+
+    def test_validation_tier_must_be_the_training_runs(self):
+        a = self.forge(lambda m: m.update(tier=2), "a6")
+        self.assertRefused(lambda: self.heldout(analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "tier 2, its training run tier 1")
+
+    def test_generation_identity(self):
+        self.assertRefused(lambda: self.heldout(device="cpu", model=Untouchable(), tokenizer=Untouchable()),
+                           "generation: --device cpu is not the validation run's requested device")
+        a = self.forge(lambda m: m["config"]["versions"].update(peft="0.0.1"), "a7")
+        self.assertRefused(lambda: self.heldout(analysis=a, model=Untouchable(), tokenizer=Untouchable()),
+                           "generation: versions of ['peft']")
 
     def test_cli(self):
         model, tok = self.base()

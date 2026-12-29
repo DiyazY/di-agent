@@ -12,8 +12,9 @@ of one tier-1 arm on one machine.
         [--shots 0|4 --shots-train <split>/tier1/train.jsonl] [--cache-prompt on|off] [--threads N] \
         [--ngl 0|99 --tegrastats /usr/bin/tegrastats] [--ctx 4096] [--warmup 3] [--allow-unpinned]
     # Task 2.2 results file (eval/analysis_run.py's h1_latency_results) from four saved result directories
-    python ladder-study/deploy/tier1-latency/latency.py ratios --rpi4-gbt <dir> --rpi4-llm <dir> \
-        --jetson-gbt <dir> --jetson-llm <dir> --out results/stage2/tier1_latency.json
+    python ladder-study/deploy/tier1-latency/latency.py ratios --analysis-manifest results/stage1/manifest.json \
+        --gbt rpi4=<dir> --gbt jetson_8gb=<dir> --llm rpi4=<config id>=<dir> --llm jetson_8gb=<config id>=<dir> \
+        [more --llm per arm] [--best-llm-list <best LLM per size.json>] --out results/stage2/tier1_latency.json
     # after the real-set freeze only (STUDY.lock real_set_* filled): latency and memory, nothing else written
     ... --items ladder-study/data/real/candidates.jsonl --real-set-run
 
@@ -375,7 +376,7 @@ def nproc() -> int:
 
 def host_facts() -> dict:
     u = platform.uname()
-    cpu = mem = governor = throttled = None
+    cpu = mem = governor = throttled = dt_model = None
     try:
         if u.system == "Darwin":
             cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
@@ -388,6 +389,9 @@ def host_facts() -> dict:
             mem = int(m.group(1)) * 1024 if m else None
             g = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
             governor = g.read_text().strip() if g.is_file() else None
+            dt = Path("/proc/device-tree/model")
+            if dt.is_file():
+                dt_model = dt.read_bytes().rstrip(b"\x00").decode("utf-8", "replace").strip() or None
             if shutil.which("vcgencmd"):
                 throttled = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True,
                                            timeout=10).stdout.strip()
@@ -396,7 +400,7 @@ def host_facts() -> dict:
     return {"uname": {"system": u.system, "node": u.node, "release": u.release, "version": u.version,
                       "machine": u.machine}, "cpu_model": cpu or u.processor or None, "total_memory_bytes": mem,
             "nproc": nproc(), "cpu_count": os.cpu_count(), "cpufreq_governor": governor,
-            "vcgencmd_get_throttled": throttled, "python": platform.python_version()}
+            "vcgencmd_get_throttled": throttled, "device_tree_model": dt_model, "python": platform.python_version()}
 
 
 # --- items ------------------------------------------------------------------------------
@@ -1244,36 +1248,64 @@ def build_parser() -> argparse.ArgumentParser:
 # --- Task 2.2 results file (P-07b) ----------------------------------------------------------
 
 TASK22_MACHINES = ("rpi4", "jetson_8gb")  # eval/stats.H1_MACHINES, the keys eval/analysis_run.load_latency checks
-TASK22_RATIO = ("median latency per decision of the selected tier-1 LLM / median latency per decision of GBT, both "
-                "measured on the same machine (H1: GBT 'at >=100x lower median latency per decision on the same edge "
-                "machine'; stats.h1_verdict reads ratio >= 100 as holding)")
+TASK22_RATIO = ("per LLM arm and machine: that arm's median latency per decision / GBT's median latency per decision, "
+                "both measured on that machine; ratios[machine] = the minimum over the measured arms (H1 row: 'for "
+                "every X ... latency ratio >= 100 on both machines'; stats.h1_verdict takes the minimum)")
 TASK22_PLAN = ("Task 2.2: \"Build GBT and the best tier-1 LLM at each size (GGUF Q8_0) for RPi4 and Jetson 8 GB; "
-               "measure median latency per decision over the real set\"")
-TASK22_CONFIRMATORY = ("true only when all four results are confirmatory under this harness's rules "
-                       "(confirmatory_reasons empty) and each is a --real-set-run (Task 2.2: 'over the real set')")
+               "measure median latency per decision over the real set\"; H1 row: \"For every tier-1 LLM arm X of "
+               "Stages 1-2 ... latency ratio on RPi4 and Jetson 8 GB (Task 2.2)\"")
+TASK22_CONFIRMATORY = ("true only when every result is confirmatory under this harness's rules (confirmatory_reasons "
+                       "empty), each is a --real-set-run (Task 2.2: 'over the real set'), and GBT is the "
+                       "classical-temperature run (train/classical.CONFIRMATORY_RULE)")
+TASK22_MACHINE_RULE = ("rpi4: uname machine aarch64 and a device-tree (or cpu) model starting 'Raspberry Pi 4'; "
+                       "jetson_8gb: uname machine aarch64, a device-tree model containing 'Jetson' and total memory "
+                       "between 6 and 9 GiB")
+GIB = 1 << 30
+
+
+def machine_problem(machine: str, summary: dict):
+    """Why a result's own host record is not ``machine`` (None when it is; ``TASK22_MACHINE_RULE``)."""
+    h = summary.get("host") or {}
+    u = h.get("uname") or {}
+    dt, cpu, mem = h.get("device_tree_model") or "", h.get("cpu_model") or "", h.get("total_memory_bytes")
+    if u.get("machine") != "aarch64":
+        return f"uname machine {u.get('machine')!r} is not aarch64"
+    if machine == "rpi4":
+        if not (dt.startswith("Raspberry Pi 4") or cpu.startswith("Raspberry Pi 4")):
+            return f"model {dt or cpu!r} is not a Raspberry Pi 4"
+    elif "Jetson" not in dt:
+        return f"device-tree model {dt!r} is not a Jetson"
+    elif not (isinstance(mem, int) and 6 * GIB <= mem <= 9 * GIB):
+        return f"total memory {mem!r} is not an 8 GB Jetson's"
+    return None
 
 
 def load_result(d: str | os.PathLike, role: str) -> dict:
     """One saved ``run`` output directory: ``summary.json`` equal to its manifest's config, ``latency.jsonl`` hashing
     to the manifest's ``latency_jsonl_sha256`` and giving the summary's median again. Returns the summary and the
-    input digests."""
+    input digests. Anything malformed is ``Refused``."""
     rd = Path(d)
     try:
         sb, mb, lb = ((rd / n).read_bytes() for n in ("summary.json", "manifest.json", "latency.jsonl"))
         summary, man = json.loads(sb), json.loads(mb)
         T.validate_manifest(man)
-    except (OSError, ValueError, T.TrackingError) as e:
+        if man["config"] != summary:
+            raise Refused(f"ratios: {role}: {rd}/summary.json is not its manifest's config")
+        if man.get("latency_jsonl_sha256") != hashlib.sha256(lb).hexdigest():
+            raise Refused(f"ratios: {role}: {rd}/latency.jsonl does not hash to its manifest's latency_jsonl_sha256")
+        rows = [json.loads(x) for x in lb.decode("utf-8").splitlines() if x.strip()]
+        again = stats_ms([r["latency_ns"] for r in measured_rows(rows)])["median_ms"]
+        median = summary["latency"]["median_ms"]
+        items = summary["items"]["sha256"]
+    except Refused:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, T.TrackingError) as e:
         raise Refused(f"ratios: {role}: {rd} is not a latency.py result directory ({type(e).__name__}: {e})") from e
-    if man["config"] != summary:
-        raise Refused(f"ratios: {role}: {rd}/summary.json is not its manifest's config")
-    if man.get("latency_jsonl_sha256") != hashlib.sha256(lb).hexdigest():
-        raise Refused(f"ratios: {role}: {rd}/latency.jsonl does not hash to its manifest's latency_jsonl_sha256")
-    rows = [json.loads(x) for x in lb.decode("utf-8").splitlines() if x.strip()]
-    again = stats_ms([r["latency_ns"] for r in measured_rows(rows)])["median_ms"]
-    if again != (summary.get("latency") or {}).get("median_ms"):
-        raise Refused(f"ratios: {role}: the median of {rd}/latency.jsonl ({again}) is not the summary's "
-                      f"{(summary.get('latency') or {}).get('median_ms')}")
-    return {"summary": summary, "dir": str(rd.resolve()),
+    if again != median:
+        raise Refused(f"ratios: {role}: the median of {rd}/latency.jsonl ({again}) is not the summary's {median}")
+    if isinstance(median, bool) or not isinstance(median, (int, float)) or not math.isfinite(median) or median <= 0:
+        raise Refused(f"ratios: {role}: median {median!r} is not a positive finite number")
+    return {"summary": summary, "dir": str(rd.resolve()), "median_ms": float(median), "items_sha256": items,
             "sha256": {"summary.json": hashlib.sha256(sb).hexdigest(), "manifest.json": hashlib.sha256(mb).hexdigest(),
                        "latency.jsonl": hashlib.sha256(lb).hexdigest()}}
 
@@ -1281,66 +1313,172 @@ def load_result(d: str | os.PathLike, role: str) -> dict:
 def _host(summary: dict) -> tuple:
     h = summary.get("host") or {}
     u = h.get("uname") or {}
-    return (u.get("node"), u.get("machine"), h.get("cpu_model"))
+    return (u.get("node"), u.get("machine"), h.get("cpu_model"), h.get("device_tree_model"))
 
 
-def task22(results: dict) -> dict:
-    """``results`` = {machine: {"gbt": dir, "llm": dir}} for both ``TASK22_MACHINES`` → the Task 2.2 file
-    (``{"task": "2.2", "ratios": {machine: LLM median / GBT median}, ...}``)."""
-    if set(results) != set(TASK22_MACHINES):
-        raise Refused(f"ratios: give results for exactly {list(TASK22_MACHINES)}, got {sorted(results)}")
-    loaded, ratios, machines, why, items = {}, {}, {}, [], set()
+def _selection(analysis_manifest: str, best_llms: str | None) -> dict:
+    """The configurations a result may be bound to: the analysis manifest's ``selected_configs``
+    (``eval/analysis_run.load_analysis_manifest``) and, for Stage 2, a best-LLM list
+    ``{config_id: {technique, prompt_variant}}`` (its sha256 recorded)."""
+    if str(STUDY / "eval") not in sys.path:
+        sys.path.insert(0, str(STUDY / "eval"))
+    import analysis_run as AR  # noqa: PLC0415
+    try:
+        _, msha, sel = AR.load_analysis_manifest(analysis_manifest)
+    except AR.Refused as e:
+        raise Refused(f"ratios: {e}") from e
+    out = {"analysis_manifest": {"path": str(Path(analysis_manifest).resolve()), "sha256": msha}, "selected": sel,
+           "best_llms": {}, "best_llms_file": None}
+    if best_llms:
+        try:
+            data = Path(best_llms).read_bytes()
+            bl = json.loads(data)
+        except (OSError, ValueError) as e:
+            raise Refused(f"ratios: --best-llm-list {best_llms}: not readable JSON ({e})") from e
+        if not isinstance(bl, dict) or not bl or any(
+                not isinstance(v, dict) or not isinstance(v.get("technique"), str) for v in bl.values()):
+            raise Refused(f"ratios: --best-llm-list {best_llms} must be {{config_id: {{technique, prompt_variant}}}}")
+        out["best_llms"] = bl
+        out["best_llms_file"] = {"path": str(Path(best_llms).resolve()), "sha256": hashlib.sha256(data).hexdigest()}
+    return out
+
+
+def _bind_gbt(sel: dict, summary: dict, where: str) -> tuple:
+    """(config id, technique) of the selected classical configuration whose run the GBT result measured."""
+    ac = summary.get("arm_config") or {}
+    if summary.get("arm") != "classical" or ac.get("model") != "lgbm":
+        raise Refused(f"ratios: {where}: a {summary.get('arm')!r} result of model {ac.get('model')!r}; GBT is the "
+                      "LightGBM classical arm")
+    hits = [cid for cid, e in sel["selected"].items() if str(e.get("technique", "")).startswith("classical")
+            and any(r.get("run_id") == ac.get("run_id") and r.get("manifest_sha256") == ac.get("run_manifest_sha256")
+                    for r in e["runs"].values())]
+    if len(hits) != 1:
+        raise Refused(f"ratios: {where}: run {ac.get('run_id')!r} (manifest {str(ac.get('run_manifest_sha256'))[:12]}) "
+                      "is not a selected classical configuration's run in the analysis manifest")
+    return hits[0], sel["selected"][hits[0]]["technique"]
+
+
+def _bind_llm(sel: dict, cid: str, summary: dict, where: str) -> dict:
+    """The configuration ``cid`` an LLM result is bound to: selected (or on the best-LLM list), an LLM technique,
+    its prompt variant the result's shots."""
+    if summary.get("arm") != "llm":
+        raise Refused(f"ratios: {where}: a {summary.get('arm')!r} result, not the llm arm")
+    entry = sel["selected"].get(cid) or sel["best_llms"].get(cid)
+    if not isinstance(entry, dict):
+        raise Refused(f"ratios: {where}: configuration {cid!r} is neither a selected configuration of the analysis "
+                      "manifest nor on --best-llm-list")
+    if str(entry.get("technique", "")).startswith("classical"):
+        raise Refused(f"ratios: {where}: configuration {cid!r} is a classical configuration, not an LLM arm")
+    shots = (summary.get("arm_config") or {}).get("shots")
+    variant = "4shot" if shots == 4 else "zeroshot"
+    if (entry.get("prompt_variant") or "zeroshot") != variant:
+        raise Refused(f"ratios: {where}: configuration {cid!r} is prompt variant {entry.get('prompt_variant')!r}, the "
+                      f"result was measured {variant}")
+    return entry
+
+
+def task22(gbt: dict, llms: dict, analysis_manifest: str, best_llms: str | None = None) -> dict:
+    """``gbt`` = {machine: dir}, ``llms`` = {machine: {config_id: dir}} for both ``TASK22_MACHINES`` → the Task 2.2
+    file: per-arm ratios (LLM median / GBT median, same machine), ``ratios[machine]`` = their minimum."""
+    if set(gbt) != set(TASK22_MACHINES) or set(llms) != set(TASK22_MACHINES):
+        raise Refused(f"ratios: give GBT and LLM results for exactly {list(TASK22_MACHINES)}, got GBT {sorted(gbt)}, "
+                      f"LLM {sorted(llms)}")
+    arms = {m: sorted(llms[m]) for m in TASK22_MACHINES}
+    if not arms["rpi4"] or arms["rpi4"] != arms["jetson_8gb"]:
+        raise Refused(f"ratios: the same LLM configurations must be measured on both machines, got {arms}")
+    sel = _selection(analysis_manifest, best_llms)
+    by_arm, ratios, machines, why, items, gguf = {}, {}, {}, [], set(), {}
+    gbt_cfg = set()
     for mach in TASK22_MACHINES:
-        g, ll = (load_result(results[mach][k], f"{mach} {k}") for k in ("gbt", "llm"))
-        gs, ls = g["summary"], ll["summary"]
-        if gs.get("arm") != "classical" or (gs.get("arm_config") or {}).get("model") != "lgbm":
-            raise Refused(f"ratios: {mach} gbt: {g['dir']} is a {gs.get('arm')!r} result of model "
-                          f"{(gs.get('arm_config') or {}).get('model')!r}; GBT is the LightGBM classical arm")
-        if ls.get("arm") != "llm":
-            raise Refused(f"ratios: {mach} llm: {ll['dir']} is a {ls.get('arm')!r} result, not the llm arm")
-        if _host(gs) != _host(ls):
-            raise Refused(f"ratios: {mach}: the GBT and LLM results come from different hosts ({_host(gs)} vs "
-                          f"{_host(ls)}); the ratio is taken on the same machine")
-        items |= {gs["items"]["sha256"], ls["items"]["sha256"]}
-        for k, r in (("gbt", gs), ("llm", ls)):
-            if r.get("confirmatory") is not True:
-                why.append(f"{mach} {k}: not confirmatory ({'; '.join(r.get('confirmatory_reasons') or []) or 'no reason recorded'})")
-            if r.get("real_set_run") is not True:
+        g = load_result(gbt[mach], f"{mach} gbt")
+        cid_g, tech_g = _bind_gbt(sel, g["summary"], f"{mach} gbt")
+        gbt_cfg.add(cid_g)
+        rows = {"gbt": {"dir": g["dir"], "config_id": cid_g, "technique": tech_g, "median_ms": g["median_ms"],
+                        "sha256": g["sha256"]}, "llm": {}}
+        results = [("gbt", g)]
+        if tech_g != "classical-temperature":
+            why.append(f"{mach} gbt: technique {tech_g!r} is not the confirmatory classical-temperature run")
+        by_arm[mach] = {}
+        for cid in arms[mach]:
+            ll = load_result(llms[mach][cid], f"{mach} llm {cid}")
+            _bind_llm(sel, cid, ll["summary"], f"{mach} llm {cid}")
+            sha = (ll["summary"].get("arm_config") or {}).get("gguf_sha256")
+            if gguf.setdefault(cid, sha) != sha or not sha:
+                raise Refused(f"ratios: configuration {cid!r}: the two machines measured different GGUFs "
+                              f"({gguf[cid]} vs {sha}); one build per configuration")
+            if _host(g["summary"]) != _host(ll["summary"]):
+                raise Refused(f"ratios: {mach}: the GBT and {cid} results come from different hosts "
+                              f"({_host(g['summary'])} vs {_host(ll['summary'])}); the ratio is taken on one machine")
+            by_arm[mach][cid] = ll["median_ms"] / g["median_ms"]
+            rows["llm"][cid] = {"dir": ll["dir"], "model_id": ll["summary"].get("model_id"), "gguf_sha256": sha,
+                                "build_record": (ll["summary"].get("arm_config") or {}).get("build_record"),
+                                "median_ms": ll["median_ms"], "ratio": by_arm[mach][cid], "sha256": ll["sha256"]}
+            results.append((f"llm {cid}", ll))
+        bad = machine_problem(mach, g["summary"])
+        if bad:
+            raise Refused(f"ratios: {mach}: the results' own host record is not this machine ({bad}; "
+                          f"{TASK22_MACHINE_RULE})")
+        for k, r in results:
+            items.add(r["items_sha256"])
+            s = r["summary"]
+            if s.get("confirmatory") is not True:
+                why.append(f"{mach} {k}: not confirmatory "
+                           f"({'; '.join(s.get('confirmatory_reasons') or []) or 'no reason recorded'})")
+            if s.get("real_set_run") is not True:
                 why.append(f"{mach} {k}: not a --real-set-run (Task 2.2 measures over the real set)")
-        gm, lm = gs["latency"]["median_ms"], ls["latency"]["median_ms"]
-        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
-                   for x in (gm, lm)):
-            raise Refused(f"ratios: {mach}: medians {gm!r} / {lm!r} are not positive finite numbers")
-        ratios[mach] = lm / gm
-        machines[mach] = {"host": _host(gs), "gbt_median_ms": gm, "llm_median_ms": lm,
-                          "gbt": {"dir": g["dir"], "model_id": gs.get("model_id"), "technique": gs.get("technique"),
-                                  "sha256": g["sha256"]},
-                          "llm": {"dir": ll["dir"], "model_id": ls.get("model_id"), "technique": ls.get("technique"),
-                                  "gguf_sha256": (ls.get("arm_config") or {}).get("gguf_sha256"),
-                                  "build_record": (ls.get("arm_config") or {}).get("build_record"),
-                                  "sha256": ll["sha256"]}}
-        loaded[mach] = (gs, ls)
+        ratios[mach] = min(by_arm[mach].values())
+        rows["host"] = _host(g["summary"])
+        rows["min_arm"] = min(by_arm[mach], key=lambda c: (by_arm[mach][c], c))
+        machines[mach] = rows
+    if len(set(gguf.values())) != len(gguf):
+        raise Refused("ratios: two configurations name one GGUF; each configuration is its own build")
+    if len(gbt_cfg) != 1:
+        raise Refused(f"ratios: the GBT results measured different configurations {sorted(gbt_cfg)}")
     if machines["rpi4"]["host"] == machines["jetson_8gb"]["host"]:
         raise Refused(f"ratios: the rpi4 and jetson_8gb results come from one host {machines['rpi4']['host']}")
     if len(items) != 1:
-        raise Refused(f"ratios: the four results measured different items files {sorted(items)}; Task 2.2 measures one "
+        raise Refused(f"ratios: the results measured different items files {sorted(items)}; Task 2.2 measures one "
                       "set (the real set) on both machines")
-    return {"task": "2.2", "ratios": ratios, "ratio_definition": TASK22_RATIO, "plan": TASK22_PLAN,
-            "confirmatory": not why, "not_confirmatory_because": why, "confirmatory_rule": TASK22_CONFIRMATORY,
-            "items_sha256": next(iter(items)), "machines": machines, "written_at": _now()}
+    return {"task": "2.2", "ratios": ratios, "ratios_by_arm": by_arm, "ratio_definition": TASK22_RATIO,
+            "plan": TASK22_PLAN, "confirmatory": not why, "not_confirmatory_because": why,
+            "confirmatory_rule": TASK22_CONFIRMATORY, "machine_rule": TASK22_MACHINE_RULE,
+            "analysis_manifest": sel["analysis_manifest"], "best_llm_list": sel["best_llms_file"],
+            "gbt_config": next(iter(gbt_cfg)), "items_sha256": next(iter(items)), "machines": machines,
+            "written_at": _now()}
+
+
+def _machine_arg(v: str, with_config: bool) -> tuple:
+    parts = v.split("=", 2 if with_config else 1)
+    if len(parts) != (3 if with_config else 2) or parts[0] not in TASK22_MACHINES or not all(parts):
+        raise Refused(f"ratios: {v!r} is not {'MACHINE=CONFIG_ID=DIR' if with_config else 'MACHINE=DIR'} with MACHINE "
+                      f"one of {list(TASK22_MACHINES)}")
+    return tuple(parts)
 
 
 def ratios_main(argv) -> int:
     ap = argparse.ArgumentParser(prog="latency.py ratios",
                                  description="Task 2.2 results file for eval/analysis_run.py's h1_latency_results")
-    for m, flag in (("rpi4", "rpi4"), ("jetson_8gb", "jetson")):
-        ap.add_argument(f"--{flag}-gbt", required=True, help=f"{m}: the GBT (lgbm classical) result directory")
-        ap.add_argument(f"--{flag}-llm", required=True, help=f"{m}: the selected tier-1 LLM's result directory")
+    ap.add_argument("--analysis-manifest", required=True,
+                    help="the analysis run's manifest: GBT and LLM results are bound to its selected configurations")
+    ap.add_argument("--best-llm-list", help="Stage 2: JSON {config_id: {technique, prompt_variant}} of the best "
+                                            "tier-1 LLM at each size (an LLM may also be a selected configuration)")
+    ap.add_argument("--gbt", action="append", default=[], help="MACHINE=DIR, once per machine")
+    ap.add_argument("--llm", action="append", default=[], help="MACHINE=CONFIG_ID=DIR, per LLM arm and machine")
     ap.add_argument("--out", required=True, help="the results file (results/stage2/tier1_latency.json); must not exist")
     a = ap.parse_args(argv)
     try:
-        rec = task22({"rpi4": {"gbt": a.rpi4_gbt, "llm": a.rpi4_llm},
-                      "jetson_8gb": {"gbt": a.jetson_gbt, "llm": a.jetson_llm}})
+        gbt, llms = {}, {m: {} for m in TASK22_MACHINES}
+        for v in a.gbt:
+            m, d = _machine_arg(v, False)
+            if m in gbt:
+                raise Refused(f"ratios: --gbt {m} given twice")
+            gbt[m] = d
+        for v in a.llm:
+            m, cid, d = _machine_arg(v, True)
+            if cid in llms[m]:
+                raise Refused(f"ratios: --llm {m}={cid} given twice")
+            llms[m][cid] = d
+        rec = task22(gbt, llms, a.analysis_manifest, a.best_llm_list)
         try:
             fd = os.open(a.out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except OSError as e:

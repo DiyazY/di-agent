@@ -598,13 +598,14 @@ def analysis_fixture(root: Path, runs: dict, datasets: list, name: str = "analys
                                            for m, s in ms}}
     if edit_selected:
         edit_selected(sel)
-    d = root / name
+    d = root / "results" / "stage1" / name  # under the study's results dir (STUDY.lock patched to root, lock_patch)
     d.mkdir(parents=True, exist_ok=True)
     sp = d / "selected-configs.json"
     sp.write_text(json.dumps(sel, sort_keys=True))
     with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
         m = T.create_manifest(run_id="stage1-analysis", repo_dir=C.STUDY.parent, dataset_paths=datasets,
-                              config={"task": "1.10"}, seed=0, technique="analysis", tier="both", model_id="analysis",
+                              config={"task": "1.10", "audit": {"draw_seed": 7, "model_seed": 0,
+                                                                  "rubric_sha256": "0" * 64}}, seed=0, technique="analysis", tier="both", model_id="analysis",
                               student_checkpoint_id=None, student_checkpoint_revision=None, wall_time_seconds=0.0,
                               gpu_hours=0.0, started_at="2026-01-01T00:00:00+00:00",
                               ended_at="2026-01-01T00:00:01+00:00", status="finished", analysis_run=analysis_run,
@@ -615,6 +616,11 @@ def analysis_fixture(root: Path, runs: dict, datasets: list, name: str = "analys
     mp = d / "manifest.json"
     T.write_manifest(mp, m)
     return str(mp)
+
+
+def lock_patch(root: Path):
+    """The harness's STUDY.lock at ``root`` (so the study's results dir is ``root/results/stage1``)."""
+    return mock.patch.object(C.H, "default_study_lock", return_value=str(Path(root) / "STUDY.lock"))
 
 
 def check_with_analysis_run(test, hm_path: str, pred_path: str, val_dir: str, dataset: str, tier: int,
@@ -645,10 +651,13 @@ class HeldoutMode(unittest.TestCase):
         recs[0]["tier0"] = {"settled": True, "rule": "composition", "action": "confirm"}  # not scored
         cls.test_recs = recs
         cls.test = write_jsonl(cls.root / "heldout" / "test" / "tier1" / "test.jsonl", recs)
+        cls._lock = lock_patch(cls.root)
+        cls._lock.start()
         cls.analysis = analysis_fixture(cls.root, {"t1-gbt": [cls.temp], "t1-raw": [cls.raw]}, [cls.test])
 
     @classmethod
     def tearDownClass(cls):
+        cls._lock.stop()
         cls._td.cleanup()
 
     def setUp(self):
@@ -710,7 +719,83 @@ class HeldoutMode(unittest.TestCase):
 
     def test_analysis_manifest_must_be_an_analysis_run(self):
         p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.val], name="not-analysis", analysis_run=False)
-        self.refused("analysis_run False, status 'finished'; held-out mode needs a finished analysis run", analysis=p)
+        self.refused("analysis manifest: analysis manifest", analysis=p)
+        self.refused("analysis_run is not true", analysis=p)
+
+    def test_analysis_manifest_must_be_in_the_study_results_dir(self):
+        p = analysis_fixture(self.root / "elsewhere", {"t1-gbt": [self.temp]}, [self.test], name="throwaway")
+        self.refused("is not under the study's results directory", analysis=p)
+
+    def test_no_generation_after_phase_1_started(self):
+        p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.test], name="ledger")
+        led = self.root / "results" / "stage1" / "analysis-ledger.jsonl"
+        led.write_text("")
+        try:
+            self.refused("phase 1 has started", analysis=p)
+        finally:
+            led.unlink()
+
+    def test_malformed_selected_entry_exits_2(self):
+        p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.test], name="malformed",
+                             edit_selected=lambda s: s["t1-gbt"]["runs"].update({"0": "oops"}))
+        self.refused("must be {run_id, manifest_sha256}", analysis=p)
+        out = self.out()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(C.T, "_git_info", return_value=FAKE_GIT):
+            rc = C.main(["--validation-run", self.temp, "--analysis-manifest", p, "--heldout", self.test,
+                         "--heldout-split", "test_sim", "--out", out])
+        self.assertEqual(rc, 2)
+        self.assertIn("classical: held-out mode: analysis manifest", err.getvalue())
+
+    def test_git_commit_must_be_the_validation_runs(self):
+        with mock.patch.object(C.T, "_git_info", return_value=("1" * 40, False)), self.assertRaises(C.Refused) as cm:
+            C.run_heldout(self.temp, self.analysis, self.test, "test_sim", self.out())
+        self.assertIn("generation: this checkout is at git commit 1111", str(cm.exception))
+
+    def test_dirty_tree_is_not_confirmatory(self):
+        with mock.patch.object(C.T, "_git_info", return_value=("0" * 40, True)):
+            res = C.run_heldout(self.temp, self.analysis, self.test, "test_sim", self.out())
+        cfg = json.loads(Path(res["manifest"]).read_text())["config"]
+        self.assertIs(cfg["confirmatory"], False)
+        self.assertIn("git tree is dirty", cfg["not_confirmatory_because"][-1])
+
+    def test_library_versions_must_be_the_validation_runs(self):
+        v = dict(C.versions(["lr"]), **{"scikit-learn": "0.0.1"})
+        with mock.patch.object(C, "versions", return_value=v):
+            self.refused("generation: versions of ['scikit-learn']")
+
+    def test_saved_model_is_the_bound_manifests(self):
+        # score_saved checks the artefacts against the config already read and bound, not a second read
+        seen = []
+        orig = C.score_saved
+
+        def spy(rd, recs, cfg=None):
+            seen.append(cfg)
+            return orig(rd, recs, cfg)
+        with mock.patch.object(C, "score_saved", side_effect=spy):
+            self.heldout()
+        self.assertEqual(seen, [json.loads((Path(self.temp) / "manifest.json").read_text())["config"]])
+
+    def test_validation_manifest_changed_while_scoring(self):
+        mp = Path(self.temp) / "manifest.json"
+        orig_bytes, orig = mp.read_bytes(), C.score_saved
+
+        def touch(rd, recs, cfg=None):
+            mp.write_bytes(orig_bytes + b" ")
+            return orig(rd, recs, cfg)
+        try:
+            with mock.patch.object(C, "score_saved", side_effect=touch):
+                self.refused("its manifest.json changed while the run scored")
+        finally:
+            mp.write_bytes(orig_bytes)
+
+    def test_output_directory_never_replaced(self):
+        import heldout as HO
+        rd = Path(self.out())
+        rd.mkdir()
+        with self.assertRaises(HO.HeldoutRefused) as cm:
+            HO.write(rd, b"", {"run_id": "x", "config": {"confirmatory": False}})
+        self.assertIn("cannot be created", str(cm.exception))
 
     def test_selected_configs_file_bound(self):
         p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.test], name="sel-changed")
@@ -810,6 +895,33 @@ class HeldoutMode(unittest.TestCase):
         mp.write_text(json.dumps(m))
         p = analysis_fixture(self.root, {"t1-gbt": [str(d)]}, [self.test], name="failed")
         self.refused("has status 'failed', analysis_run False", run=str(d), analysis=p)
+
+    def test_real_tier2_review_tasks_only(self):
+        # heldout.load_heldout_file at tier 2 on the real set: the Explain item is not scored (the harness refuses real
+        # Explain items until they are pinned); review tasks are verified against their frozen candidates
+        sys.path.insert(0, str(C.STUDY / "gen"))
+        import heldout as HO
+        import tier2_tasks as T2
+        cands = copy.deepcopy(self.test_recs[1:6])
+        for r in cands:
+            r.update(source="real")
+        cp = write_jsonl(self.root / "rt2" / "real" / "candidates.jsonl", cands)
+        tasks = [T2.review_task(r) for r in cands] + [{"id": f"{cands[0]['scenario']}/explain/q", "task": "explain",
+                                                       "anchor_id": cands[0]["id"], "source": "real"}]
+        tp = write_jsonl(self.root / "rt2" / "real-tier2" / "tasks.jsonl", tasks)
+        a = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [cp, tp], name="rt2")
+        with mock.patch.object(C.H, "_frozen_candidates_hash", return_value=sha256_file(cp)):
+            got = HO.load_heldout_file(tp, "real", 2, HO.load_analysis(a), cp)
+        self.assertEqual([r["id"] for r in got["records"]], [t["id"] for t in tasks[:-1]])
+        self.assertTrue(got["real"])
+        bad = copy.deepcopy(tasks)
+        bad[0]["label"] = "causal" if bad[0]["label"] != "causal" else "spurious"
+        tp2 = write_jsonl(self.root / "rt2b" / "real-tier2" / "tasks.jsonl", bad)
+        a2 = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [cp, tp2], name="rt2b")
+        with mock.patch.object(C.H, "_frozen_candidates_hash", return_value=sha256_file(cp)), \
+                self.assertRaises(HO.HeldoutRefused) as cm:
+            HO.load_heldout_file(tp2, "real", 2, HO.load_analysis(a2), cp)
+        self.assertIn("real set: real record", str(cm.exception))
 
     def test_real_records_need_the_real_split(self):
         recs = copy.deepcopy(self.test_recs)

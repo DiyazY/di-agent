@@ -745,7 +745,7 @@ HELDOUT_INHERIT = ("technique", "tier", "variant", "reading", "decoding", "chat_
 
 
 def score_heldout(validation_run: str, analysis_manifest: str, heldout_path: str, split: str, out_dir: str, *,
-                  device: str = "auto", real_candidates: Optional[str] = None, labelgen: Optional[str] = None,
+                  device: Optional[str] = None, real_candidates: Optional[str] = None, labelgen: Optional[str] = None,
                   snapshots: Optional[str] = None, explain_prompt: Optional[str] = None, model=None, tokenizer=None,
                   repo_dir=PR.STUDY.parent, allow_unpinned_gate: bool = False) -> dict:
     """P-07b: score one frozen held-out file with the checkpoint and configuration of ``validation_run`` (a P-09
@@ -761,8 +761,6 @@ def score_heldout(validation_run: str, analysis_manifest: str, heldout_path: str
 
 def _score_heldout(validation_run, analysis_manifest, path, split, out_dir, device, real_candidates, labelgen,
                    snapshots, explain_prompt, model, tokenizer, repo_dir, allow_unpinned_gate) -> dict:
-    if device not in C.DEVICES:
-        raise Refused(f"device must be one of {C.DEVICES}, got {device!r}")
     if (model is None) != (tokenizer is None):
         raise Refused("inject both a model and a tokenizer, or neither")
     analysis = HO.load_analysis(analysis_manifest)
@@ -771,6 +769,11 @@ def _score_heldout(validation_run, analysis_manifest, path, split, out_dir, devi
     if vcfg.get("task") != TASK:
         raise Refused(f"held-out mode: validation run: {vm['run_id']!r} is not a train/score_checkpoint.py (P-09) run "
                       f"(task {vcfg.get('task')!r})")
+    device = HO.validation_device(val, device)
+    if device not in C.DEVICES:
+        raise Refused(f"device must be one of {C.DEVICES}, got {device!r}")
+    HO.check_code(val, repo_dir)
+    HO.check_versions(val, PR.versions(), PR.HELDOUT_VERSIONS)
     lin = vcfg.get("lineage") or {}
     run = verify_training_run(lin.get("run_dir") or "")
     if run.manifest_sha256 != lin.get("manifest_sha256") or run.adapter_sha256 != (vcfg.get("adapter") or {}).get(
@@ -789,13 +792,7 @@ def _score_heldout(validation_run, analysis_manifest, path, split, out_dir, devi
             raise Refused("held-out mode: a tier-2 run needs --snapshots (the held-out set's) and --labelgen")
         explain, labelgen, lg, gate_pinned, prompts, registries = PR.tier2_setup(recs, snapshots, labelgen,
                                                                                  explain_prompt, allow_unpinned_gate)
-        if (hashlib.sha256(explain.encode("utf-8")).hexdigest() if explain else None) != vcfg.get(
-                "explain_prompt_sha256"):
-            raise Refused("held-out mode: configuration: --explain-prompt is not the validation run's explain prompt")
-        if lg.get("sha256") != (vcfg.get("labelgen") or {}).get("sha256"):
-            raise Refused("held-out mode: configuration: --labelgen is not the labelgen binary the validation run used")
-        if not set(registries) <= set(vcfg.get("registries") or {}):
-            raise Refused(f"held-out mode: configuration: registries {registries} not all offered in validation")
+        HO.check_tier2_inputs(val, explain, lg, registries)
     elif snapshots or labelgen or explain_prompt:
         raise Refused("held-out mode: --snapshots, --labelgen and --explain-prompt are tier-2 arguments; this run is "
                       "tier 1")
@@ -806,6 +803,7 @@ def _score_heldout(validation_run, analysis_manifest, path, split, out_dir, devi
     tech = arm_technique(run.manifest)
     started, t0 = PR._now(), time.perf_counter()
     base, tokenizer, resolved, injected = PR._model(run.student, device, model, tokenizer)
+    HO.check_device(val, L.device_record(device, resolved, L.base_dtype(base)))
     confirmatory, why = confirmatory_status(run, injected, gate_pinned)
     model = load_adapter(base, run)
     ident = PR.identity(run.student, base, injected)
@@ -886,7 +884,8 @@ def main(argv=None, **inject) -> int:
     ap.add_argument("--labelgen", help="tier 2: labelgen built at STUDY.lock's di_agent_commit (tools + gate)")
     ap.add_argument("--explain-prompt", help="tier 2: the filled explain-v2 prompt the run was trained with")
     ap.add_argument("--max-new-tokens", type=int, default=PR.TIER2_MAX_NEW_TOKENS, help="tier 2: per turn")
-    ap.add_argument("--device", default="auto", choices=C.DEVICES)
+    ap.add_argument("--device", default=None, choices=C.DEVICES,
+                    help="default auto; held-out mode: the validation run's (another value is refused)")
     ap.add_argument("--reasoning-cap", type=int, default=REASONING_CAP,
                     help="tier-1 distill-reasoning (D-19(ii)): the most reasoning tokens before the letter")
     ap.add_argument("--require-confirmatory", action="store_true",
@@ -918,7 +917,7 @@ def main(argv=None, **inject) -> int:
         ap.error("--run is required (or held-out mode: --validation-run ...)")
     try:
         index = score(a.run, a.out, val=a.val, tasks=a.tasks, snapshots=a.snapshots, labelgen=a.labelgen,
-                      explain_prompt=a.explain_prompt, device=a.device, max_new_tokens=a.max_new_tokens,
+                      explain_prompt=a.explain_prompt, device=a.device or "auto", max_new_tokens=a.max_new_tokens,
                       require_confirmatory=a.require_confirmatory, reasoning_cap=a.reasoning_cap, **inject)
     except Refused as e:
         print(f"score_checkpoint: {e}", file=sys.stderr)

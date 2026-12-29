@@ -102,20 +102,35 @@ row per item, warm-up rows flagged), `manifest.json` (`track`), and outside a re
 ## Task 2.2 results file
 
 ```sh
-python ladder-study/deploy/tier1-latency/latency.py ratios --rpi4-gbt <dir> --rpi4-llm <dir> \
-    --jetson-gbt <dir> --jetson-llm <dir> --out results/stage2/tier1_latency.json
+python ladder-study/deploy/tier1-latency/latency.py ratios --analysis-manifest results/stage1/manifest.json \
+    --gbt rpi4=<dir> --gbt jetson_8gb=<dir> \
+    --llm rpi4=<config id>=<dir> --llm jetson_8gb=<config id>=<dir> [one --llm per arm and machine] \
+    [--best-llm-list <{config_id: {technique, prompt_variant}}.json>] --out results/stage2/tier1_latency.json
 ```
 
-From four saved `<out>` directories (GBT and the selected tier-1 LLM on each machine) it writes the file
-`eval/analysis_run.py` reads as `h1_latency_results`: `{"task": "2.2", "ratios": {"rpi4": x, "jetson_8gb": y}, ...}`,
-ratio = LLM median latency per decision / GBT median latency per decision on the same machine (plan H1: GBT "at
->=100x lower median latency per decision on the same edge machine"; `stats.h1_verdict` holds at ratio >= 100). Each
-directory's `summary.json` must equal its manifest's config and `latency.jsonl` must hash to the manifest's
-`latency_jsonl_sha256` and give the summary's median again; GBT is the LightGBM classical arm, the LLM the llm arm;
-GBT and LLM of one machine share a host (uname node, machine, CPU model), the two machines do not; all four measured
-the same items file. `confirmatory` is true only when all four results are confirmatory under the rules above and
-each is a `--real-set-run` (Task 2.2: "over the real set"); otherwise `not_confirmatory_because` lists why. Every
-input's sha256 (summary, manifest, latency rows) is recorded; an existing `--out` is never overwritten.
+From saved `<out>` directories it writes the file `eval/analysis_run.py` reads as `h1_latency_results`:
+`{"task": "2.2", "ratios": {"rpi4": x, "jetson_8gb": y}, "ratios_by_arm": {machine: {config_id: ratio}},
+"confirmatory": bool, "not_confirmatory_because": [...], ...}`. Per LLM arm and machine the ratio is that arm's median
+latency per decision / GBT's on the same machine; `ratios[machine]` is the minimum over the arms (H1 row: "for every
+X ... latency ratio >= 100 on both machines"; Task 2.2: "GBT and the best tier-1 LLM at each size"). Stage 1 gives one
+arm; Stage 2 one per size (`--best-llm-list`, its sha256 recorded). Checks:
+
+- each directory's `summary.json` equals its manifest's config; `latency.jsonl` hashes to `latency_jsonl_sha256` and
+  gives the summary's median again; malformed results are refused (exit 2), never a traceback;
+- GBT is the LightGBM classical arm and measured a selected classical configuration's run (run_id and manifest
+  sha256 in the analysis manifest's `selected_configs`); a GBT other than `classical-temperature` is not confirmatory;
+- every LLM result is the llm arm of a configuration that is selected (or on `--best-llm-list`), not classical, of
+  the result's prompt variant; one GGUF per configuration, the same on both machines, never shared; the same arms on
+  both machines;
+- machine identity from the results' own host record (`TASK22_MACHINE_RULE`): rpi4 = aarch64 with a device-tree (or
+  CPU) model "Raspberry Pi 4..."; jetson_8gb = aarch64, device-tree model containing "Jetson", 6-9 GiB memory (an x86
+  host or swapped machines are refused); GBT and LLMs of one machine share a host, the two machines do not;
+- one items file across all results.
+
+`confirmatory` is true only when every result is confirmatory under the rules above, each is a `--real-set-run`
+(Task 2.2: "over the real set"), and GBT is `classical-temperature`. Every input's sha256 is recorded; an existing
+`--out` is never overwritten. `host_facts` records `/proc/device-tree/model` for the machine check (results measured
+before it lack the field and must be re-measured).
 
 ## Tests
 
