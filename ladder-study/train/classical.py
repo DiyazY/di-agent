@@ -123,6 +123,9 @@ import harness as H  # noqa: E402
 import metrics as M  # noqa: E402
 import track as T  # noqa: E402
 import common  # noqa: E402  (pilot/common.py)
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import heldout as HO  # noqa: E402  (P-07b held-out mode, train/heldout.py)
 
 from sklearn.linear_model import LogisticRegression  # noqa: E402
 from sklearn.metrics import log_loss  # noqa: E402
@@ -169,6 +172,15 @@ TECH_RAW = "classical-raw"
 TECH_TEMP = "classical-temperature"
 TECH_PLATT = "classical-platt-exploratory"
 VARIANTS = {TECH_RAW: "raw", TECH_TEMP: "temperature", TECH_PLATT: "platt-exploratory"}
+CONFIRMATORY_RULE = ("true only for classical-temperature: the confirmatory calibration is C-02's 2-fold "
+                     "scenario-disjoint temperature scaling on val (backlog P-01, the binding reading of Task 1.1's "
+                     "'Temperature/Platt calibration on val'); classical-raw is the uncalibrated reference and the "
+                     "pilot Platt variant is exploratory; the index has said so since Task 1.1 ('confirmatory': "
+                     "technique == classical-temperature)")
+
+
+def is_confirmatory(technique: str) -> bool:
+    return technique == TECH_TEMP
 
 
 class Refused(RuntimeError):
@@ -573,6 +585,7 @@ def _run(train_path, val_path, out_dir, seed, models, exploratory_platt, repo_di
             pbytes = predictions_bytes(preds)
             pf, sf = (out / run_id / "predictions.jsonl"), (out / run_id / "summary.json")
             cfg = {**common_cfg, **arm["model_cfg"], "technique": tech, "calibration": cal_cfg,
+                   "confirmatory": is_confirmatory(tech), "confirmatory_rule": CONFIRMATORY_RULE,
                    "predictions_sha256": hashlib.sha256(pbytes).hexdigest(), "artifacts": artifacts,
                    "harness_command": ["python", "ladder-study/eval/harness.py",
                                        *harness_argv(train_path, val_path, pf, sf)]}
@@ -613,7 +626,7 @@ def _run(train_path, val_path, out_dir, seed, models, exploratory_platt, repo_di
             T.write_manifest(rd / "manifest.json", m)
             t1 = summary["groups"][0].get("tier1") or {}
             index["runs"].append({"run_id": pl["run_id"], "model_id": pl["model_id"], "technique": pl["technique"],
-                                  "confirmatory": pl["technique"] == TECH_TEMP, "hp": pl["hp"],
+                                  "confirmatory": is_confirmatory(pl["technique"]), "hp": pl["hp"],
                                   "orienter_hp": pl["orienter_hp"], "calibration": pl["calibration"],
                                   "dir": str(rd), "val_macro_f1": t1.get("macro_f1"),
                                   "val_n_wrong_orientation": t1.get("n_wrong_orientation"),
@@ -635,6 +648,77 @@ def _run(train_path, val_path, out_dir, seed, models, exploratory_platt, repo_di
     return index
 
 
+# --- held-out mode (P-07b) -------------------------------------------------------------
+
+HELDOUT_INHERIT = ("technique", "tier", "model", "estimator", "feature_set", "features", "artifacts",
+                   "val_p_raw_sha256", "seed_dependence", "confirmatory_rule")
+
+
+def run_heldout(validation_run: str, analysis_manifest: str, heldout_path: str, split: str, out_dir: str, *,
+                real_candidates: str | None = None, repo_dir: str | os.PathLike = STUDY.parent) -> dict:
+    """P-07b: score one frozen held-out file with the saved model and orienter of ``validation_run`` (a raw or
+    temperature Task 1.1 run that is one of ``analysis_manifest``'s selected runs; ``score_saved`` checks the artefact
+    hashes). The predictions are the raw p (``config.calibration`` "none"): the analysis run applies T_all (D-16), so
+    a temperature run's held-out predictions are its model's raw p too. Guards and output shape: ``train/heldout.py``.
+    ``config.confirmatory`` is ``CONFIRMATORY_RULE`` on the run's technique AND the validation run's own field (a
+    validation run written before the field existed is judged by the rule alone)."""
+    try:
+        return _heldout(validation_run, analysis_manifest, heldout_path, split, out_dir, real_candidates, repo_dir)
+    except Refused:
+        raise
+    except HO.HeldoutRefused as e:
+        raise Refused(f"held-out mode: {e}") from e
+    except (ValueError, T.TrackingError, H.DataError, H.HeldOutError, OSError) as e:
+        raise Refused(f"{type(e).__name__}: {e}") from e
+
+
+def _heldout(validation_run, analysis_manifest, path, split, out_dir, real_candidates, repo_dir) -> dict:
+    analysis = HO.load_analysis(analysis_manifest)
+    val = HO.load_validation(validation_run, analysis)
+    vm, vcfg = val["manifest"], val["config"]
+    if vcfg.get("task") != "1.1" or vm["technique"] not in (TECH_RAW, TECH_TEMP):
+        raise Refused(f"held-out mode: validation run: {vm['run_id']!r} is not a raw or temperature train/classical.py "
+                      f"(Task 1.1) run (task {vcfg.get('task')!r}, technique {vm['technique']!r}); an exploratory "
+                      "Platt run is never scored on held-out data")
+    if vcfg.get("model") not in MODELS or vm["model_id"] != MODEL_IDS[vcfg["model"]]:
+        raise Refused(f"held-out mode: validation run: model {vcfg.get('model')!r} / model_id {vm['model_id']!r}")
+    if vcfg["model"] == "lgbm":
+        import_lightgbm()
+    heldout = HO.load_heldout_file(path, split, TIER, analysis, real_candidates)
+    for r in heldout["records"]:
+        try:
+            raw_features([r], CAUSAL)
+            if r["undirected"]:
+                raw_features([r], ORIENT)
+        except (KeyError, TypeError, AttributeError) as e:
+            raise Refused(f"held-out mode: held-out file: record {r.get('id')!r} lacks the evidence features "
+                          f"({type(e).__name__}: {e})") from e
+    rd = HO.preflight(out_dir, val, split)
+    HO.check_configuration(val, {}, {"model_id": MODEL_IDS[vcfg["model"]], "student_checkpoint_id": None,
+                                     "student_checkpoint_revision": None, "technique": vm["technique"],
+                                     "seed": vm["seed"], "tier": TIER}, None)
+    started, t0 = _now(), time.perf_counter()
+    scored = score_saved(val["dir"], heldout["records"])
+    preds = [prediction(r, vm["model_id"], vm["seed"], vm["technique"], float(p), o)
+             for r, p, o in zip(heldout["records"], scored["p_raw"], scored["orientation"])]
+    seconds = time.perf_counter() - t0
+    HO.guard_predictions(heldout, preds)
+    why = []
+    if not is_confirmatory(vm["technique"]):
+        why.append(f"{vm['technique']} is not the confirmatory variant ({CONFIRMATORY_RULE})")
+    if vcfg.get("confirmatory", is_confirmatory(vm["technique"])) is not True:
+        why.append(f"the validation run records confirmatory {vcfg.get('confirmatory')!r}")
+    pbytes = predictions_bytes(preds)
+    m = HO.build_manifest(val=val, analysis=analysis, heldout=heldout, preds_bytes=pbytes,
+                          inherited={k: vcfg[k] for k in HELDOUT_INHERIT if k in vcfg}, confirmatory=not why,
+                          not_confirmatory_because=why, prompt_text=None, repo_dir=repo_dir, started=started,
+                          seconds=seconds, gpu_hours=0.0,
+                          extra={"probabilities": "the saved model's raw p (classical.score_saved p_raw); the analysis "
+                                                  "run applies T_all (D-16)",
+                                 "validation_calibration": vcfg.get("calibration"), "versions": versions([vcfg["model"]])})
+    return HO.write(rd, pbytes, m)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--split", help="split directory holding tier1/train.jsonl and tier1/val.jsonl")
@@ -645,7 +729,24 @@ def main(argv=None) -> int:
     ap.add_argument("--models", default=",".join(MODELS), help=f"comma-separated subset of {MODELS}")
     ap.add_argument("--exploratory-platt", action="store_true",
                     help="also write the pilot's Platt-on-a-train-split variant, labelled exploratory")
+    ap.add_argument("--validation-run", help="held-out mode (P-07b): the selected raw/temperature run directory")
+    ap.add_argument("--analysis-manifest", help="held-out mode: the analysis run's manifest (selected_configs)")
+    ap.add_argument("--heldout", help="held-out mode: the frozen held-out tier-1 file to score")
+    ap.add_argument("--heldout-split", choices=HO.SPLITS, help="held-out mode: which split --heldout is")
     a = ap.parse_args(argv)
+    if a.validation_run or a.analysis_manifest or a.heldout or a.heldout_split:
+        if a.split or a.train or a.val or a.models != ",".join(MODELS) or a.exploratory_platt or a.seed != 0:
+            ap.error("held-out mode takes its model, seed and data from --validation-run; give only --validation-run, "
+                     "--analysis-manifest, --heldout, --heldout-split and --out")
+        if not (a.validation_run and a.analysis_manifest and a.heldout and a.heldout_split):
+            ap.error("held-out mode needs --validation-run, --analysis-manifest, --heldout and --heldout-split")
+        try:
+            res = run_heldout(a.validation_run, a.analysis_manifest, a.heldout, a.heldout_split, a.out)
+        except Refused as e:
+            print(f"classical: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(res, indent=1, sort_keys=True))
+        return 0
     if a.split and (a.train or a.val) or not a.split and not (a.train and a.val):
         ap.error("give --split, or both --train and --val")
     train = a.train or os.path.join(a.split, "tier1", "train.jsonl")
