@@ -5,6 +5,7 @@
 """
 
 import dataclasses
+import json
 import os
 import sys
 import unittest
@@ -93,9 +94,14 @@ def real_h4(agree1=True, agree2=True):
     return {1: t1, 2: t2}
 
 
+ITEMS = sorted({r["item_id"] for r in RL_ROWS})
+ITEMSET = G.expected_item_set_sha256(ITEMS)
+
+
 def gate(h2r, h4r=None, **kw):
     kw.setdefault("distill_technique", h2r.distill_technique if isinstance(h2r, G.H2Result) else "distill-answer")
     kw.setdefault("expected_heldout_sha256", SHA)
+    kw.setdefault("expected_item_set_sha256", ITEMSET)
     return G.gate1(h2r, real_h4() if h4r is None else h4r, **kw)
 
 
@@ -392,6 +398,15 @@ class TestRefusals(unittest.TestCase):
         d = [dict(r, model_id=f"m-grpo-{r['seed']}") for r in D_ROWS]
         self.refused("appear in both arms", d=d)
 
+    def test_one_adapter_for_two_seeds(self):
+        rows = [dict(r, model_id=f"qwen+run{r['seed']}@deadbeef0000") for r in RL_ROWS]
+        self.refused("adapter 'deadbeef0000' (model_id suffix after '@') is scored under seeds 0 and 1", rl=rows)
+        ok = [dict(r, model_id=f"qwen+run{r['seed']}@adapter{r['seed']}") for r in RL_ROWS]
+        self.assertEqual(h2(rl=ok).seeds_rl, SEEDS)
+        d = [dict(r, model_id=f"qwen+d{r['seed']}@adapter{r['seed']}") for r in D_ROWS]
+        self.refused("adapter(s) ['adapter0', 'adapter1', 'adapter2', 'adapter3', 'adapter4'] appear in both arms",
+                     rl=ok, d=d)
+
     def test_heldout_sha256_required(self):
         self.refused("heldout_sha256 must be a lowercase hex sha256", heldout_sha256="abc")
 
@@ -519,6 +534,47 @@ class TestGate1Refusals(unittest.TestCase):
         self.refused("computed on held-out file " + SHA_SENS, h2r=sens)
         self.refused("expected_heldout_sha256 must be a lowercase hex sha256", expected_heldout_sha256="A" * 64)
 
+    def test_exactly_five_seeds(self):
+        seven = list(range(7))
+        self.knob("RL arm has 7 seeds; Tasks 1.6/1.8 register exactly \"5 seeds\"", rl=arm("grpo", rl_good, seven))
+        self.knob("distillation arm has 7 seeds", d=arm("distill-answer", distill_mid, seven))
+
+    def test_item_set_bound(self):
+        drop = [r for r in RL_ROWS if not r["scenario"].endswith("-2")], [r for r in D_ROWS if not r["scenario"].endswith("-2")]
+        sub = h2(rl=drop[0], d=drop[1], n_resamples=S.N_RESAMPLES)
+        self.assertTrue(sub.confirmatory)  # a uniform subset passes every row guard
+        self.assertEqual(sub.n_items, 40)
+        self.refused("item set (40 items", h2r=sub)
+        # the --hidden-exact-p 0 set: same families, other scenarios, labelled with the primary file's digest
+        sens_rows = [dict(r, scenario=r["scenario"] + "s", item_id=r["item_id"].replace("/c", "s/c"))
+                     for r in RL_ROWS], [dict(r, scenario=r["scenario"] + "s", item_id=r["item_id"].replace("/c", "s/c"))
+                                         for r in D_ROWS]
+        sens = h2(rl=sens_rows[0], d=sens_rows[1], heldout_sha256=SHA, n_resamples=S.N_RESAMPLES)
+        self.assertTrue(sens.confirmatory)
+        self.refused("is not the frozen held-out review item set", h2r=sens)
+        self.refused("expected_item_set_sha256 must be a lowercase hex sha256", expected_item_set_sha256="x")
+        self.assertEqual(self.base.item_set_sha256, ITEMSET)
+
+    def test_descriptive_fields_are_digested(self):
+        self.refused("digest does not match", h2r=dataclasses.replace(self.base, rl_rate=0.99))
+        self.refused("digest does not match", h2r=dataclasses.replace(self.base, confirmatory=False))
+        sec = json.loads(json.dumps(self.base.secondaries))
+        sec["review"]["rl"]["decision_accuracy"] = 0.123
+        self.refused("digest does not match", h2r=dataclasses.replace(self.base, secondaries=sec))
+
+    def test_to_dict_round_trip(self):
+        d = json.loads(json.dumps(self.base.to_dict()))
+        back = G.H2Result.from_dict(d)
+        self.assertEqual(back.digest, self.base.digest)
+        self.assertEqual(G._digest(back), self.base.digest)
+        out = gate(back)
+        self.assertEqual(out.h2["verdict"], "holds")
+        g = json.loads(json.dumps(out.to_dict()))
+        self.assertEqual(g["h4"]["tiers"]["2"]["verdict"], "holds")
+        self.assertEqual(g["p_adjusted"], out.p_adjusted)
+        d["p_value"] = 0.0001
+        self.refused("p_value = 0.0001 does not follow", h2r=G.H2Result.from_dict(d))
+
     def test_stored_numbers_are_recomputed(self):
         for f, v in (("p_value", 0.0001), ("p_greater", 0.00005), ("ci_low", 0.5), ("ci_high", 0.9)):
             self.refused(f"h2_result.{f} = {v!r} does not follow from its bootstrap samples",
@@ -543,6 +599,26 @@ class TestGate1Refusals(unittest.TestCase):
     def test_not_h2result(self):
         self.refused("must be an H2Result", h2r={"p_value": 0.01})
 
+    def test_expected_item_set_helper(self):
+        recs = [{"id": i, "family": i.split("-")[0], "scenario": i.split("/")[0], "tier": 2, "task": "review"}
+                for i in ITEMS]
+        self.assertEqual(G.expected_item_set_sha256(recs), ITEMSET)
+        self.assertEqual(G.expected_item_set_sha256(list(reversed(ITEMS))), ITEMSET)
+
+        def bad(msg, rs):
+            with self.assertRaises(G.Gate1Error) as cm:
+                G.expected_item_set_sha256(rs)
+            self.assertIn(msg, str(cm.exception))
+        bad("is not a held-out family", [dict(recs[0], family="linear")] + recs[1:])
+        bad("is a real-set record", [dict(recs[0], source="real")] + recs[1:])
+        bad("H2's items are tier-2 review tasks", [dict(recs[0], task="explain")] + recs[1:])
+        bad("H2's items are tier-2 review tasks", [dict(recs[0], tier=1)] + recs[1:])
+        bad("is not a tier-2 review id", ["saturation-0/explain/t1"])
+        bad("is not a tier-2 review id", ["saturation-0/c1"])
+        bad("duplicate review ids", ITEMS + ITEMS[:1])
+        bad("the item set is empty", [])
+        bad("expected a dataset record or an id string", [3])
+
     def test_h4_tiers(self):
         t1, t2 = self.h4[1], self.h4[2]
         self.refused("must map tiers 1 and 2", h4r={2: t2})
@@ -555,6 +631,18 @@ class TestGate1Refusals(unittest.TestCase):
         self.refused("has no exact permutation result", h4r={1: t1, 2: dataclasses.replace(t2, exact=None)})
         self.refused("are not a valid p and tau", h4r={1: dataclasses.replace(t1, p_value=float("nan")), 2: t2})
         self.refused("p/tau differ from its exact test's", h4r={1: t1, 2: dataclasses.replace(t2, p_value=0.0001)})
+        self.refused("p/tau differ from its exact test's", h4r={1: t1, 2: dataclasses.replace(t2, tau=0.5)})
+        self.refused("configs ['c0'] are not the sorted", h4r={1: t1, 2: dataclasses.replace(t2, configs=["c0"])})
+
+    def test_h4_numbers_recomputed_from_scores(self):
+        rev = real_h4(agree2=False)
+        self.assertEqual(gate(self.base, rev).h4["verdict"], "refuted")
+        t2 = rev[2]
+        forged = dataclasses.replace(t2, tau=1.0, p_value=1 / 720, exact=dataclasses.replace(t2.exact, tau=1.0,
+                                                                                              p_value=1 / 720))
+        self.refused("do not follow from its sim/real scores", h4r={1: rev[1], 2: forged})
+        forged_tau = dataclasses.replace(t2, tau=0.9, exact=dataclasses.replace(t2.exact, tau=0.9))
+        self.refused("stored tau=0.9", h4r={1: rev[1], 2: forged_tau})
 
     def test_bad_h4_rule(self):
         self.refused("h4_rule must be one of", h4_rule="bonferroni")

@@ -73,23 +73,39 @@ Readings (each also in ``README.md``, *Gate 1*):
 knob and marks the result confirmatory only for the registered one: ``analysis="primary"``, RL technique ``grpo``,
 ``pairing="independent"``, at least 5 seeds per arm and ``min_seeds >= 5``, every held-out family required and
 present, α = 0.05, 10 000 resamples, and the module's fixed ``BOOTSTRAP_SEED`` (no caller-chosen bootstrap seed).
-``gate1`` refuses anything else with a message naming the knob. ``h2_test`` also needs ``heldout_sha256``, the
-digest of the frozen held-out tier-2 file the rows were scored from (items-out rows carry none; P-07 takes it from
-the harness summary's ``dataset_sha256``), and ``gate1`` refuses a result whose digest is not the expected one, so
-the ``--hidden-exact-p 0`` set (same families, different file) cannot pass as the primary set.
+``gate1`` refuses anything else with a message naming the knob. The plan registers exactly five seeds per arm
+(Task 1.6 "SFT on teacher traces (answer-only and with reasoning), 5 seeds"; Task 1.8 "within the reduced cap; 5
+seeds"), so more seeds is also a departure: picking 5 of 7 trained seeds is a selection step.
+
+**Held-out binding.** ``h2_test`` needs ``heldout_sha256``, the digest of the frozen held-out tier-2 file the rows
+were scored from (items-out rows carry none; P-07 takes it from the harness summary's ``dataset_sha256``). That
+digest is a label the caller asserts, so ``h2_test`` also records ``item_set_sha256``, the digest of the sorted
+``item_id`` s it actually used (both arms answer the same items), and ``gate1`` compares it with
+``expected_item_set_sha256``, which the caller derives from the frozen file's records with
+``expected_item_set_sha256(records)``. A subset of the items (a dropped scenario, an incomplete scoring) or the
+``--hidden-exact-p 0`` set (same families, different scenarios and so different item ids) is refused, whatever
+label it carries. What remains procedural: that the records passed to ``expected_item_set_sha256`` are the frozen
+file's (P-07 reads them from the file whose sha256 is ``heldout_sha256``).
 
 **Tamper evidence.** ``gate1`` does not trust stored numbers: it recomputes ``p_greater``, ``p_value``, the two-sided
-interval and ``observed`` from the stored bootstrap samples and refuses a mismatch, and checks ``digest`` (sha256 of
-the recorded configuration, the numbers and the samples' bytes, written by ``h2_test``). This catches an edited
-field (``dataclasses.replace``); it cannot stop a caller who rebuilds a consistent forgery in-process, which no
-in-process check can.
+interval and ``observed`` from the stored bootstrap samples and refuses a mismatch, and checks ``digest``: the sha256
+of every field of the result -- the configuration, the numbers, the descriptive rates, ``secondaries`` and
+``audit`` included -- and of the samples' bytes, written by ``h2_test``. So a reported rate or secondary that was
+edited after ``h2_test`` is refused too, although the decision does not use it (the digest is the only check on
+those fields; they are not recomputed, since gate1 has no rows). H4 tier results are recomputed: τ-b and the exact
+p from the result's own seed-averaged ``sim``/``real`` scores (``stats.kendall_exact_test``, as ``h4.h4_tier``
+does). None of this stops a caller who rebuilds a consistent forgery in-process, which no in-process check can.
+``H2Result.to_dict()``/``from_dict()`` and ``Gate1Result.to_dict()`` give JSON-safe records (P-07 stores them);
+a round trip keeps the digest valid, so ``gate1`` can run in another process than ``h2_test``.
 
 Inputs are the harness's ``--items-out`` rows (``SCHEMA.md``): held-out simulated ``kind == "tier2"`` rows of
 one RL arm (``technique == "grpo"``) and one distillation arm, every seed of an arm covering the same items, and
 the two arms the same items. Explain rows (``kind == "explain"``) are passed separately for the secondary.
 Refused, with a ``Gate1Error`` naming the guard: a missing field, a wrong kind or technique, a row outside the
 held-out families or from the real set, an incomplete or mismatched item set, a duplicate row, two checkpoints for
-one seed, one checkpoint under two seeds or in both arms (pseudo-replication), fewer seeds than ``min_seeds``
+one seed, one checkpoint under two seeds or in both arms (pseudo-replication; by the full ``model_id`` and, when the
+id carries P-09's ``+<run_id>@<adapter sha12>`` suffix, by the adapter hash after the last ``@``), fewer seeds than
+``min_seeds``
 (default 5, the plan's Stage-1 count). Not checked (rows do not carry it):
 equal training compute and that the RL rows come from the SFT warm start rather than the exploratory
 GRPO-from-distill arm (both ``technique == "grpo"``); P-07 checks those from the run manifests.
@@ -119,6 +135,7 @@ RL_TECHNIQUE = "grpo"  # train/config.py TECHNIQUES; score_checkpoint.arm_techni
 DISTILL_TECHNIQUES = ("distill-answer", "distill-reasoning")  # score_checkpoint.arm_technique
 HELDOUT_FAMILIES = H.HELDOUT_FAMILIES
 MIN_SEEDS = 5  # plan §Budgets: "Seeds: 5 in Stage 1"
+REGISTERED_SEEDS = 5  # Tasks 1.6 / 1.8: "5 seeds" per arm -- exactly five for a confirmatory result
 MIN_SEEDS_FLOOR = 2  # a seeds bootstrap needs at least two seeds to resample
 PAIRINGS = ("independent", "matched")
 PRIMARY, SENSITIVITY = "primary", "sensitivity_hidden_exact_p0"
@@ -198,6 +215,7 @@ def _check_arm(rows: Sequence[Mapping], arm: str, kind: str, technique: str, min
     by_seed: dict = {}
     model_of: dict = {}
     seed_of_model: dict = {}
+    seed_of_adapter: dict = {}
     item_where: dict = {}
     for i, r in enumerate(rows):
         missing = [f for f in need if f not in r]
@@ -229,6 +247,10 @@ def _check_arm(rows: Sequence[Mapping], arm: str, kind: str, technique: str, min
         if seed_of_model.setdefault(r["model_id"], seed) != seed:
             raise Gate1Error(f"{arm}: model {r['model_id']!r} is scored under seeds {seed_of_model[r['model_id']]} and "
                              f"{seed}; one checkpoint cannot stand in for two seeds (pseudo-replication)")
+        adapter = _adapter(r["model_id"])
+        if adapter is not None and seed_of_adapter.setdefault(adapter, seed) != seed:
+            raise Gate1Error(f"{arm}: adapter {adapter!r} (model_id suffix after '@') is scored under seeds "
+                             f"{seed_of_adapter[adapter]} and {seed}; one adapter cannot stand in for two seeds")
         where = (r["scenario"], r["family"])
         if item_where.setdefault(r["item_id"], where) != where:
             raise Gate1Error(f"{arm}: item {r['item_id']!r} has two scenarios/families {item_where[r['item_id']]} "
@@ -250,14 +272,31 @@ def _check_arm(rows: Sequence[Mapping], arm: str, kind: str, technique: str, min
     return by_seed
 
 
+def _adapter(model_id) -> Optional[str]:
+    """The adapter hash of a P-09 model_id ``<repo>+<run_id>@<adapter sha12>`` (the part after the last ``@``), or
+    None when the id has no such suffix."""
+    if isinstance(model_id, str) and "@" in model_id:
+        tail = model_id.rsplit("@", 1)[1]
+        return tail or None
+    return None
+
+
 def _models(by_seed: dict) -> set:
     return {r["model_id"] for items in by_seed.values() for r in items.values()}
+
+
+def _adapters(by_seed: dict) -> set:
+    return {a for a in (_adapter(m) for m in _models(by_seed)) if a is not None}
 
 
 def _check_pair(rl: dict, dist: dict, pairing: str, require_all_families: bool, what: str) -> None:
     shared = _models(rl) & _models(dist)
     if shared:
         raise Gate1Error(f"{what}: model(s) {sorted(shared)} appear in both arms; RL and distillation are different "
+                         "checkpoints")
+    shared = _adapters(rl) & _adapters(dist)
+    if shared:
+        raise Gate1Error(f"{what}: adapter(s) {sorted(shared)} appear in both arms; RL and distillation are different "
                          "checkpoints")
     rl_items, d_items = set(next(iter(rl.values()))), set(next(iter(dist.values())))
     if rl_items != d_items:
@@ -396,6 +435,7 @@ class H2Result:
     min_seeds: int
     require_all_families: bool
     heldout_sha256: str
+    item_set_sha256: str
     observed: float
     rl_rate: float
     distill_rate: float
@@ -418,18 +458,95 @@ class H2Result:
     audit: Optional[dict] = None
     interval_rule: str = INTERVAL_RULE
 
+    def to_dict(self) -> dict:
+        """A JSON-safe record of every field, the bootstrap with its samples included, so ``from_dict`` rebuilds a
+        result whose digest still verifies (``gate1`` can then run in another process)."""
+        d = {f: _jsonable(getattr(self, f)) for f in self.__dataclass_fields__ if f != "bootstrap"}
+        b = self.bootstrap
+        d["bootstrap"] = {"observed": b.observed, "samples": _jsonable(b.samples), "ci_low": b.ci_low,
+                          "ci_high": b.ci_high, "alpha": b.alpha, "n_nan_dropped": b.n_nan_dropped}
+        return d
 
-def _digest_payload(r) -> dict:
-    keys = ("analysis", "rl_technique", "distill_technique", "pairing", "n_resamples", "seed", "alpha", "min_seeds",
-            "require_all_families", "heldout_sha256", "observed", "ci_low", "ci_high", "p_greater", "p_value",
-            "n_items", "n_scenarios", "families", "seeds_rl", "seeds_distill")
-    return {k: getattr(r, k) if not isinstance(r, Mapping) else r[k] for k in keys}
+    @classmethod
+    def from_dict(cls, d: Mapping) -> "H2Result":
+        """Inverse of ``to_dict`` (e.g. after ``json.loads``). Mapping keys come back as strings (``per_seed_rate``'s
+        seeds), which the digest already writes as strings."""
+        d = dict(d)
+        b = d.pop("bootstrap")
+        boot = S.BootstrapResult(b["observed"], np.asarray(b["samples"], dtype=float), b["ci_low"], b["ci_high"],
+                                 b["alpha"], b["n_nan_dropped"])
+        return cls(**d, bootstrap=boot)
 
 
-def _digest(payload: Mapping, samples: np.ndarray) -> str:
-    h = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode())
-    h.update(np.ascontiguousarray(samples, dtype=np.float64).tobytes())
+def _jsonable(x):
+    """A JSON-safe copy: mapping keys as strings, numpy scalars and arrays as Python numbers and lists, tuples and
+    sets as lists. Floats keep their value (json writes repr)."""
+    if isinstance(x, Mapping):
+        return {str(k): _jsonable(v) for k, v in x.items()}
+    if isinstance(x, np.ndarray):
+        return [_jsonable(v) for v in x.tolist()]
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, (set, frozenset)):
+        return sorted(_jsonable(v) for v in x)
+    if isinstance(x, np.bool_):
+        return bool(x)
+    if isinstance(x, np.integer):
+        return int(x)
+    if isinstance(x, np.floating):
+        return float(x)
+    return x
+
+
+_NOT_DIGESTED = ("digest", "bootstrap")
+
+
+def _digest(r: "H2Result") -> str:
+    """sha256 over every field but ``digest`` and ``bootstrap`` (as JSON, keys sorted), the bootstrap's observed
+    value, alpha and NaN count, and the samples' float64 bytes."""
+    payload = {f: getattr(r, f) for f in r.__dataclass_fields__ if f not in _NOT_DIGESTED}
+    b = r.bootstrap
+    payload["bootstrap"] = {"observed": b.observed, "alpha": b.alpha, "n_nan_dropped": b.n_nan_dropped}
+    h = hashlib.sha256(json.dumps(_jsonable(payload), sort_keys=True).encode())
+    h.update(np.ascontiguousarray(b.samples, dtype=np.float64).tobytes())
     return h.hexdigest()
+
+
+def _item_set_digest(ids) -> str:
+    return hashlib.sha256(json.dumps(sorted(ids)).encode()).hexdigest()
+
+
+def expected_item_set_sha256(records) -> str:
+    """The item-set digest ``gate1`` expects, from the frozen held-out tier-2 file's records (parsed dataset records,
+    ``SCHEMA.md`` *Tier-2 task record*) or from their ids: the sha256 of the sorted held-out ``tier2_review`` ids, as
+    ``h2_test`` records it in ``item_set_sha256``. Refuses a record outside the held-out families, a real record, a
+    record that is not a tier-2 review task (pass the review records only: Explain questions are not H2's
+    endpoint), an id that is not a review id (``.../review``), and duplicates. No file I/O."""
+    ids = []
+    for i, rec in enumerate(records):
+        if isinstance(rec, str):
+            rid = rec
+        elif isinstance(rec, Mapping):
+            rid = rec.get("id")
+            if rec.get("family") not in HELDOUT_FAMILIES:
+                raise Gate1Error(f"record {i} ({rid!r}): family {rec.get('family')!r} is not a held-out family "
+                                 f"{sorted(HELDOUT_FAMILIES)}")
+            if H.is_real_record(rec) or rec.get("session") is not None:
+                raise Gate1Error(f"record {i} ({rid!r}) is a real-set record; H2's item set is simulated")
+            if rec.get("task", "review") != "review" or int(rec.get("tier", 1)) != 2:
+                raise Gate1Error(f"record {i} ({rid!r}): task {rec.get('task', 'review')!r}, tier "
+                                 f"{rec.get('tier', 1)!r}; H2's items are tier-2 review tasks")
+        else:
+            raise Gate1Error(f"record {i}: expected a dataset record or an id string, got {type(rec).__name__}")
+        if not isinstance(rid, str) or not rid.endswith("/review") or "/explain/" in rid:
+            raise Gate1Error(f"record {i}: id {rid!r} is not a tier-2 review id ('<tier-1 id>/review')")
+        ids.append(rid)
+    if not ids:
+        raise Gate1Error("no review records: the item set is empty")
+    dup = sorted(k for k, n in Counter(ids).items() if n > 1)
+    if dup:
+        raise Gate1Error(f"duplicate review ids {dup[:5]}")
+    return _item_set_digest(ids)
 
 
 def _registered_departures(*, analysis, rl_technique, pairing, seeds_rl, seeds_distill, min_seeds,
@@ -443,8 +560,8 @@ def _registered_departures(*, analysis, rl_technique, pairing, seeds_rl, seeds_d
     if pairing != "independent":
         why.append(f"pairing {pairing!r} is a sensitivity design (registered: independent seeds per arm)")
     for name, seeds in (("RL", seeds_rl), ("distillation", seeds_distill)):
-        if len(seeds) < MIN_SEEDS:
-            why.append(f"{name} arm has {len(seeds)} seeds; Tasks 1.6/1.8: \"5 seeds\"")
+        if len(seeds) != REGISTERED_SEEDS:
+            why.append(f"{name} arm has {len(seeds)} seeds; Tasks 1.6/1.8 register exactly \"5 seeds\"")
     if min_seeds < MIN_SEEDS:
         why.append(f"min_seeds {min_seeds} < {MIN_SEEDS} (plan: 5 seeds in Stage 1)")
     if not require_all_families:
@@ -544,15 +661,17 @@ def h2_test(rl_rows: Sequence[Mapping], distill_rows: Sequence[Mapping], *, dist
     fields = dict(
         rule=H2_RULE, analysis=analysis, rl_technique=rl_technique, distill_technique=distill_technique,
         pairing=pairing, n_resamples=n_resamples, seed=seed, alpha=alpha, min_seeds=min_seeds,
-        require_all_families=require_all_families, heldout_sha256=heldout_sha256, observed=b.observed,
+        require_all_families=require_all_families, heldout_sha256=heldout_sha256,
+        item_set_sha256=_item_set_digest(items), observed=b.observed,
         rl_rate=rl_rate, distill_rate=d_rate, ci_low=b.ci_low, ci_high=b.ci_high, p_greater=p_greater,
         p_value=p_value, unadjusted_holds=p_value < alpha, n_items=len(items),
         n_scenarios=len({r["scenario"] for r in items.values()}), families=families,
         seeds_rl=sorted(rl), seeds_distill=sorted(dist),
         per_seed_rate={"rl": _per_seed_rate(rl), "distill": _per_seed_rate(dist)},
         confirmatory=not why, not_confirmatory_because=why)
-    return H2Result(**fields, digest=_digest(_digest_payload(fields), b.samples), bootstrap=b, secondaries=sec,
-                    audit=aud)
+    out = H2Result(**fields, digest="", bootstrap=b, secondaries=sec, audit=aud)
+    out.digest = _digest(out)
+    return out
 
 
 # --- Gate 1 --------------------------------------------------------------------------------------------------------
@@ -575,6 +694,10 @@ class Gate1Result:
     real_testbed_scope: bool
     rules: dict
     notes: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        """A JSON-safe record (tier keys as strings)."""
+        return _jsonable({f: getattr(self, f) for f in self.__dataclass_fields__})
 
 
 H4_TIER_METRIC = {1: "macro_f1", 2: "grounded_correct_rate"}  # D-17: tier 1 ranked by macro-F1
@@ -605,11 +728,22 @@ def _h4_tiers(h4_results: Mapping) -> dict:
             raise Gate1Error(f"h4_results[{t}]: p={r.p_value!r}, tau={r.tau!r} are not a valid p and tau")
         if r.p_value != r.exact.p_value or r.tau != r.exact.tau:
             raise Gate1Error(f"h4_results[{t}]: p/tau differ from its exact test's ({r.exact.p_value}, {r.exact.tau})")
+        configs = list(r.configs)
+        if configs != sorted(r.sim) or configs != sorted(r.real):
+            raise Gate1Error(f"h4_results[{t}]: configs {configs} are not the sorted simulated and real configurations")
+        try:
+            ex = S.kendall_exact_test([r.sim[c] for c in configs], [r.real[c] for c in configs])
+        except (ValueError, TypeError) as e:
+            raise Gate1Error(f"h4_results[{t}]: its sim/real scores cannot be re-tested ({e})") from None
+        if (ex.tau, ex.p_value, ex.p_exact) != (r.tau, r.p_value, r.exact.p_exact):
+            raise Gate1Error(f"h4_results[{t}]: stored tau={r.tau!r}, p={r.p_value!r} do not follow from its sim/real "
+                             f"scores (recomputed tau={ex.tau!r}, p={ex.p_value!r})")
         out[t] = (r.tau, r.p_value)
     return out
 
 
-def _check_h2(h2: H2Result, distill_technique: str, expected_heldout_sha256: str) -> None:
+def _check_h2(h2: H2Result, distill_technique: str, expected_heldout_sha256: str,
+              expected_item_set_sha256: str) -> None:
     """Refuse an H2 result that is not the registered configuration, not the declared comparator, not the frozen
     held-out file, or whose numbers do not follow from its bootstrap samples."""
     if not isinstance(h2, H2Result):
@@ -629,6 +763,10 @@ def _check_h2(h2: H2Result, distill_technique: str, expected_heldout_sha256: str
                                  alpha=h2.alpha, n_resamples=h2.n_resamples, seed=h2.seed)
     if why:
         raise Gate1Error("h2_result is not the registered (confirmatory) configuration: " + "; ".join(why))
+    _check_sha256(expected_item_set_sha256, "expected_item_set_sha256")
+    if h2.item_set_sha256 != expected_item_set_sha256:
+        raise Gate1Error(f"h2_result's item set ({h2.n_items} items, sha256 {h2.item_set_sha256}) is not the frozen "
+                         f"held-out review item set ({expected_item_set_sha256}): a subset or another file's items")
     b = h2.bootstrap
     if not isinstance(b, S.BootstrapResult):
         raise Gate1Error("h2_result.bootstrap is not a stats.BootstrapResult")
@@ -643,7 +781,7 @@ def _check_h2(h2: H2Result, distill_technique: str, expected_heldout_sha256: str
             raise Gate1Error(f"h2_result.{k} = {getattr(h2, k)!r} does not follow from its bootstrap samples ({v!r})")
     if h2.observed != b.observed:
         raise Gate1Error(f"h2_result.observed = {h2.observed!r} differs from its bootstrap's ({b.observed!r})")
-    if h2.digest != _digest(_digest_payload(h2), s):
+    if h2.digest != _digest(h2):
         raise Gate1Error("h2_result.digest does not match its configuration, numbers and bootstrap samples "
                          "(edited after h2_test)")
 
@@ -705,15 +843,16 @@ def _decide(p_h2: float, bootstrap: S.BootstrapResult, tiers: Mapping[int, tuple
 
 
 def gate1(h2_result: H2Result, h4_results: Mapping[int, h4.H4TierResult], *, distill_technique: str,
-          expected_heldout_sha256: str, h4_rule: str = "d13") -> Gate1Result:
+          expected_heldout_sha256: str, expected_item_set_sha256: str, h4_rule: str = "d13") -> Gate1Result:
     """The Gate-1 decision: Holm at α = 0.05 over {H2, H4}; H4 per ``h4_rule`` (module docstring, readings 3-5).
 
     ``distill_technique``: the comparator declared before unblinding; an H2 result for another arm is refused.
-    ``expected_heldout_sha256``: the frozen held-out tier-2 file's sha256. Refuses an H2 result that is not the
+    ``expected_heldout_sha256``: the frozen held-out tier-2 file's sha256; ``expected_item_set_sha256``: its review
+    items' digest (``expected_item_set_sha256(records)``). Refuses an H2 result that is not the
     registered configuration (each departure named), whose numbers do not follow from its bootstrap samples or
     whose digest does not match, and H4 tier results not produced by the registered rule (tier 1 by macro-F1 and
     reweighted, tier 2 unweighted, p by exact permutation)."""
-    _check_h2(h2_result, distill_technique, expected_heldout_sha256)
+    _check_h2(h2_result, distill_technique, expected_heldout_sha256, expected_item_set_sha256)
     tiers = _h4_tiers(h4_results)
     out = _decide(h2_result.p_value, h2_result.bootstrap, tiers, ALPHA, h4_rule)
     out.h2.update(distill_technique=h2_result.distill_technique, pairing=h2_result.pairing,
