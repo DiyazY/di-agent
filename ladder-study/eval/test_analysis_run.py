@@ -3,12 +3,14 @@
     ladder-study/.venv/bin/python -m unittest discover -s ladder-study/eval -p 'test_analysis_run.py'
 
 Every fixture is built here, in a temporary directory: held-out simulated tier-1/tier-2 test files, a
-``--hidden-exact-p 0`` sensitivity set, real candidates (tagged real, session ``s01-``) with their tier-2 review
-tasks and one Explain item, a toy STUDY.lock pinning all six files (patched in as the harness's lock), validation
-runs written the way train/prompting.py and train/score_checkpoint.py write them (predictions, a bound harness
-summary, a track manifest), a calibrated.json, an audit.score result and an analysis-run manifest. Tier-2 items are
-gated with ``FakeGate``. Two tier-1 LLM configurations (SFT, 5 seeds; zero-shot prompting, 1 seed) and the GBT
-reference (1 seed), and tier-2 GRPO and answer-only distillation (5 seeds each).
+``--hidden-exact-p 0`` sensitivity set, real candidates (tagged real, sessions ``s01-`` .. ``s04-``) with their tier-2
+review tasks and one Explain item, snapshot directories, a toy STUDY.lock pinning all nine digests (patched in as
+the harness's lock), validation runs written the way train/prompting.py, classical.py and score_checkpoint.py write
+them, held-out generation manifests, a calibrated.json, name cells, an analysis-run manifest whose selected_configs
+binds every configuration to its runs, and -- after phase 1 -- a real audit.py sample and score on phase 1's items.
+Tier-2 items are gated with ``FakeGate`` (injected; the record is then non-confirmatory, as it must be).
+Configurations: tier-1 GBT (1 seed), SFT (5 seeds), zero-shot prompting (1 seed); tier-2 GRPO and answer-only
+distillation (5 seeds each).
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import analysis_run as AR  # noqa: E402
+import audit as A  # noqa: E402
 import gate as G  # noqa: E402
 import gate1 as G1  # noqa: E402
 import harness as H  # noqa: E402
@@ -41,10 +44,12 @@ FAMILIES = ("saturation", "twin")
 STRATA = ("pod_node_same", "pod_pod_same", "node_node", "pod_node_cross", "identity")
 SEEDS5 = [0, 1, 2, 3, 4]
 COMPARATOR = "distill-answer"
+STUDENT = ("Qwen/Qwen3-1.7B", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e")
+RUBRIC = "# Rubric (approved)\n\n```audit-criteria\nirrelevant_citation\npadded_citation\n```\n"
+FAKE_GIT = ("0" * 40, False)
 
 
 def _u(*key) -> float:
-    """A deterministic uniform number in [0, 1) from a key."""
     return int(hashlib.sha256(repr(key).encode()).hexdigest()[:12], 16) / 16 ** 12
 
 
@@ -63,7 +68,7 @@ def sha(path) -> str:
 
 
 def t1rec(prefix: str, family: str, s: int, j: int, real: bool = False, settled: bool = False) -> dict:
-    scen = f"s01-rpi4" if real else f"{prefix}{family}-{s:02d}"
+    scen = f"s{s + 1:02d}-rpi4" if real else f"{prefix}{family}-{s:02d}"
     cid = f"{prefix}c{s}-{j}"
     label = "causal" if _u(prefix, family, s, j) < 0.4 else ("confounded" if j % 2 else "spurious")
     rec = {"id": f"{scen}/{cid}", "candidate_id": cid, "scenario": scen, "family": "real" if real else family,
@@ -72,7 +77,7 @@ def t1rec(prefix: str, family: str, s: int, j: int, real: bool = False, settled:
            "stratum": "linear_causal", "h1_stratum": STRATA[(s + j) % len(STRATA)], "snapshot_id": f"{scen}-snap{s}",
            "rendering": f"Review {cid}"}
     if real:
-        rec.update(source="real", session="s01-rpi4", config=f"cfg{s % 2}")
+        rec.update(source="real", session=scen, config=f"cfg{j % 2}")
     return rec
 
 
@@ -87,8 +92,7 @@ def explain_rec(anchor: dict) -> dict:
 
 def tier1_pred(rec: dict, model: str, technique: str, seed: int, quality: float, classical: bool) -> dict:
     y = rec["label"] == "causal"
-    z = (1 if y else -1) * quality + (_u(model, seed, rec["id"]) - 0.5) * 3.0
-    p = _sig(z)
+    p = _sig((1 if y else -1) * quality + (_u(model, seed, rec["id"]) - 0.5) * 3.0)
     out = {"item_id": rec["id"], "model_id": model, "technique": technique, "seed": seed}
     if classical:
         out["p_causal"] = p
@@ -111,86 +115,95 @@ def tier2_pred(rec: dict, model: str, technique: str, seed: int, acc: float, gro
             "transcript": []}
 
 
-# The configurations: (tier, technique, model_class, seeds, quality on sim test, quality on real)
+# id: (tier, technique, model_class, seeds, prompt variant, quality on val, on simulated test, on real)
 CONFIGS = {
-    "t1-gbt": (1, "classical-raw", "classical", [0], 1.5, 1.4),
-    "t1-sft": (1, "sft", "llm", SEEDS5, 2.5, 2.2),
-    "t1-zeroshot": (1, "prompting-zeroshot", "llm", [0], 0.6, 0.5),
-    "t2-grpo": (2, "grpo", "llm", SEEDS5, 0.85, 0.8),
-    "t2-distill": (2, "distill-answer", "llm", SEEDS5, 0.55, 0.5),
+    "t1-gbt": (1, "classical-raw", "classical", [0], None, 1.5, 1.5, 1.4),
+    "t1-sft": (1, "sft", "llm", SEEDS5, "zeroshot", 2.5, 2.5, 2.2),
+    "t1-zeroshot": (1, "prompting-zeroshot", "llm", [0], "zeroshot", 0.6, 0.6, 0.5),
+    "t2-grpo": (2, "grpo", "llm", SEEDS5, "cite", 0.85, 0.85, 0.8),
+    "t2-distill": (2, "distill-answer", "llm", SEEDS5, "cite", 0.55, 0.55, 0.5),
 }
 
 
 class Study:
-    """The synthetic study on disk; ``build()`` writes everything, ``spec`` and paths are editable before a run."""
+    """The synthetic study on disk; ``build()`` writes everything; ``spec`` and files are editable before a run."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, configs: dict = None, h4_include_classical: bool = False,
+                 nonconfirmatory: tuple = ()):
         self.root = root
         self.gate = G.FakeGate()
+        self.configs = dict(CONFIGS, **(configs or {}))
+        self.h4_include_classical = h4_include_classical
+        self.nonconfirmatory = set(nonconfirmatory)
 
-    # -- datasets --
     def build(self):
-        r = self.root
-        self.sim1 = [t1rec("p", f, s, j) for f in FAMILIES for s in range(4) for j in range(5)]
-        self.sens1 = [t1rec("k", f, s, j) for f in FAMILIES for s in range(4) for j in range(5)]
-        self.real1 = [t1rec("r", "real", s, j, real=True, settled=(j == 4 and s == 0)) for s in range(6)
-                      for j in range(5)]
-        self.sim2 = [T2.review_task(x) for x in self.sim1[::2]] + [explain_rec(x) for x in self.sim1[::10]]
-        self.sens2 = [T2.review_task(x) for x in self.sens1[::2]] + [explain_rec(x) for x in self.sens1[::10]]
-        self.real2 = [T2.review_task(x) for x in self.real1 if not x["tier0"]["settled"]] + [explain_rec(self.real1[1])]
-        self.paths = {
-            ("test_sim", 1): write_jsonl(r / "sim" / "tier1" / "test.jsonl", self.sim1),
-            ("test_sim", 2): write_jsonl(r / "sim" / "tier2" / "test.jsonl", self.sim2),
-            ("sensitivity", 1): write_jsonl(r / "sens" / "tier1" / "test.jsonl", self.sens1),
-            ("sensitivity", 2): write_jsonl(r / "sens" / "tier2" / "test.jsonl", self.sens2),
-            ("real", 1): write_jsonl(r / "data" / "real" / "candidates.jsonl", self.real1),
-            ("real", 2): write_jsonl(r / "data" / "real-tier2.jsonl", self.real2),
-        }
-        for d, recs in (("sim/snapshots", self.sim2), ("sens/snapshots", self.sens2),
-                        ("data/real/snapshots", self.real2)):
-            (r / d).mkdir(parents=True, exist_ok=True)
-            for x in recs:
-                (r / d / f"{x['snapshot_id']}.json").write_text("{}")
-        self.write_lock()
-        self.val1 = [t1rec("v", "linear", s, j) for s in range(4) for j in range(5)]
-        self.val2 = [T2.review_task(x) for x in self.val1[::2]]
-        self.val1_path = write_jsonl(r / "split" / "tier1" / "val.jsonl", self.val1)
-        self.val2_path = write_jsonl(r / "split" / "tier2" / "val.jsonl", self.val2)
-        self.build_runs()
-        self.build_predictions()
-        self.write_calibration()
-        self.write_audit()
-        self.write_manifest()
-        self.write_spec()
+        with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
+            r = self.root
+            self.sim1 = [t1rec("p", f, s, j) for f in FAMILIES for s in range(8) for j in range(14)]
+            self.sens1 = [t1rec("k", f, s, j) for f in FAMILIES for s in range(4) for j in range(6)]
+            self.real1 = [t1rec("r", "real", s, j, real=True, settled=(j == 9 and s == 0)) for s in range(4)
+                          for j in range(10)]
+            self.sim2 = [T2.review_task(x) for x in self.sim1[::2]] + [explain_rec(x) for x in self.sim1[::14]]
+            self.sens2 = [T2.review_task(x) for x in self.sens1[::2]] + [explain_rec(x) for x in self.sens1[::6]]
+            self.real2 = [T2.review_task(x) for x in self.real1 if not x["tier0"]["settled"]] + \
+                [explain_rec(self.real1[1])]
+            self.paths = {
+                ("test_sim", 1): write_jsonl(r / "sim" / "tier1" / "test.jsonl", self.sim1),
+                ("test_sim", 2): write_jsonl(r / "sim" / "tier2" / "test.jsonl", self.sim2),
+                ("sensitivity", 1): write_jsonl(r / "sens" / "tier1" / "test.jsonl", self.sens1),
+                ("sensitivity", 2): write_jsonl(r / "sens" / "tier2" / "test.jsonl", self.sens2),
+                ("real", 1): write_jsonl(r / "data" / "real" / "candidates.jsonl", self.real1),
+                ("real", 2): write_jsonl(r / "data" / "real-tier2.jsonl", self.real2),
+            }
+            self.snapdirs = {"test_sim": r / "sim" / "snapshots", "sensitivity": r / "sens" / "snapshots",
+                             "real": r / "data" / "real" / "snapshots"}
+            for split, recs in (("test_sim", self.sim2), ("sensitivity", self.sens2), ("real", self.real2)):
+                self.snapdirs[split].mkdir(parents=True, exist_ok=True)
+                for x in recs:
+                    (self.snapdirs[split] / f"{x['snapshot_id']}.json").write_text("{}")
+            self.write_lock()
+            self.val1 = [t1rec("v", "linear", s, j) for s in range(4) for j in range(5)]
+            self.val2 = [T2.review_task(x) for x in self.val1[::2]]
+            self.val1_path = write_jsonl(r / "split" / "tier1" / "val.jsonl", self.val1)
+            self.val2_path = write_jsonl(r / "split" / "tier2" / "val.jsonl", self.val2)
+            self.namecells = r / "results" / "name_cells.json"
+            self.namecells.parent.mkdir(parents=True, exist_ok=True)
+            self.namecells.write_text(json.dumps({"cells": {}, "mixed": []}))
+            self.build_runs()
+            self.write_selected()
+            self.build_predictions()
+            self.write_calibration()
+            self.write_manifest()
+            self.write_spec()
         return self
 
     def write_lock(self, **override):
         lines = [f"{AR.LOCK_KEYS[k]}: {sha(p)}" for k, p in self.paths.items()]
+        lines += [f"{AR.SNAPSHOT_LOCK_KEYS[s]}: {AR.snapshot_set_sha256(str(d))}" for s, d in self.snapdirs.items()]
         for k, v in override.items():
             lines = [ln for ln in lines if not ln.startswith(k + ":")] + ([f"{k}: {v}"] if v is not None else [])
         self.lock = self.root / "STUDY.lock"
         self.lock.write_text("# toy lock\npinned: 2026-12-04\n" + "\n".join(lines) + "\n")
 
-    # -- validation runs --
     def model_id(self, cid, seed):
         return f"Qwen/Qwen3-1.7B+{cid}-s{seed}@{hashlib.sha256(f'{cid}{seed}'.encode()).hexdigest()[:12]}"
 
     def build_runs(self):
         self.runs = {}
-        for cid, (tier, tech, cls, seeds, q, _) in CONFIGS.items():
+        for cid, (tier, tech, cls, seeds, variant, qv, _, _) in self.configs.items():
             for seed in seeds:
-                self.runs[(cid, seed)] = self.make_run(cid, tier, tech, cls, seed, q)
+                self.runs[(cid, seed)] = self.make_run(cid, tier, tech, cls, seed, variant, qv)
 
-    def make_run(self, cid, tier, tech, cls, seed, q):
+    def make_run(self, cid, tier, tech, cls, seed, variant, q):
         rd = self.root / "runs" / f"{cid}-s{seed}-val"
         rd.mkdir(parents=True)
         mid = self.model_id(cid, seed)
         if tier == 1:
-            val, path = self.val1, self.val1_path
-            preds = [tier1_pred(x, mid, tech, seed, q, cls == "classical") for x in val]
+            path = self.val1_path
+            preds = [tier1_pred(x, mid, tech, seed, q, cls == "classical") for x in self.val1]
         else:
-            val, path = self.val2, self.val2_path
-            preds = [tier2_pred(x, mid, tech, seed, q, 0.9) for x in val]
+            path = self.val2_path
+            preds = [tier2_pred(x, mid, tech, seed, q, 0.9) for x in self.val2]
         pf, sf = rd / "predictions.jsonl", rd / "summary.json"
         write_jsonl(pf, preds)
         summary, _ = H.evaluate(H.load_dataset([path]), H.read_jsonl(str(pf)), gate=self.gate)
@@ -198,25 +211,48 @@ class Study:
         summary.update(dataset=[path], predictions=str(pf), dataset_resolved=[rp], dataset_sha256={rp: sha(path)},
                        predictions_resolved=str(pf.resolve()), predictions_sha256=sha(pf))
         sf.write_text(json.dumps(summary, indent=2, sort_keys=True))
-        cfg = {"predictions_sha256": sha(pf), "calibration": "none: raw", "confirmatory": True,
-               "not_confirmatory_because": []}
+        cfg = {"predictions_sha256": sha(pf), "calibration": "none: raw", "variant": variant}
+        if cls == "llm":
+            cfg["confirmatory"] = cid not in self.nonconfirmatory
+            cfg["not_confirmatory_because"] = [] if cfg["confirmatory"] else ["budget overran"]
+            cfg["chat_template"] = {"kwargs": {"enable_thinking": False}}
         if tech in AR.TRAINED_TECHNIQUES:
             cfg["lineage"] = {"budget": {"cap_gpu_hours": 12.0, "overran": False},
                               "warm_start": ({"technique": "sft", "run_id": f"sft-s{seed}"} if tech == "grpo" else None)}
+            cfg["adapter"] = {"dir": str(rd / "adapter"), "sha256": hashlib.sha256(mid.encode()).hexdigest()}
+        llm = cls == "llm"
         m = T.create_manifest(run_id=f"{cid}-s{seed}-val", repo_dir=REPO, dataset_paths=[path], config=cfg, seed=seed,
-                              technique=tech, tier=tier, model_id=mid, student_checkpoint_id=None,
-                              student_checkpoint_revision=None, wall_time_seconds=1.0, gpu_hours=0.0,
-                              started_at="2026-01-01T00:00:00+00:00", ended_at="2026-01-01T00:00:01+00:00",
-                              status="finished", prompt_text="p")
+                              technique=tech, tier=tier, model_id=mid,
+                              student_checkpoint_id=STUDENT[0] if llm else None,
+                              student_checkpoint_revision=STUDENT[1] if llm else None, wall_time_seconds=1.0,
+                              gpu_hours=0.0, started_at="2026-01-01T00:00:00+00:00",
+                              ended_at="2026-01-01T00:00:01+00:00", status="finished", prompt_text=f"prompt-{cid}")
         T.bind_summary(m, summary, str(pf))
         m["harness_summary"] = {"path": str(sf.resolve()), "sha256": sha(sf)}
         T.write_manifest(rd / "manifest.json", m)
         return str(rd)
 
-    # -- held-out predictions --
+    def run_manifest(self, cid, seed) -> dict:
+        return json.loads((Path(self.runs[(cid, seed)]) / "manifest.json").read_text())
+
+    def write_selected(self, edit=None):
+        sel = {}
+        for cid, (tier, tech, cls, seeds, variant, *_r) in self.configs.items():
+            sel[cid] = {"technique": tech, "prompt_variant": variant,
+                        "base": f"{STUDENT[0]}@{STUDENT[1]}" if cls == "llm" else None,
+                        "runs": {str(s): {"run_id": f"{cid}-s{s}-val",
+                                          "manifest_sha256": sha(Path(self.runs[(cid, s)]) / "manifest.json")}
+                                 for s in seeds}}
+        if edit:
+            edit(sel)
+        self.selected = sel
+        self.sel_path = self.root / "results" / "selected-configs.json"
+        self.sel_path.parent.mkdir(parents=True, exist_ok=True)
+        self.sel_path.write_text(json.dumps(sel, sort_keys=True))
+
     def build_predictions(self):
-        self.preds = {}
-        for cid, (tier, tech, cls, seeds, q, qreal) in CONFIGS.items():
+        self.preds, self.hms = {}, {}
+        for cid, (tier, tech, cls, seeds, variant, _, q, qreal) in self.configs.items():
             for seed in seeds:
                 mid = self.model_id(cid, seed)
                 for split, recs, qq in (("test_sim", self.sim1 if tier == 1 else self.sim2, q),
@@ -230,84 +266,374 @@ class Study:
                             recs = [x for x in recs if x.get("task") != "explain"]
                         ps = [tier2_pred(x, mid, tech, seed, qq, 0.9) for x in recs]
                     d = "real-preds" if split == "real" else f"preds-{split}"
-                    self.preds[(cid, seed, split)] = write_jsonl(self.root / d / f"{cid}-s{seed}.jsonl", ps)
+                    p = write_jsonl(self.root / d / f"{cid}-s{seed}.jsonl", ps)
+                    self.preds[(cid, seed, split)] = p
+                    self.hms[(cid, seed, split)] = self.heldout_manifest(cid, seed, split, p)
+
+    def heldout_manifest(self, cid, seed, split, pred_path, edit=None) -> str:
+        vm = self.run_manifest(cid, seed)
+        vcfg = vm["config"]
+        cfg = {k: vcfg[k] for k in ("variant", "chat_template", "adapter") if k in vcfg}
+        cfg.update(predictions_sha256=sha(pred_path), calibration="none: raw", confirmatory=True,
+                   validation_run={"run_id": vm["run_id"],
+                                   "manifest_sha256": sha(Path(self.runs[(cid, seed)]) / "manifest.json")})
+        if edit:
+            edit(cfg)
+        tier = self.configs[cid][0]
+        llm = self.configs[cid][2] == "llm"
+        with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
+            m = T.create_manifest(run_id=f"{cid}-s{seed}-{split}", repo_dir=REPO,
+                                  dataset_paths=[self.paths[(split, tier)]], config=cfg, seed=seed,
+                                  technique=vm["technique"], tier=tier, model_id=vm["model_id"],
+                                  student_checkpoint_id=STUDENT[0] if llm else None,
+                                  student_checkpoint_revision=STUDENT[1] if llm else None, wall_time_seconds=1.0,
+                                  gpu_hours=0.0, started_at="2026-01-01T00:00:00+00:00",
+                                  ended_at="2026-01-01T00:00:01+00:00", status="finished",
+                                  prompt_text=f"prompt-{cid}", analysis_run=True,
+                                  selected_configs_path=str(self.sel_path))
+        out = Path(pred_path).with_suffix(".manifest.json")
+        if out.exists():
+            out.unlink()
+        T.write_manifest(out, m)
+        return str(out)
 
     def write_calibration(self):
         rows = []
         for (cid, seed), rd in self.runs.items():
-            if CONFIGS[cid][0] != 1:
+            if self.configs[cid][0] != 1:
                 continue
-            m = json.loads((Path(rd) / "manifest.json").read_text())
+            m = self.run_manifest(cid, seed)
             rows.append({"model_id": m["model_id"], "technique": m["technique"], "seed": seed,
                          "source": {"dir": rd, "run_id": m["run_id"], "manifest_sha256": sha(Path(rd) / "manifest.json"),
                                     "predictions_sha256": m["config"]["predictions_sha256"]},
                          "T_0": 1.2, "T_1": 1.4, "T_all": 1.3 + 0.1 * seed})
         self.calibrated = self.root / "results" / "calibrated.json"
-        self.calibrated.parent.mkdir(parents=True, exist_ok=True)
         self.calibrated.write_text(json.dumps({"task": "1.9", "rows": rows}, sort_keys=True))
 
-    def write_audit(self):
-        def arm(cid, tech, rate, flagged):
-            blk = {"n": 100, "grounded_correct_rate": rate, "grounded_correct_rate_flagged_as_fail": flagged,
-                   "difference": flagged - rate, "any_flag": {"count": 5, "share": 0.05}}
-            return {"model_id": self.model_id(cid, 0), "technique": tech, **blk, "by_kind": {"tier2": dict(blk)}}
-        self.audit = self.root / "audit" / "result.json"
-        self.audit.parent.mkdir(parents=True)
-        self.audit.write_text(json.dumps({"seed": 7, "n": 100, "criteria": ["padded"], "rubric_sha256": "ab",
-                                          "arms": {"rl": arm("t2-grpo", "grpo", 0.7, 0.65),
-                                                   "d": arm("t2-distill", COMPARATOR, 0.5, 0.48)}}))
-
-    def write_manifest(self, comparator=COMPARATOR, selected=None, datasets=None):
-        sel = self.root / "results" / "selected-configs.json"
-        sel.write_text(json.dumps(selected if selected is not None else sorted(CONFIGS)))
-        self.manifest = self.root / "results" / "analysis" / "manifest.json"
+    def write_manifest(self, comparator=COMPARATOR, datasets=None):
+        self.mdir = self.root / "results" / "stage1"
+        self.manifest = self.mdir / "manifest.json"
         if self.manifest.exists():
             self.manifest.unlink()
         cfg = {"task": "1.10"} if comparator is None else {"task": "1.10", "h2_comparator": comparator}
-        m = T.create_manifest(run_id="stage1-analysis", repo_dir=REPO,
-                              dataset_paths=datasets if datasets is not None else list(self.paths.values()),
-                              config=cfg, seed=0, technique="analysis", tier="both", model_id="analysis",
-                              student_checkpoint_id=None, student_checkpoint_revision=None, wall_time_seconds=0.0,
-                              gpu_hours=0.0, started_at="2026-01-01T00:00:00+00:00",
-                              ended_at="2026-01-01T00:00:01+00:00", status="finished", analysis_run=True,
-                              selected_configs_path=str(sel))
+        with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
+            m = T.create_manifest(run_id="stage1-analysis", repo_dir=REPO,
+                                  dataset_paths=datasets if datasets is not None else list(self.paths.values()),
+                                  config=cfg, seed=0, technique="analysis", tier="both", model_id="analysis",
+                                  student_checkpoint_id=None, student_checkpoint_revision=None, wall_time_seconds=0.0,
+                                  gpu_hours=0.0, started_at="2026-01-01T00:00:00+00:00",
+                                  ended_at="2026-01-01T00:00:01+00:00", status="finished", analysis_run=True,
+                                  selected_configs_path=str(self.sel_path))
         T.write_manifest(self.manifest, m)
 
     def write_spec(self):
         configs = {}
-        for cid, (tier, tech, cls, seeds, _, _) in CONFIGS.items():
-            configs[cid] = {"tier": tier, "technique": tech, "model_class": cls, "prompt_variant": "zeroshot",
+        for cid, (tier, tech, cls, seeds, *_r) in self.configs.items():
+            configs[cid] = {"tier": tier, "model_class": cls,
                             "runs": [{"seed": s, "run_dir": self.runs[(cid, s)],
-                                      **{sp: self.preds[(cid, s, sp)] for sp in AR.SPLITS}} for s in seeds]}
+                                      **{sp: {"predictions": self.preds[(cid, s, sp)],
+                                              "manifest": self.hms[(cid, s, sp)]} for sp in AR.SPLITS}}
+                                     for s in seeds]}
         self.spec = {
-            "h2_comparator": COMPARATOR, "h2_arms": {"rl": "t2-grpo", "distill": "t2-distill"}, "gbt_config": "t1-gbt",
+            "h2_comparator": COMPARATOR, "h2_arms": {"rl": "t2-grpo", "distill": "t2-distill"},
+            "gbt_config": "t1-gbt", "h4_include_classical": self.h4_include_classical,
             "datasets": {"test_sim": {"tier1": self.paths[("test_sim", 1)], "tier2": self.paths[("test_sim", 2)],
-                                      "snapshots": str(self.root / "sim/snapshots")},
+                                      "snapshots": str(self.snapdirs["test_sim"])},
                          "real": {"candidates": self.paths[("real", 1)], "tier2": self.paths[("real", 2)],
-                                  "snapshots": str(self.root / "data/real/snapshots")},
+                                  "snapshots": str(self.snapdirs["real"])},
                          "sensitivity": {"tier1": self.paths[("sensitivity", 1)],
                                          "tier2": self.paths[("sensitivity", 2)],
-                                         "snapshots": str(self.root / "sens/snapshots")}},
-            "calibrated": str(self.calibrated),
-            "audit": {"path": str(self.audit), "arms": {"rl": "rl", "distill": "d"}},
-            "h1_latency_ratios": None, "configs": configs}
+                                         "snapshots": str(self.snapdirs["sensitivity"])}},
+            "calibrated": str(self.calibrated), "name_cells": {"simulated": str(self.namecells), "real": None},
+            "h1_latency_results": None, "configs": configs}
         self.save_spec()
 
     def save_spec(self):
-        self.inputs = self.root / "results" / "analysis" / "inputs.json"
+        self.inputs = self.root / "results" / "inputs.json"
         self.inputs.write_text(json.dumps(self.spec, indent=1, sort_keys=True))
 
-    def run(self, **kw):
-        out = kw.pop("out", str(self.root / "results" / "stage1" / "analysis.json"))
-        with mock.patch.object(H, "default_study_lock", return_value=str(self.lock)):
-            return AR.run(str(self.manifest), str(self.lock), str(self.inputs), out, gate=kw.pop("gate", self.gate),
-                          repo_dir=str(REPO), **kw)
+    def lock_patch(self):
+        return mock.patch.object(H, "default_study_lock", return_value=str(self.lock))
+
+    def score(self, **kw):
+        with self.lock_patch():
+            return AR.score_phase(str(self.manifest), str(self.lock), str(self.inputs), repo_dir=str(REPO),
+                                  _gate=kw.pop("gate", self.gate), **kw)
+
+    def ledger(self) -> list:
+        (p,) = list(self.mdir.glob(AR.LEDGER_GLOB))
+        return [json.loads(x) for x in p.read_text().splitlines()]
+
+    # -- the audit, drawn with audit.py from phase 1's items --
+    def draw_audit(self, n=100, seed_of=None, tag="a"):
+        seed_of = seed_of or {"rl": 0, "d": 0}
+        cids = {"rl": "t2-grpo", "d": "t2-distill"}
+        items = self.mdir / AR.ITEMS_DIR
+        arms = {a: str(items / f"{cids[a]}.s{seed_of[a]}.test_sim.items.jsonl") for a in cids}
+        preds = {a: self.preds[(cids[a], seed_of[a], "test_sim")] for a in cids}
+        rubric = self.root / "audit" / "rubric.md"
+        rubric.parent.mkdir(parents=True, exist_ok=True)
+        rubric.write_text(RUBRIC)
+        out, key = self.root / "audit" / f"rater-{tag}", self.root / "audit" / f"key-{tag}.json"
+        k = A.sample(arms, preds, [self.paths[("test_sim", 2)]], n, 7, str(out), str(key),
+                     sorted(set(seed_of.values())) if len(set(seed_of.values())) == 1 else [seed_of["rl"]],
+                     rubric=str(rubric), allow_heldout=True, gate=self.gate, snapshots=str(self.snapdirs["test_sim"]))
+        flags = self.root / "audit" / f"flags-{tag}.jsonl"
+        flags.write_text("".join(json.dumps({"blind_id": b, "note": "", "irrelevant_citation": i % 9 == 0,
+                                             "padded_citation": False}) + "\n"
+                                 for i, b in enumerate(sorted(k["items"]))))
+        score = A.score(str(key), str(out / "blinded.jsonl"), str(flags), allow_heldout=True)
+        sp = self.root / "audit" / f"score-{tag}.json"
+        sp.write_text(json.dumps(score, sort_keys=True))
+        return str(key), str(sp)
+
+    def audit(self, key, score):
+        with self.lock_patch():
+            return AR.audit_phase(str(self.manifest), str(self.lock), key, score, repo_dir=str(REPO))
 
 
-def forge_run(run_dir: str, edit_manifest=None, edit_summary=None) -> None:
-    """Edit a validation run's manifest and summary, keeping the summary's binding hash consistent, so only the
-    guard under test can catch it."""
-    rd = Path(run_dir)
+
+
+class TestEndToEnd(unittest.TestCase):
+    """Phase 1, a real audit.py sample + score on phase 1's items, phase 2."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory()
+        cls.st = Study(Path(cls._td.name)).build()
+        cls.p1 = cls.st.score()
+        cls.key, cls.score = cls.st.draw_audit()
+        cls.p2 = cls.st.audit(cls.key, cls.score)
+        cls.disk1 = json.loads((cls.st.mdir / AR.PHASE1_RECORD).read_text())
+        cls.disk2 = json.loads((cls.st.mdir / AR.FINAL_RECORD).read_text())
+        cls.report = (cls.st.mdir / AR.FINAL_REPORT).read_text()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def test_phase1_record_is_audit_pending(self):
+        self.assertEqual(self.disk1["status"], "audit-pending")
+        gs = self.disk1["gate1_status"]
+        self.assertFalse(gs["final"])
+        self.assertFalse(gs["confirmatory"])
+        self.assertIn("audit pending (phase 1): the gate-gaming audit is reported next to H2",
+                      gs["not_confirmatory_because"])
+        self.assertIsNone(self.disk1["h2"]["audit"])
+
+    def test_phase2_final_with_audit(self):
+        self.assertEqual(self.disk2["status"], "final")
+        gs = self.disk2["gate1_status"]
+        self.assertTrue(gs["final"])
+        self.assertEqual(gs["not_confirmatory_because"], ["gate injected (tests only)"])
+        a = self.disk2["h2"]["audit"]
+        self.assertEqual(a["n"], 100)
+        self.assertEqual(a["arms"]["rl"]["technique"], "grpo")
+        self.assertEqual(self.disk2["context"]["audit"]["seeds"], {"rl": 0, "distill": 0})
+        self.assertEqual(self.disk2["phase1_record_sha256"], sha(self.st.mdir / AR.PHASE1_RECORD))
+
+    def test_phase2_recomputes_the_same_numbers(self):
+        for k in ("observed", "ci_low", "ci_high", "p_value"):
+            self.assertEqual(self.disk1["h2"][k], self.disk2["h2"][k])
+        self.assertEqual(self.disk1["h4"], self.disk2["h4"])
+        self.assertEqual(self.disk1["preliminary_h1"], self.disk2["preliminary_h1"])
+
+    def test_ledger(self):
+        ev = self.st.ledger()
+        self.assertEqual([(e["event"], e["phase"], e.get("state")) for e in ev],
+                         [("start", 1, None), ("end", 1, "completed"), ("start", 2, None), ("end", 2, "completed")])
+        self.assertEqual(ev[1]["n_scored"], 3 * (1 + 5 + 1 + 5 + 5))
+        self.assertEqual(ev[1]["record"]["sha256"], sha(self.st.mdir / AR.PHASE1_RECORD))
+        self.assertIn("inputs", ev[0])
+
+    def test_rerun_refused_whatever_else(self):
+        with self.assertRaisesRegex(AR.Refused, "already holds an analysis ledger"):
+            self.st.score()
+        with self.assertRaisesRegex(AR.Refused, "phase 2 already completed"):
+            self.st.audit(self.key, self.score)
+
+    def test_gate1_ran_on_registered_configuration(self):
+        h2, g = self.disk2["h2"], self.disk2["gate1"]
+        self.assertTrue(h2["confirmatory"], h2["not_confirmatory_because"])
+        self.assertEqual(h2["heldout_sha256"], sha(self.st.paths[("test_sim", 2)]))
+        self.assertGreater(h2["observed"], 0)
+        self.assertIn(g["h2"]["verdict"], ("holds", "refuted"))
+        self.assertIn("explain", h2["secondaries"])
+
+    def test_h4_llm_only_under_d26_false(self):
+        h4 = self.disk2["h4"]
+        self.assertEqual(h4["tier1"]["configs"], ["t1-sft", "t1-zeroshot"])
+        self.assertEqual(h4["tier2"]["configs"], ["t2-distill", "t2-grpo"])
+        self.assertEqual(self.disk2["parameters"]["h4_include_classical"], False)
+        self.assertEqual(sum(h4["target_real_h1_stratum_counts"].values()), 39)
+
+    def test_preliminary_h1_on_real(self):
+        h1 = self.disk2["preliminary_h1"]
+        self.assertEqual(h1["split"], "real")
+        self.assertEqual(h1["label"], "preliminary, not the H1 test (Gate 2)")
+        self.assertEqual(h1["design"], AR.PLAN["real_intervals"])
+        self.assertIsNone(h1["verdict"])
+        self.assertEqual(self.disk2["preliminary_h1_simulated_descriptive"]["split"], "test_sim")
+
+    def test_secondaries_carried(self):
+        run = self.disk2["configs"]["t1-sft"]["runs"]["2"]["test_sim"]
+        self.assertAlmostEqual(run["T_all"], 1.5)
+        self.assertEqual(run["n_forced_choice_changed_by_T_all"], 0)
+        g = run["summary"]["groups"][0]
+        self.assertIn("h1_strata", g)
+        self.assertIn("name_cells", g)
+        self.assertEqual(run["calibration_secondary"]["ece_bias_corrected"]["cluster"], "scenario")
+        real = self.disk2["configs"]["t1-sft"]["runs"]["2"]["real"]
+        self.assertEqual(real["calibration_secondary"]["ece_bias_corrected"]["cluster"], "session")
+        self.assertNotEqual(g["tier1"]["brier"], run["calibrated_summary"]["groups"][0]["tier1"]["brier"])
+
+    def test_inputs_digests_recorded(self):
+        inp = self.disk2["context"]["inputs"]
+        for k in ("analysis_manifest", "study_lock", "inputs_spec", "calibrated", "name_cells.simulated",
+                  "dataset.real.tier2", "snapshots.real", "predictions.t2-grpo.seed3.real",
+                  "heldout_manifest.t2-grpo.seed3.real", "run.t1-gbt.seed0.manifest"):
+            self.assertIn(k, inp)
+        self.assertEqual(self.disk2["context"]["real_explain_items_not_scored"], 1)
+        self.assertTrue(self.disk2["context"]["gate"]["injected"])
+
+    def test_selection_and_report(self):
+        sel = self.disk2["selection"]
+        self.assertEqual(sel["tier1"]["best_llm"], "t1-sft")
+        self.assertEqual(sel["tier1"]["top_techniques"], ["sft", "prompting"])
+        self.assertIn("observed", self.report)
+        self.assertIn("Status: **final**", self.report)
+        self.assertIn("best LLM `t1-sft`", self.report)
+
+    def test_record_text_stable(self):
+        text = (self.st.mdir / AR.FINAL_RECORD).read_text()
+        self.assertEqual(text, json.dumps(self.disk2, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+class TestVariant(unittest.TestCase):
+    """Second full study: classical configurations in H4 (D-26 true), a non-confirmatory H4 configuration, and
+    validation and test rankings that disagree. Its phase 2 is only ever refused (the phase-2 guards)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory()
+        z, f = list(CONFIGS["t1-zeroshot"]), list(CONFIGS["t1-sft"])
+        z[6], f[6] = 2.5, 0.8  # zero-shot better than SFT on simulated test, worse on validation
+        cls.st = Study(Path(cls._td.name), configs={"t1-zeroshot": tuple(z), "t1-sft": tuple(f)},
+                       h4_include_classical=True,
+                       nonconfirmatory=("t1-zeroshot",)).build()
+        cls.p1 = cls.st.score()
+        cls.key, cls.score = cls.st.draw_audit()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def test_d26_true_includes_classical(self):
+        self.assertEqual(self.p1["h4"]["tier1"]["configs"], ["t1-gbt", "t1-sft", "t1-zeroshot"])
+
+    def test_nonconfirmatory_run_propagates(self):
+        gs = self.p1["gate1_status"]
+        self.assertFalse(gs["confirmatory"])
+        self.assertTrue(any(r.startswith("t1-zeroshot: seed 0 validation run confirmatory False")
+                            for r in gs["not_confirmatory_because"]))
+        self.assertIn("**Gate 1 is not confirmatory:**", (self.st.mdir / AR.PHASE1_REPORT).read_text())
+
+    def test_selection_uses_validation_not_test(self):
+        sel = self.p1["selection"]
+        test = sel["test_sim_scores_not_used_for_selection"]
+        self.assertGreater(test["t1-zeroshot"], test["t1-sft"])
+        self.assertEqual(sel["tier1"]["best_llm"], "t1-sft")
+
+    # -- phase-2 guards (each refusal is recorded; phase 2 may be retried) --
+    def edited(self, which, fn, tag):
+        src = self.key if which == "key" else self.score
+        d = json.loads(Path(src).read_text())
+        fn(d)
+        p = self.st.root / "audit" / f"{which}-{tag}.json"
+        p.write_text(json.dumps(d))
+        return (str(p), self.score) if which == "key" else (self.key, str(p))
+
+    def refused2(self, contains, key, score):
+        with self.assertRaises(AR.Refused) as cm:
+            self.st.audit(key, score)
+        self.assertIn(contains, str(cm.exception))
+        self.assertEqual(self.st.ledger()[-1]["state"], "refused")
+
+    def test_audit_n(self):
+        def f(k):
+            k["n"] = 99
+            for b in list(k["items"])[:2]:
+                del k["items"][b]
+        self.refused2("audit: n = 99", *self.edited("key", f, "n"))
+
+    def test_audit_draft_rubric(self):
+        self.refused2("rubric is a draft", *self.edited("key", lambda k: k["rubric"].update(draft=True), "draft"))
+
+    def test_audit_not_heldout(self):
+        self.refused2("not drawn with --allow-heldout",
+                      *self.edited("key", lambda k: k.update(allow_heldout=False), "ah"))
+
+    def test_audit_dataset(self):
+        self.refused2("datasets are not exactly the frozen held-out tier-2 file",
+                      *self.edited("key", lambda k: k["datasets"][0].update(sha256="0" * 64), "ds"))
+
+    def test_audit_predictions_bound(self):
+        self.refused2("its predictions are not the file phase 1 scored",
+                      *self.edited("key", lambda k: k["arms"]["rl"].update(predictions_sha256="0" * 64), "ps"))
+
+    def test_audit_items_bound(self):
+        self.refused2("its items file is not phase 1's",
+                      *self.edited("key", lambda k: k["arms"]["d"].update(items_sha256="0" * 64), "is"))
+
+    def test_audit_arm_checkpoint(self):
+        self.refused2("is no checkpoint of H2's arms",
+                      *self.edited("key", lambda k: k["arms"]["d"].update(model_id="other"), "mid"))
+
+    def test_audit_two_rl_arms(self):
+        def f(k):
+            k["arms"]["d"] = dict(k["arms"]["rl"])
+        self.refused2("two arms are the rl arm", *self.edited("key", f, "two"))
+
+    def test_audit_real_candidates(self):
+        self.refused2("read real candidates",
+                      *self.edited("key", lambda k: k.update(real_candidates={"path": "x", "sha256": "y"}), "rc"))
+
+    def test_audit_score_not_key(self):
+        self.refused2("the score output is not this key's",
+                      *self.edited("score", lambda s: s.update(blinded_sha256="0" * 64), "bl"))
+
+    def test_phase1_items_changed(self):
+        p = self.st.mdir / AR.ITEMS_DIR / "t1-gbt.s0.real.items.jsonl"
+        orig = p.read_bytes()
+        try:
+            p.write_bytes(orig + b"\n")
+            self.refused2("changed since phase 1", self.key, self.score)
+        finally:
+            p.write_bytes(orig)
+
+    def test_lock_changed_since_phase1(self):
+        orig = self.st.lock.read_bytes()
+        try:
+            self.st.lock.write_bytes(orig + b"# edit\n")
+            self.refused2("STUDY.lock changed since phase 1", self.key, self.score)
+        finally:
+            self.st.lock.write_bytes(orig)
+
+    def test_phase1_record_changed(self):
+        p = self.st.mdir / AR.PHASE1_RECORD
+        orig = p.read_bytes()
+        try:
+            p.write_bytes(orig + b" ")
+            self.refused2("phase-1 record is not the one the ledger recorded", self.key, self.score)
+        finally:
+            p.write_bytes(orig)
+
+
+def forge_run(st: Study, cid: str, seed: int, edit_manifest=None, edit_summary=None, rebind=True) -> None:
+    """Edit a validation run's manifest/summary keeping its summary binding hash consistent and (``rebind``) the
+    selected_configs entry, held-out manifests and calibration row pointing at it, so only the guard under test can
+    catch it."""
+    rd = Path(st.runs[(cid, seed)])
     mf, sf = rd / "manifest.json", rd / "summary.json"
     m, s = json.loads(mf.read_text()), json.loads(sf.read_text())
     if edit_summary is not None:
@@ -317,6 +643,13 @@ def forge_run(run_dir: str, edit_manifest=None, edit_summary=None) -> None:
     if edit_manifest is not None:
         edit_manifest(m)
     mf.write_text(json.dumps(m, indent=2, sort_keys=True))
+    if rebind:
+        st.write_selected()
+        st.write_manifest()
+        for sp in AR.SPLITS:
+            st.hms[(cid, seed, sp)] = st.heldout_manifest(cid, seed, sp, st.preds[(cid, seed, sp)])
+        st.write_calibration()
+        st.write_spec()
 
 
 class StudyCase(unittest.TestCase):
@@ -329,119 +662,19 @@ class StudyCase(unittest.TestCase):
 
     def refused(self, contains: str, **kw):
         with self.assertRaises(AR.Refused) as cm:
-            self.st.run(**kw)
+            self.st.score(**kw)
         self.assertIn(contains, str(cm.exception))
         return str(cm.exception)
 
     def run_cfg(self, cid, seed=0):
-        return self.st.spec["configs"][cid]["runs"][[r["seed"] for r in self.st.spec["configs"][cid]["runs"]].index(seed)]
-
-
-class TestEndToEnd(unittest.TestCase):
-    """One full run on the synthetic study: the record, its tests and the report."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls._td = tempfile.TemporaryDirectory()
-        cls.st = Study(Path(cls._td.name)).build()
-        cls.out = Path(cls._td.name) / "results" / "stage1" / "analysis.json"
-        cls.rec = cls.st.run(out=str(cls.out))
-        cls.disk = json.loads(cls.out.read_text())
-        cls.report = (cls.out.parent / "report.md").read_text()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._td.cleanup()
-
-    def test_record_written_with_stable_keys(self):
-        self.assertEqual(self.disk, json.loads(json.dumps(self.rec)))
-        text = self.out.read_text()
-        self.assertEqual(text, json.dumps(self.disk, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
-
-    def test_gate1_ran_on_registered_configuration(self):
-        h2, g = self.disk["h2"], self.disk["gate1"]
-        self.assertTrue(h2["confirmatory"], h2["not_confirmatory_because"])
-        self.assertEqual(h2["distill_technique"], COMPARATOR)
-        self.assertEqual(h2["heldout_sha256"], sha(self.st.paths[("test_sim", 2)]))
-        self.assertEqual(h2["n_resamples"], 10_000)
-        self.assertIn(g["h2"]["verdict"], ("holds", "refuted"))
-        self.assertEqual(g["h4_rule"], "d13")
-        self.assertGreater(h2["observed"], 0)  # the fixture's RL arm is the better one
-        self.assertIsNotNone(h2["audit"])
-        self.assertIn("explain", h2["secondaries"])
-
-    def test_h4_both_tiers(self):
-        h4 = self.disk["h4"]
-        self.assertEqual(h4["tier1"]["configs"], ["t1-gbt", "t1-sft", "t1-zeroshot"])
-        self.assertEqual(h4["tier1"]["metric"], "macro_f1")
-        self.assertEqual(h4["tier2"]["configs"], ["t2-distill", "t2-grpo"])
-        self.assertEqual(h4["tier1_brier_descriptive"]["metric"], "brier")
-        self.assertEqual(set(h4["target_real_h1_stratum_counts"]), set(STRATA))
-        self.assertEqual(sum(h4["target_real_h1_stratum_counts"].values()), 29)  # 30 real tier-1 records, 1 settled
-
-    def test_sensitivity_is_exploratory_and_separate(self):
-        s = self.disk["sensitivity"]
-        self.assertEqual(s["h2"]["analysis"], G1.SENSITIVITY)
-        self.assertFalse(s["h2"]["confirmatory"])
-        self.assertEqual(s["h2"]["heldout_sha256"], sha(self.st.paths[("sensitivity", 2)]))
-        self.assertIn("never fed to gate1", s["label"])
-        self.assertEqual(s["tier1"]["best_llm"], "t1-sft")
-        self.assertNotEqual(self.disk["frozen"]["expected_item_set_sha256"]["test_sim"],
-                            self.disk["frozen"]["expected_item_set_sha256"]["sensitivity"])
-
-    def test_preliminary_h1(self):
-        h1 = self.disk["preliminary_h1"]
-        self.assertEqual(h1["label"], "preliminary, not the H1 test (Gate 2)")
-        self.assertEqual(h1["arms"], ["t1-sft", "t1-zeroshot"])
-        self.assertIsNone(h1["verdict"])  # no latency ratios measured at Stage 1
-        self.assertIn(h1["accuracy_calibration_verdict"], ("holds", "refuted", "inconclusive"))
-        self.assertNotIn("latency", h1["h1_verdict_without_latency"])
-
-    def test_selection_on_validation(self):
-        sel = self.disk["selection"]
-        self.assertEqual(sel["tier1"]["best_llm"], "t1-sft")
-        self.assertEqual(sel["tier2"]["best_llm"], "t2-grpo")
-        self.assertEqual(sel["tier1"]["top_techniques"], ["sft", "prompting-zeroshot"])
-        self.assertEqual(sel["data"], "validation (each run's bound validation summary)")
-
-    def test_calibration_applied_and_forced_choice_kept(self):
-        run = self.disk["configs"]["t1-sft"]["runs"]["2"]["test_sim"]
-        self.assertAlmostEqual(run["T_all"], 1.5)
-        self.assertEqual(run["n_forced_choice_changed_by_T_all"], 0)
-        raw, cal = run["summary"][0]["tier1"], run["calibrated_summary"][0]["tier1"]
-        self.assertEqual(raw["macro_f1"], cal["macro_f1"])
-        self.assertNotEqual(raw["brier"], cal["brier"])
-        self.assertTrue(run["calibrated_summary"][0]["technique"].endswith("-temperature"))
-
-    def test_inputs_digests_recorded(self):
-        inp = self.disk["inputs"]
-        for k in ("analysis_manifest", "study_lock", "inputs_spec", "calibrated", "audit",
-                  "dataset.real.tier2", "predictions.t2-grpo.seed3.real", "run.t1-gbt.seed0.manifest"):
-            self.assertIn(k, inp)
-            self.assertEqual(inp[k]["sha256"], sha(inp[k]["path"]))
-        self.assertEqual(self.disk["frozen"]["real_explain_items_not_scored"], 1)
-
-    def test_spec_checklist_and_plan(self):
-        tests = [c["test"] for c in self.disk["spec_checklist"]]
-        for t in ("H2", "Gate 1 (Holm over {H2, H4})", "preliminary H1 view", "top 2–3 techniques per tier"):
-            self.assertIn(t, tests)
-        self.assertEqual(self.disk["plan"]["H2"], G1.H2_RULE)
-        self.assertRegex(self.disk["git_commit"], "^[0-9a-f]{40}$")
-
-    def test_report_numbers_from_record(self):
-        self.assertIn("# Stage 1 analysis (Task 1.10)", self.report)
-        self.assertIn(f"observed {self.disk['h2']['observed']:.3f}", self.report)
-        self.assertIn("best LLM `t1-sft`", self.report)
-
-    def test_rerun_refused_write_once(self):
-        with self.assertRaisesRegex(AR.Refused, "once only: .* exists"):
-            self.st.run(out=str(self.out))
+        runs = self.st.spec["configs"][cid]["runs"]
+        return runs[[r["seed"] for r in runs].index(seed)]
 
 
 class TestGuards(StudyCase):
-    """Every guard, one test each (README *Analysis run* lists them)."""
+    """Every phase-1 guard, one test each (README *Analysis run* lists them)."""
 
-    # 1. analysis manifest
+    # analysis manifest and selection binding
     def test_not_analysis_run(self):
         m = json.loads(self.st.manifest.read_text())
         m["analysis_run"], m["selected_configs"] = False, None
@@ -449,31 +682,112 @@ class TestGuards(StudyCase):
         self.st.manifest.write_text(json.dumps(m))
         self.refused("analysis_run is not true")
 
+    def test_manifest_not_finished(self):
+        m = json.loads(self.st.manifest.read_text())
+        m["status"] = "failed"
+        self.st.manifest.write_text(json.dumps(m))
+        self.refused("status 'failed', expected 'finished'")
+
+    def test_selected_configs_list_refused(self):
+        m = json.loads(self.st.manifest.read_text())
+        m["selected_configs"] = sorted(CONFIGS)
+        self.st.manifest.write_text(json.dumps(m))
+        self.refused("selected_configs must be an object")
+
+    def test_selected_entry_malformed(self):
+        m = json.loads(self.st.manifest.read_text())
+        m["selected_configs"]["t1-gbt"]["runs"]["0"] = {"run_id": "x"}
+        self.st.manifest.write_text(json.dumps(m))
+        self.refused("runs.0 must be {run_id, manifest_sha256}")
+
     def test_dataset_not_in_manifest(self):
         self.st.write_manifest(datasets=[p for k, p in self.st.paths.items() if k != ("real", 2)])
         self.refused("analysis manifest: real tier-2 file")
 
-    # 2. selection on validation only
     def test_extra_config_refused(self):
-        self.st.write_manifest(selected=sorted(set(CONFIGS) - {"t1-zeroshot"}))
+        self.st.write_selected(edit=lambda s: s.pop("t1-zeroshot"))
+        self.st.write_manifest()
         self.refused("extra ['t1-zeroshot'], missing []")
 
     def test_missing_config_refused(self):
-        self.st.write_manifest(selected=sorted(CONFIGS) + ["t1-dpo"])
+        self.st.write_selected(edit=lambda s: s.update({"t1-dpo": dict(s["t1-sft"])}))
+        self.st.write_manifest()
         self.refused("extra [], missing ['t1-dpo']")
+
+    def test_run_bound_to_selected_run(self):
+        self.st.write_selected(edit=lambda s: s["t1-sft"]["runs"]["2"].update(manifest_sha256="a" * 64))
+        self.st.write_manifest()
+        self.refused("selection binding: configuration 't1-sft' seed 2")
+
+    def test_seeds_must_be_selected_seeds(self):
+        self.st.spec["configs"]["t1-gbt"]["runs"][0]["seed"] = 7
+        self.st.save_spec()
+        self.refused("seeds [7] are not the selected runs' seeds [0]")
+
+    def test_seed_listed_twice(self):
+        self.st.spec["configs"]["t1-gbt"]["runs"].append(dict(self.st.spec["configs"]["t1-gbt"]["runs"][0]))
+        self.st.save_spec()
+        self.refused("lists a seed twice")
 
     def test_trained_arm_needs_five_seeds(self):
         self.st.spec["configs"]["t1-sft"]["runs"].pop()
         self.st.save_spec()
+        self.st.write_selected(edit=lambda s: s["t1-sft"]["runs"].pop("4"))
+        self.st.write_manifest()
         self.refused("has 4 seeds; the plan registers exactly 5")
 
+    def test_same_seed_values_across_trained_arms(self):
+        for r in self.st.spec["configs"]["t2-distill"]["runs"]:
+            r["seed"] += 10
+        self.st.save_spec()
+
+        def f(s):
+            s["t2-distill"]["runs"] = {str(int(k) + 10): v for k, v in s["t2-distill"]["runs"].items()}
+        self.st.write_selected(edit=f)
+        self.st.write_manifest()
+        self.refused("use different seed values")
+
+    def test_run_under_two_configs(self):
+        rd = self.st.runs[("t1-gbt", 0)]
+        self.run_cfg("t1-zeroshot")["run_dir"] = rd
+        self.st.save_spec()
+        self.st.write_selected(edit=lambda s: s["t1-zeroshot"].update(
+            technique="classical-raw", prompt_variant=None, base=None, runs=dict(s["t1-gbt"]["runs"])))
+        self.st.write_manifest()
+        self.refused("belongs to one configuration and seed")
+
+    def test_prompt_variant_bound(self):
+        self.st.write_selected(edit=lambda s: s["t1-zeroshot"].update(prompt_variant="4shot"))
+        self.st.write_manifest()
+        self.refused("prompt variant 'zeroshot', selected '4shot'")
+
+    def test_base_bound(self):
+        self.st.write_selected(edit=lambda s: s["t1-zeroshot"].update(base="Qwen/Qwen3-4B@x"))
+        self.st.write_manifest()
+        self.refused("selection binding: configuration 't1-zeroshot' seed 0 run")
+
+    def test_config_mixes_prompts(self):
+        forge_run(self.st, "t1-sft", 3, lambda m: m.update(prompt_sha256="f" * 64))
+        self.refused("mixes prompts")
+
     def test_val_run_must_be_validation(self):
-        rd = Path(self.st.runs[("t1-gbt", 0)])
-        m = json.loads((rd / "manifest.json").read_text())
-        m["datasets"].append({"path": self.st.paths[("test_sim", 1)], "sha256": sha(self.st.paths[("test_sim", 1)])})
-        m["analysis_run"], m["selected_configs"] = True, ["x"]
-        (rd / "manifest.json").write_text(json.dumps(m))
-        self.refused("analysis_run True; the selection evidence is a finished validation run")
+        forge_run(self.st, "t1-gbt", 0, lambda m: m.update(status="failed"))
+        self.refused("status 'failed', analysis_run False; the selection evidence")
+
+    def test_val_run_heldout_dataset(self):
+        def f(m):
+            m["datasets"].append({"path": self.st.paths[("test_sim", 1)], "sha256": sha(self.st.paths[("test_sim", 1)])})
+            m["analysis_run"], m["selected_configs"] = False, None
+        forge_run(self.st, "t1-gbt", 0, f)
+        self.refused("held-out dataset paths refused before analysis-run")
+
+    def test_val_run_heldout_dataset_under_analysis_flag(self):
+        def f(m):
+            m["datasets"].append({"path": self.st.paths[("test_sim", 1)], "sha256": sha(self.st.paths[("test_sim", 1)])})
+            m["analysis_run"], m["selected_configs"] = True, ["x"]
+            m["status"] = "finished"
+        forge_run(self.st, "t1-gbt", 0, f)
+        self.refused("analysis_run True; the selection evidence")
 
     def test_val_summary_bound(self):
         rd = Path(self.st.runs[("t1-gbt", 0)])
@@ -482,32 +796,325 @@ class TestGuards(StudyCase):
         (rd / "summary.json").write_text(json.dumps(s))
         self.refused("summary.json is not the summary its manifest bound")
 
-    def test_prediction_identity_must_match_run(self):
-        p = self.run_cfg("t1-gbt")["test_sim"]
-        preds = H.read_jsonl(p)
-        preds[0]["model_id"] = "other"
-        write_jsonl(Path(p), preds)
-        self.refused("is not its validation run's")
+    def test_val_bind_summary(self):
+        forge_run(self.st, "t1-gbt", 0, edit_summary=lambda s: s.update(predictions_sha256="0" * 64))
+        self.refused("harness summary predictions do not match")
 
-    # 3. once only
+    def test_val_allow_heldout(self):
+        forge_run(self.st, "t1-gbt", 0, edit_summary=lambda s: s.update(allow_heldout=True))
+        self.refused("harness summary with allow_heldout: true refused")
+
+    def test_val_one_group(self):
+        forge_run(self.st, "t1-gbt", 0, edit_summary=lambda s: s["groups"].append(dict(s["groups"][0])))
+        self.refused("2 summary groups")
+
+    def test_val_score_finite(self):
+        forge_run(self.st, "t1-gbt", 0, edit_summary=lambda s: s["groups"][0]["tier1"].update(macro_f1=None))
+        self.refused("no finite validation tier1.macro_f1")
+
+    def test_run_technique_must_match_config(self):
+        self.st.write_selected(edit=lambda s: s["t1-zeroshot"].update(technique="prompting-4shot"))
+        self.st.write_manifest()
+        self.refused("manifest technique 'prompting-zeroshot', the configuration says 'prompting-4shot'")
+
+    def test_common_validation_file(self):
+        other = write_jsonl(self.st.root / "split2" / "tier1" / "val.jsonl", self.st.val1[:10])
+        forge_run(self.st, "t1-zeroshot", 0,
+                  lambda m: m.update(datasets=[{"path": other, "sha256": sha(other)}]),
+                  lambda s: s.update(dataset_sha256={str(Path(other).resolve()): sha(other)},
+                                     dataset_resolved=[str(Path(other).resolve())]))
+        self.refused("scored on different validation files")
+
+    # lineage, comparator, D-24, D-19(ii)
+    def test_comparator_required(self):
+        del self.st.spec["h2_comparator"]
+        self.st.save_spec()
+        self.refused("missing ['h2_comparator']")
+
+    def test_comparator_in_set(self):
+        self.st.spec["h2_comparator"] = "sft"
+        self.st.save_spec()
+        self.refused("h2_comparator must be one of")
+
+    def test_comparator_must_match_manifest(self):
+        self.st.write_manifest(comparator=None)
+        self.refused("is not the analysis manifest's config.h2_comparator None")
+
+    def test_h2_arm_technique(self):
+        self.st.spec["h2_arms"]["rl"] = "t2-distill"
+        self.st.save_spec()
+        self.refused("h2_arms.rl 't2-distill' is tier 2 'distill-answer'; H2's rl arm is tier 2 'grpo'")
+
+    def test_gbt_is_tier1_classical(self):
+        self.st.spec["gbt_config"] = "t1-sft"
+        self.st.save_spec()
+        self.refused("gbt_config 't1-sft' is not a selected tier-1 classical configuration")
+
+    def test_tier2_config_is_llm(self):
+        self.st.spec["configs"]["t2-distill"]["model_class"] = "classical"
+        self.st.save_spec()
+        self.refused("a tier-2 configuration is an LLM")
+
+    def test_h4_rule_value(self):
+        self.st.spec["h4_rule"] = "bonferroni"
+        self.st.save_spec()
+        self.refused("h4_rule must be one of")
+
+    def test_h4_include_classical_required(self):
+        del self.st.spec["h4_include_classical"]
+        self.st.save_spec()
+        self.refused("missing ['h4_include_classical']")
+
+    def test_rl_arm_must_be_sft_warm_started(self):
+        for s in SEEDS5:
+            forge_run(self.st, "t2-grpo", s, lambda m: m["config"]["lineage"].update(warm_start={"technique": "distill"}))
+        self.refused("H2 RL arm: configuration 't2-grpo' seed 0")
+
+    def test_exploratory_arm_not_h2(self):
+        self.st.write_selected(edit=lambda s: s["t2-grpo"].update(exploratory=True))
+        self.st.write_manifest()
+        self.refused("is marked exploratory")
+
+    def test_matched_budget(self):
+        forge_run(self.st, "t2-distill", 2, lambda m: m["config"]["lineage"]["budget"].update(cap_gpu_hours=20.0))
+        self.refused("matched budget: the trained LLM arms record different total caps")
+
+    def test_cap_recorded(self):
+        forge_run(self.st, "t2-distill", 2, lambda m: m["config"]["lineage"].update(budget={}))
+        self.refused("records no lineage.budget.cap_gpu_hours")
+
+    def test_d24_required(self):
+        self.st.write_selected(edit=lambda s: s["t2-distill"].update(technique="distill-reasoning"))
+        self.st.spec["h2_comparator"] = "distill-reasoning"
+        self.st.save_spec()
+        self.st.write_manifest(comparator="distill-reasoning")
+        self.refused("D-24: a tier-2 distill-reasoning configuration is selected")
+
+    def test_d24_must_agree_with_runs(self):
+        for s in SEEDS5:
+            forge_run(self.st, "t2-distill", s, lambda m: m.update(technique="distill-reasoning"),
+                      lambda sm: [g.update(technique="distill-reasoning") for g in sm["groups"]], rebind=False)
+        self.st.write_selected(edit=lambda s: s["t2-distill"].update(technique="distill-reasoning"))
+        self.st.write_manifest(comparator="distill-reasoning")
+        for s in SEEDS5:
+            for sp in AR.SPLITS:
+                self.st.hms[("t2-distill", s, sp)] = self.st.heldout_manifest("t2-distill", s, sp,
+                                                                             self.st.preds[("t2-distill", s, sp)])
+        self.st.write_spec()
+        self.st.spec.update(h2_comparator="distill-reasoning", d24_tier2_distill_reasoning="b")
+        self.st.save_spec()
+        with mock.patch.object(AR, "score_file", side_effect=AssertionError("scored")):
+            self.refused("D-24: 't2-distill' seed 0 validation: d24 'b'")
+
+    def test_d19ii_tier1_distill_reasoning(self):
+        for s in SEEDS5:
+            forge_run(self.st, "t1-sft", s, lambda m: (m.update(technique="distill-reasoning"),
+                                                        m["config"].update(reading="first-token")),
+                      lambda sm: [g.update(technique="distill-reasoning") for g in sm["groups"]], rebind=False)
+        self.st.write_selected(edit=lambda s: s["t1-sft"].update(technique="distill-reasoning"))
+        self.st.write_manifest()
+        self.refused("D-19(ii): configuration 't1-sft' seed 0")
+
+    # calibration
+    def test_tier1_run_without_calibration(self):
+        t = json.loads(self.st.calibrated.read_text())
+        t["rows"] = [r for r in t["rows"] if not (r["technique"] == "sft" and r["seed"] == 3)]
+        self.st.calibrated.write_text(json.dumps(t))
+        self.refused("calibration: configuration 't1-sft' seed 3")
+
+    def test_calibration_row_twice(self):
+        t = json.loads(self.st.calibrated.read_text())
+        t["rows"].append(dict(t["rows"][0]))
+        self.st.calibrated.write_text(json.dumps(t))
+        self.refused("2 rows in")
+
+    def test_calibration_row_for_other_manifest(self):
+        t = json.loads(self.st.calibrated.read_text())
+        t["rows"][0]["source"]["manifest_sha256"] = "f" * 64
+        self.st.calibrated.write_text(json.dumps(t))
+        self.refused("0 rows in")
+
+    def test_T_all_positive(self):
+        t = json.loads(self.st.calibrated.read_text())
+        t["rows"][0]["T_all"] = -1.0
+        self.st.calibrated.write_text(json.dumps(t))
+        self.refused("is not a positive number")
+
+    def test_T_all_applied(self):
+        calls = []
+        orig = AR.CAL.apply_T_all
+
+        def spy(recs, t, und):
+            calls.append((recs[0]["model_id"], t))
+            return orig(recs, t, und)
+        with mock.patch.object(AR.CAL, "apply_T_all", side_effect=spy), \
+                mock.patch.object(AR, "analyses", side_effect=AR.Refused("stop after scoring")):
+            self.refused("stop after scoring")
+        self.assertIn((self.st.model_id("t1-sft", 4), 1.3 + 0.4), set(calls))
+        self.assertEqual(len(calls), (1 + 5 + 1) * 3)
+
+    # frozen digests, gate, latency
+    def test_lock_must_be_harness_lock(self):
+        other = self.st.root / "other.lock"
+        other.write_text(self.st.lock.read_text())
+        with mock.patch.object(H, "default_study_lock", return_value=str(other)):
+            with self.assertRaisesRegex(AR.Refused, "not the one the harness verifies"):
+                AR.score_phase(str(self.st.manifest), str(self.st.lock), str(self.st.inputs), _gate=self.st.gate)
+
+    def test_sim_test_digest(self):
+        self.st.write_lock(sim_test_tier2_sha256="0" * 64)
+        self.refused("frozen digest: test_sim tier-2 file")
+
+    def test_sim_lock_key_missing(self):
+        self.st.write_lock(sim_test_tier1_sha256=None)
+        self.refused("no sim_test_tier1_sha256")
+
+    def test_lock_key_ambiguous(self):
+        self.st.lock.write_text(self.st.lock.read_text() + f"sim_test_tier1_sha256: {'e' * 64}\n")
+        self.refused("ambiguous sim_test_tier1_sha256")
+
+    def test_lock_key_invalid_line(self):
+        self.st.lock.write_text(self.st.lock.read_text() + "sim_test_tier1_sha256: nothex\n")
+        self.refused("invalid sim_test_tier1_sha256 line")
+
+    def test_real_tier2_digest(self):
+        self.st.write_lock(real_set_tier2_tasks_sha256="1" * 64)
+        self.refused("frozen digest: real tier-2 file")
+
+    def test_sensitivity_digest(self):
+        self.st.write_lock(sens_test_tier2_sha256="2" * 64)
+        self.refused("frozen digest: sensitivity tier-2 file")
+
+    def test_snapshot_digest(self):
+        (self.st.snapdirs["test_sim"] / "extra.json").write_text("{}")
+        self.refused("frozen digest: test_sim snapshot set")
+
+    def test_snapshot_symlink(self):
+        (self.st.snapdirs["real"] / "link.json").symlink_to(self.st.snapdirs["real"] / "s01-rpi4-snap0.json")
+        self.refused("is a symbolic link")
+
+    def test_primary_and_sensitivity_item_sets_differ(self):
+        p = Path(self.st.paths[("sensitivity", 2)])
+        p.write_bytes(Path(self.st.paths[("test_sim", 2)]).read_bytes() + b"\n")
+        self.st.write_lock()
+        self.st.write_manifest()
+        self.refused("expected item-set digests are equal")
+
+    def test_gate_bin_required_in_production(self):
+        with self.st.lock_patch():
+            with self.assertRaisesRegex(AR.Refused, "--gate-bin"):
+                AR.score_phase(str(self.st.manifest), str(self.st.lock), str(self.st.inputs))
+
+    def test_unpinned_gate_refused(self):
+        fake = self.st.root / "labelgen"
+        fake.write_text("#!/bin/sh\n")
+        fake.chmod(0o755)
+        with self.st.lock_patch():
+            with self.assertRaisesRegex(AR.Refused, "gate: "):
+                AR.score_phase(str(self.st.manifest), str(self.st.lock), str(self.st.inputs), str(fake))
+        self.assertEqual(list(self.st.mdir.glob(AR.LEDGER_GLOB)), [])  # refused before any held-out read
+
+    def test_latency_needs_task22_file(self):
+        bad = self.st.root / "lat.json"
+        bad.write_text(json.dumps({"rpi4": 1e9, "jetson_8gb": 1e9}))
+        self.st.spec["h1_latency_results"] = str(bad)
+        self.st.save_spec()
+        self.refused("is not a Task 2.2 results file")
+
+    def test_val_file_is_frozen_file(self):
+        self.st.paths[("sensitivity", 1)] = self.st.val1_path
+        self.st.write_lock()
+        self.refused("validation file is a frozen held-out file")
+
+    # held-out generation manifests
+    def hm(self, cid, seed, split, edit):
+        p = self.st.heldout_manifest(cid, seed, split, self.st.preds[(cid, seed, split)], edit)
+        self.run_cfg(cid, seed)[split]["manifest"] = p
+        self.st.save_spec()
+
+    def test_heldout_manifest_predictions_sha(self):
+        self.hm("t1-sft", 1, "test_sim", lambda c: c.update(predictions_sha256="0" * 64))
+        self.refused("config.predictions_sha256 is not the predictions file's")
+
+    def test_heldout_manifest_validation_run(self):
+        self.hm("t1-sft", 1, "real", lambda c: c.update(validation_run={"run_id": "x", "manifest_sha256": "y"}))
+        self.refused("config.validation_run does not name its validation run")
+
+    def test_heldout_manifest_reading(self):
+        self.hm("t2-grpo", 2, "test_sim", lambda c: c.update(chat_template={"kwargs": {"enable_thinking": True}}))
+        self.refused("config.chat_template differs from the validation run's")
+
+    def test_heldout_manifest_adapter(self):
+        self.hm("t2-grpo", 2, "real", lambda c: c.update(adapter={"sha256": "0" * 64}))
+        self.refused("adapter sha256 differs")
+
+    def test_heldout_manifest_confirmatory_field(self):
+        self.hm("t1-sft", 0, "test_sim", lambda c: c.pop("confirmatory"))
+        self.refused("config.confirmatory must be a boolean")
+
+    def test_heldout_manifest_calibration(self):
+        self.hm("t1-sft", 0, "test_sim", lambda c: c.update(calibration="temperature"))
+        self.refused("held-out predictions are raw")
+
+    def test_heldout_manifest_dataset(self):
+        p = self.st.preds[("t1-gbt", 0, "real")]
+        vm = self.st.run_manifest("t1-gbt", 0)
+        with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
+            m = T.create_manifest(run_id="x", repo_dir=REPO, dataset_paths=[self.st.paths[("test_sim", 1)]],
+                                  config={"predictions_sha256": sha(p), "confirmatory": True, "calibration": "none",
+                                          "validation_run": {"run_id": vm["run_id"],
+                                                             "manifest_sha256": sha(Path(self.st.runs[("t1-gbt", 0)])
+                                                                                    / "manifest.json")}},
+                                  seed=0, technique=vm["technique"], tier=1, model_id=vm["model_id"],
+                                  student_checkpoint_id=None, student_checkpoint_revision=None, wall_time_seconds=0,
+                                  gpu_hours=0, started_at="2026-01-01T00:00:00+00:00",
+                                  ended_at="2026-01-01T00:00:00+00:00", status="finished", prompt_text="prompt-t1-gbt",
+                                  analysis_run=True, selected_configs_path=str(self.st.sel_path))
+        out = self.st.root / "bad.manifest.json"
+        T.write_manifest(out, m)
+        self.run_cfg("t1-gbt")["real"]["manifest"] = str(out)
+        self.st.save_spec()
+        self.refused("datasets are not exactly the split's frozen file")
+
+    def test_heldout_manifest_nonconfirmatory_recorded(self):
+        self.hm("t2-distill", 3, "test_sim", lambda c: c.update(confirmatory=False))
+        with mock.patch.object(AR, "analyses", side_effect=lambda ctx, *a: (_ for _ in ()).throw(
+                AR.Refused("reasons " + json.dumps(ctx["configs"]["t2-distill"]["not_confirmatory"])))):
+            self.refused("seed 3 test_sim generation manifest confirmatory false")
+
+    # once only and the ledger
     def test_predictions_listed_twice(self):
-        self.run_cfg("t1-zeroshot")["real"] = self.run_cfg("t1-zeroshot")["test_sim"]
+        self.run_cfg("t1-zeroshot")["real"] = dict(self.run_cfg("t1-zeroshot")["test_sim"])
         self.st.save_spec()
         self.refused("once only: predictions")
 
-    def test_out_exists(self):
-        out = self.st.root / "o.json"
-        out.write_text("{}")
-        self.refused("exists; the analysis record is write-once", out=str(out))
+    def test_output_exists(self):
+        self.st.mdir.mkdir(parents=True, exist_ok=True)
+        (self.st.mdir / AR.FINAL_REPORT).write_text("x")
+        self.refused("exists; the analysis outputs are write-once")
 
-    def test_report_exists(self):
-        rep = self.st.root / "r.md"
-        rep.write_text("x")
-        self.refused("exists; the analysis record is write-once", report_path=str(rep))
-        self.assertFalse((self.st.root / "results" / "stage1" / "analysis.json").exists())
+    def test_refusal_after_scoring_is_recorded_and_final(self):
+        with mock.patch.object(AR, "analyses", side_effect=AR.Refused("boom after scoring")):
+            self.refused("boom after scoring")
+        ev = self.st.ledger()
+        self.assertEqual([(e["event"], e.get("state")) for e in ev], [("start", None), ("end", "refused")])
+        self.assertEqual(ev[1]["step"], "analyses")
+        self.assertEqual(ev[1]["n_scored"], 51)
+        self.assertIn("boom after scoring", ev[1]["error"])
+        self.refused("already holds an analysis ledger")
+        self.assertFalse((self.st.mdir / AR.ITEMS_DIR).exists())
+
+    def test_second_manifest_in_same_dir_refused(self):
+        with mock.patch.object(AR, "analyses", side_effect=AR.Refused("stop")):
+            self.refused("stop")
+        self.st.write_manifest(comparator=COMPARATOR)  # same content, new file: still one ledger per directory
+        m = json.loads(self.st.manifest.read_text())
+        m["run_id"] = "stage1-analysis-2"
+        self.st.manifest.write_text(json.dumps(m))
+        self.refused("already holds an analysis ledger")
 
     def test_input_changed_while_read(self):
-        target = self.run_cfg("t1-gbt")["real"]
+        target = self.st.preds[("t1-gbt", 0, "real")]
         orig = AR.score_file
 
         def touch(*a, **kw):
@@ -518,117 +1125,54 @@ class TestGuards(StudyCase):
         with mock.patch.object(AR, "score_file", side_effect=touch):
             self.refused("once only: input(s) changed while the run read them")
 
-    # 4. frozen digests
-    def test_lock_must_be_harness_lock(self):
-        other = self.st.root / "other.lock"
-        other.write_text(self.st.lock.read_text())
-        with mock.patch.object(H, "default_study_lock", return_value=str(other)):
-            with self.assertRaisesRegex(AR.Refused, "not the one the harness verifies"):
-                AR.run(str(self.st.manifest), str(self.st.lock), str(self.st.inputs), str(self.st.root / "o.json"),
-                       gate=self.st.gate)
+    def test_scores_the_hashed_bytes(self):
+        """A dataset flipped on disk after it was hashed is not what gets scored: the copy is."""
+        orig = AR.H.load_dataset
+        path = self.st.paths[("test_sim", 1)]
+        seen = []
 
-    def test_sim_test_digest(self):
-        self.st.write_lock(sim_test_tier2_sha256="0" * 64)
-        self.refused("frozen digest: test_sim tier-2 file")
+        def flip(paths, *a, **kw):
+            seen.extend(paths)
+            Path(path).write_text("garbage\n")
+            return orig(paths, *a, **kw)
+        with mock.patch.object(AR.H, "load_dataset", side_effect=flip), \
+                mock.patch.object(AR, "analyses", side_effect=AR.Refused("stop after scoring")):
+            msg = self.refused("once only: input(s) changed")
+        self.assertIn("dataset.test_sim.tier1", msg)
+        self.assertTrue(all(not str(p).startswith(str(self.st.root)) for p in seen))
 
-    def test_sim_lock_key_missing(self):
-        self.st.write_lock(sim_test_tier1_sha256=None)
-        self.refused("no sim_test_tier1_sha256")
+    # real data, coverage, sensitivity
+    def test_real_explain_predictions_refused(self):
+        p = self.st.preds[("t2-grpo", 0, "real")]
+        preds = H.read_jsonl(p)
+        preds.append(tier2_pred(explain_rec(self.st.real1[1]), preds[0]["model_id"], "grpo", 0, 0.8, 0.9))
+        write_jsonl(Path(p), preds)
+        self.hm("t2-grpo", 0, "real", None)
+        self.refused("real Explain items are refused by the harness")
 
-    def test_real_tier2_digest(self):
-        self.st.write_lock(real_set_tier2_tasks_sha256="1" * 64)
-        self.refused("frozen digest: real tier-2 file")
+    def test_incomplete_predictions_refused(self):
+        p = self.st.preds[("t1-sft", 1, "test_sim")]
+        write_jsonl(Path(p), H.read_jsonl(p)[:-1])
+        self.hm("t1-sft", 1, "test_sim", None)
+        self.refused("every model answers every item once")
 
-    def test_sensitivity_digest(self):
-        self.st.write_lock(sens_test_tier2_sha256="2" * 64)
-        self.refused("frozen digest: sensitivity tier-2 file")
+    def test_prediction_identity_must_match_run(self):
+        p = self.st.preds[("t1-gbt", 0, "test_sim")]
+        preds = H.read_jsonl(p)
+        preds[0]["model_id"] = "other"
+        write_jsonl(Path(p), preds)
+        self.hm("t1-gbt", 0, "test_sim", None)
+        self.refused("is not its validation run's")
 
-    def test_primary_and_sensitivity_item_sets_differ(self):
-        p = Path(self.st.paths[("sensitivity", 2)])
-        p.write_bytes(Path(self.st.paths[("test_sim", 2)]).read_bytes() + b"\n")  # same items, other bytes
-        self.st.write_lock()
-        self.st.write_manifest()
-        self.refused("expected item-set digests are equal")
-
-    # 5. calibration
-    def test_tier1_run_without_calibration(self):
-        t = json.loads(self.st.calibrated.read_text())
-        t["rows"] = [r for r in t["rows"] if not (r["technique"] == "sft" and r["seed"] == 3)]
-        self.st.calibrated.write_text(json.dumps(t))
-        self.refused("calibration: configuration 't1-sft' seed 3")
-
-    def test_calibration_row_for_other_manifest(self):
-        t = json.loads(self.st.calibrated.read_text())
-        t["rows"][0]["source"]["manifest_sha256"] = "f" * 64
-        self.st.calibrated.write_text(json.dumps(t))
-        self.refused("0 rows in")
-
-    def test_T_all_applied(self):
-        calls = []
-        orig = AR.CAL.apply_T_all
-
-        def spy(recs, t, und):
-            calls.append((recs[0]["model_id"], t))
-            return orig(recs, t, und)
-        with mock.patch.object(AR.CAL, "apply_T_all", side_effect=spy):
-            with mock.patch.object(AR.G1, "h2_test", side_effect=AR.Refused("stop after scoring")):
-                self.refused("stop after scoring")
-        got = {(m, t) for m, t in calls}
-        self.assertIn((self.st.model_id("t1-sft", 4), 1.3 + 0.4), got)
-        self.assertEqual(len(calls), (1 + 5 + 1) * 3)  # every tier-1 run x test_sim, real, sensitivity
-
-    # comparator, lineage, D-24
-    def test_comparator_required(self):
-        del self.st.spec["h2_comparator"]
+    def test_sensitivity_needed_for_h2_arms(self):
+        self.run_cfg("t2-distill", 2)["sensitivity"] = None
         self.st.save_spec()
-        self.refused("has no `h2_comparator`")
+        self.refused("sensitivity: configuration 't2-distill' seed 2")
 
-    def test_comparator_must_match_manifest(self):
-        self.st.write_manifest(comparator=None)
-        self.refused("is not the analysis manifest's config.h2_comparator None")
-
-    def test_rl_arm_must_be_sft_warm_started(self):
-        for s in SEEDS5:
-            rd = Path(self.st.runs[("t2-grpo", s)])
-            m = json.loads((rd / "manifest.json").read_text())
-            m["config"]["lineage"]["warm_start"] = {"technique": "distill-answer"}
-            (rd / "manifest.json").write_text(json.dumps(m))
-        self.refused("H2 RL arm: configuration 't2-grpo' seed 0")
-
-    def test_matched_budget(self):
-        rd = Path(self.st.runs[("t2-distill", 2)])
-        m = json.loads((rd / "manifest.json").read_text())
-        m["config"]["lineage"]["budget"]["cap_gpu_hours"] = 20.0
-        (rd / "manifest.json").write_text(json.dumps(m))
-        self.refused("matched budget: the trained LLM arms record different total caps")
-
-    def test_d24_required_for_tier2_distill_reasoning(self):
-        self.st.spec["configs"]["t2-distill"]["technique"] = "distill-reasoning"
-        self.st.spec["h2_comparator"] = "distill-reasoning"
+    def test_sensitivity_needed_for_gbt_and_best_llm(self):
+        self.run_cfg("t1-sft", 4)["sensitivity"] = None
         self.st.save_spec()
-        self.st.write_manifest(comparator="distill-reasoning")
-        self.refused("D-24: a tier-2 distill-reasoning configuration is selected")
-
-    def test_d19ii_tier1_distill_reasoning_read_after_reasoning(self):
-        self.st.spec["configs"]["t1-sft"]["technique"] = "distill-reasoning"
-        self.st.save_spec()
-        for s in SEEDS5:
-            def tech(x):
-                x["technique"] = "distill-reasoning"
-            forge_run(self.st.runs[("t1-sft", s)], lambda m: (tech(m), m["config"].update(reading="first-token")),
-                      lambda sm: [tech(g) for g in sm["groups"]])
-        self.refused("D-19(ii): configuration 't1-sft' seed 0")
-
-    def test_audit_arm_must_be_h2_checkpoint(self):
-        a = json.loads(self.st.audit.read_text())
-        a["arms"]["d"]["model_id"] = "someone-else"
-        self.st.audit.write_text(json.dumps(a))
-        self.refused("audit: arm 'd' (distill) has model_id 'someone-else'")
-
-    def test_run_technique_must_match_config(self):
-        self.st.spec["configs"]["t1-zeroshot"]["technique"] = "prompting-4shot"
-        self.st.save_spec()
-        self.refused("manifest technique 'prompting-zeroshot', the configuration says 'prompting-4shot'")
+        self.refused("sensitivity: configuration 't1-sft' (H1's GBT or validation-best LLM arm)")
 
     def test_real_target_needs_h1_stratum(self):
         recs = [dict(r) for r in self.st.real1]
@@ -638,51 +1182,101 @@ class TestGuards(StudyCase):
         write_jsonl(Path(self.st.paths[("real", 2)]), tasks)
         self.st.write_lock()
         self.st.write_manifest()
-        with mock.patch.object(AR.G1, "h2_test", side_effect=lambda *a, **k: None):  # skip H2's bootstrap
-            self.refused("H4 tier 1: a real tier-1 record has no h1_stratum")
+        for (cid, s, sp) in list(self.st.hms):
+            if sp == "real":
+                self.st.hms[(cid, s, sp)] = self.st.heldout_manifest(cid, s, sp, self.st.preds[(cid, s, sp)])
+        self.st.write_spec()
+        self.refused("H4 tier 1: a real tier-1 record has no h1_stratum")
 
-    # real data
-    def test_real_explain_predictions_refused(self):
-        p = self.run_cfg("t2-grpo")["real"]
-        preds = H.read_jsonl(p)
-        ex = explain_rec(self.st.real1[1])
-        preds.append(tier2_pred(ex, preds[0]["model_id"], "grpo", 0, 0.8, 0.9))
-        write_jsonl(Path(p), preds)
-        self.refused("real Explain items are refused by the harness")
+    def test_exploratory_grpo_excluded_from_selection(self):
+        """A GRPO configuration warm-started from distillation is exploratory: out of selection and H4 by default."""
+        cfg = {"t2-grpo-d": (2, "grpo", "llm", SEEDS5, "cite", 0.99, 0.9, 0.9)}
+        st = Study(Path(self._td.name) / "x", configs=cfg)
+        st.root.mkdir()
+        st.build()
+        for s in SEEDS5:
+            forge_run(st, "t2-grpo-d", s, lambda m: m["config"]["lineage"].update(warm_start={"technique": "distill"}))
+        captured = {}
 
-    def test_incomplete_predictions_refused(self):
-        p = self.run_cfg("t1-sft", 1)["test_sim"]
-        write_jsonl(Path(p), H.read_jsonl(p)[:-1])
-        self.refused("every model answers every item once")
+        def grab(ctx, rows, *a):
+            captured["sel"] = AR.selection_on_validation(
+                ctx["configs"], {c for c in ctx["configs"] if not ctx["configs"][c]["exploratory"]})
+            raise AR.Refused("stop")
+        with mock.patch.object(AR, "analyses", side_effect=grab):
+            with self.assertRaisesRegex(AR.Refused, "stop"):
+                st.score()
+        self.assertEqual(captured["sel"]["tier2"]["best_llm"], "t2-grpo")
+        self.assertEqual(captured["sel"]["excluded_exploratory"], ["t2-grpo-d"])
 
-    def test_sensitivity_needed_for_h2_arms(self):
-        self.run_cfg("t2-distill", 2)["sensitivity"] = None
-        self.st.save_spec()
-        self.refused("sensitivity: configuration 't2-distill' seed 2")
+
+class TestTechniqueFamily(unittest.TestCase):
+    def test_variants_collapse(self):
+        cfgs = {c: {"tier": 1, "technique": t, "model_class": "llm", "exploratory": False, "val_scores": {0: v}}
+                for c, t, v in (("a", "prompting-zeroshot", 0.9), ("b", "prompting-4shot", 0.8),
+                                ("c", "sft", 0.7), ("d", "distill-answer", 0.6), ("e", "distill-reasoning", 0.65))}
+        sel = AR.selection_on_validation(cfgs, set(cfgs))["tier1"]
+        self.assertEqual(sel["top_techniques"], ["prompting", "sft", "distill"])
+        self.assertEqual(sel["techniques_ranked"][2]["best_config"], "e")
+        self.assertEqual([r["config"] for r in sel["configs_ranked"]], ["a", "b", "c", "e", "d"])
 
 
 class TestCLI(StudyCase):
+    def cli(self, *extra):
+        err = io.StringIO()
+        with self.st.lock_patch(), contextlib.redirect_stderr(err):
+            rc = AR.main(["score", "--manifest", str(self.st.manifest), "--study-lock", str(self.st.lock),
+                          "--inputs", str(self.st.inputs), *extra])
+        return rc, err.getvalue()
+
     def test_refusal_exit_2_no_traceback(self):
         self.st.write_lock(sim_test_tier2_sha256="0" * 64)
-        err = io.StringIO()
-        with mock.patch.object(H, "default_study_lock", return_value=str(self.st.lock)), \
-                contextlib.redirect_stderr(err):
-            rc = AR.main(["--manifest", str(self.st.manifest), "--study-lock", str(self.st.lock),
-                          "--inputs", str(self.st.inputs), "--out", str(self.st.root / "o.json")])
+        rc, err = self.cli("--gate-bin", "x")
         self.assertEqual(rc, 2)
-        self.assertIn("analysis_run: frozen digest", err.getvalue())
-        self.assertNotIn("Traceback", err.getvalue())
-        self.assertFalse((self.st.root / "o.json").exists())
+        self.assertIn("analysis_run: ", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_malformed_specs_exit_2(self):
+        good = json.loads(json.dumps(self.st.spec))
+        cases = [
+            ("not an object", lambda s: [1]),
+            ("audit-like arms list", lambda s: s.update(h2_arms=["t2-grpo"])),
+            ("datasets list", lambda s: s["datasets"].update(test_sim=[1])),
+            ("run_dir int", lambda s: s["configs"]["t1-gbt"]["runs"][0].update(run_dir=5)),
+            ("seed bool", lambda s: s["configs"]["t1-gbt"]["runs"][0].update(seed=True)),
+            ("tier str", lambda s: s["configs"]["t1-gbt"].update(tier="1")),
+            ("unknown key", lambda s: s.update(extra=1)),
+            ("split entry str", lambda s: s["configs"]["t1-gbt"]["runs"][0].update(real="p.jsonl")),
+            ("name_cells null", lambda s: s.update(name_cells=None)),
+            ("h4_include_classical str", lambda s: s.update(h4_include_classical="yes")),
+            ("configs empty", lambda s: s.update(configs={})),
+            ("runs empty", lambda s: s["configs"]["t1-gbt"].update(runs=[])),
+        ]
+        for name, f in cases:
+            with self.subTest(name):
+                s = json.loads(json.dumps(good))
+                r = f(s)
+                self.st.inputs.write_text(json.dumps(r if r is not None and not isinstance(r, dict) else s))
+                rc, err = self.cli("--gate-bin", "x")
+                self.assertEqual(rc, 2, err)
+                self.assertIn("analysis_run: inputs", err)
+                self.assertNotIn("Traceback", err)
+        self.st.inputs.write_text("{not json")
+        rc, err = self.cli("--gate-bin", "x")
+        self.assertEqual(rc, 2)
+        self.assertIn("not readable strict JSON", err)
 
     def test_gate_unavailable_exit_2(self):
-        err = io.StringIO()
-        with mock.patch.object(H, "default_study_lock", return_value=str(self.st.lock)), \
-                contextlib.redirect_stderr(err):
-            rc = AR.main(["--manifest", str(self.st.manifest), "--study-lock", str(self.st.lock),
-                          "--inputs", str(self.st.inputs), "--out", str(self.st.root / "o.json"),
-                          "--gate-bin", str(self.st.root / "no-labelgen")])
+        rc, err = self.cli("--gate-bin", str(self.st.root / "no-labelgen"))
         self.assertEqual(rc, 2)
-        self.assertIn("labelgen binary", err.getvalue())
+        self.assertIn("gate: ", err)
+
+    def test_phase2_without_phase1_exit_2(self):
+        err = io.StringIO()
+        with self.st.lock_patch(), contextlib.redirect_stderr(err):
+            rc = AR.main(["audit", "--manifest", str(self.st.manifest), "--study-lock", str(self.st.lock),
+                          "--audit-key", "k", "--audit-score", "s"])
+        self.assertEqual(rc, 2)
+        self.assertIn("run phase 1 (score) first", err.getvalue())
 
 
 if __name__ == "__main__":

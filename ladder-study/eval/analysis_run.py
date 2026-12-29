@@ -1,70 +1,58 @@
-"""P-07a: the Stage-1 analysis run (plan Task 1.10) -- one entry point, one write-once record.
+"""P-07a: the Stage-1 analysis run (plan Task 1.10), in two phases bound by one ledger.
 
-    python ladder-study/eval/analysis_run.py --manifest results/stage1/analysis/manifest.json \
-        --study-lock ladder-study/STUDY.lock --inputs results/stage1/analysis/inputs.json \
-        --out results/stage1/analysis.json [--report results/stage1/report.md] [--gate-bin labelgen] \
-        [--h4-rule d13|holm]
+    # phase 1: score every held-out file once, run every test; Gate 1 not final (audit pending)
+    python ladder-study/eval/analysis_run.py score --manifest results/stage1/manifest.json \
+        --study-lock ladder-study/STUDY.lock --inputs results/stage1/inputs.json --gate-bin <pinned labelgen>
+    # audit.py sample / rate / score on phase 1's H2 items files, then
+    # phase 2: add the gate-gaming audit; recompute from phase 1's rows (no re-scoring); final record
+    python ladder-study/eval/analysis_run.py audit --manifest results/stage1/manifest.json \
+        --study-lock ladder-study/STUDY.lock --audit-key <key.json> --audit-score <audit.py score output>
 
-Given the validation-selected configurations (an analysis-run ``track`` manifest) and their already-produced
-held-out simulated test, real and sensitivity prediction files, it scores every file once through the harness and
-runs every Task 1.10 test by calling the existing modules (``harness``, ``calibrate.apply_T_all``, ``gate1``,
-``h4``, ``stats``, ``track``). It computes nothing those modules compute; it wires them and refuses inputs that
-would make the wiring wrong. Library: ``run(...)``; CLI exit 2 on a refusal, with a message and no traceback.
+Everything is written next to the analysis manifest (``D``): the ledger ``<run_id>.<sha16>.analysis-ledger.jsonl``,
+``analysis-items/`` (every scored file's harness rows), ``analysis-phase1.json`` + ``report-phase1.md``, and after
+phase 2 ``analysis.json`` + ``report.md`` (the plan's ``results/stage1/report.md`` when D is ``results/stage1``).
+Each is write-once. The module computes nothing the other modules compute: it wires ``harness``,
+``calibrate.apply_T_all``, ``gate1``, ``h4``, ``stats``, ``track`` and ``audit`` and refuses inputs that would make the
+wiring wrong. CLI exit 2 on a refusal, with a message and no traceback.
 
 Frozen plan text implemented (``small-models-review-ladder-plan.md``, frozen 2026-12-04; quoted in ``PLAN``):
+Task 1.10 (all five bullets); Gate 1; §Falsification thresholds rows H1, H2, H4; §Multiplicity (Holm, Selection,
+Scope); §Primary metrics (tier 1); §Pre-registered secondary analyses (strata incl. mixed-name-cell, calibration,
+gate-gaming audit, generator sensitivity); §Budgets (seeds, matched budget); Task 1.8 (H2's RL arm, the exploratory
+GRPO-from-distill arm); the tracking rule "test predictions are scored once ... in a separate analysis run that names
+them". Decisions applied: D-13, D-15, D-16, D-17, D-19(ii), D-20. Open decisions as parameters with no silent
+default: D-25(a) ``h2_comparator``, D-26 ``h4_include_classical``, D-24 ``d24_tier2_distill_reasoning``; D-25(b)
+``h4_rule`` (default ``d13`` as gate1 has it).
 
-* Task 1.10: "Evaluate all models on simulated held-out families and on the frozen real set"; "Test H2 and H4
-  exactly as pre-registered (H4 on the Stage-1 configurations, simulated held-out vs real)"; "Report the Stage-1
-  tier-1 comparison against GBT as a preliminary H1 view (H1 itself is tested at Gate 2)"; "Record the best tier-1
-  LLM and the best tier-2 LLM (these go to Stage 3 for H3 regardless of Gate 2)"; "Identify the top 2–3 techniques
-  per tier".
-* Gate 1: "H2 and H4 outcomes recorded in `knowledge/_meta/log.md`; decide (with supervisor) which techniques go to
-  Stage 2" -- this module writes the record; the log entry and the decision stay with the lead and supervisor.
-* §Falsification thresholds, rows H2 and H4 (``gate1.H2_RULE``, ``PLAN["H4"]``), H1 (``PLAN["H1"]``).
-* §Multiplicity: "Gate 1 = {H2, H4}, Holm at α = 0.05 ... **Selection:** H3's and H5's "best" model is chosen on
-  simulated validation data (training families) and then tested once ... **Scope:** H2's claim extends to the real
-  testbed only if H4 holds for tier 2."
-* §Pre-registered secondary analyses: the gate-gaming audit ("reported next to H2") and "Generator sensitivity
-  (exploratory): H1's GBT and best-LLM arms and H2's two arms on the `--hidden-exact-p 0` held-out set."
-* §Budgets: "Seeds: 5 in Stage 1"; "Matched budget: every Stage-1 LLM arm gets the same **total** GPU-hour cap";
-  Task 1.8: "GRPO from the Task 1.5 gold-label SFT checkpoint of the same seed" (H2's RL arm).
-* Task 0.x tracking rule: "test predictions are scored once, for the configurations selected on validation, in a
-  separate analysis run that names them".
+**Score once, per study (tamper-evident, not tamper-proof).** Before any held-out file is read, phase 1 creates the
+ledger with ``O_CREAT|O_EXCL``; a second phase-1 attempt for this analysis manifest, or for any analysis manifest in
+the same directory, is refused whatever else changed. Every attempt appends its start (input digests) and its end
+(completed, or refused at step X after scoring N files, with the message). Phase 2 needs phase 1 completed, reads the
+rows phase 1 wrote (re-hashed against phase 1's record) and never scores; it may be retried after a refusal (it
+reads no new data) and is refused once completed. Someone who deletes the ledger defeats this; the ledger and the
+records are committed with the study's private log, which is the audit trail.
 
-Decisions applied (backlog §2): D-13 (Holm at Gate 1; ``gate1``), D-15 (two-sided bounds; ``gate1``,
-``stats.h1_verdict``), D-16 (each tier-1 run's own ``T_all`` from validation, ``calibrate.apply_T_all``), D-17
-(H4 tier 1 ranked by macro-F1; Brier rank descriptive), D-19(ii) (a tier-1 distill-reasoning run must have been
-scored after the reasoning), D-20 (the real tier-2 task file is checked against ``real_set_tier2_tasks_sha256``).
-Open decisions are parameters with no silent default: D-25(a) the H2 comparator (``h2_comparator``, required, and
-equal to the analysis manifest's ``config.h2_comparator``, so it was recorded before scoring); D-25(b) ``h4_rule``
-(default ``"d13"``, as ``gate1`` has it); D-24 (``d24_tier2_distill_reasoning``, required when a tier-2
-distill-reasoning configuration is selected).
+**Two phases (the audit).** ``audit.py sample`` draws from harness items-out rows of one ``(model_id, technique)``
+per arm plus that run's predictions file and the dataset, so it needs this run's scored rows first. Phase 1 writes
+them (``analysis-items/``); the audit key must name, per H2 arm, the items file of one seed (same sha256 as phase 1
+wrote), the predictions sha256 phase 1 scored for that seed, the frozen held-out tier-2 file, ``n = 100``,
+``allow_heldout``, a non-draft rubric whose sha256 the score output repeats; the score output must be the key's
+(blinded sha256, n, arms). A confirmatory Gate-1 record exists only after phase 2.
 
-Guards (each refusal is ``Refused`` naming the guard; ``README.md`` *Analysis run* lists them with their tests):
+**Confirmatory status propagates.** The Gate-1 block is labelled non-confirmatory (with every reason) when any run
+it uses (H2's arms, H4's configurations; validation run or held-out generation manifest) records ``confirmatory``
+other than true (a classical run, whose runner records no such field, is accepted and noted), the gate is not the
+pinned release or was injected, D-24 is ``a`` for an arm it uses, or the audit is pending (phase 1).
 
-1. the analysis manifest is a valid analysis run (``analysis_run: true``, non-empty ``selected_configs``,
-   ``track.validate_heldout``); every held-out dataset file used is one of its datasets, same sha256;
-2. selection on validation only: the configurations scored are exactly ``selected_configs`` (no extra, none
-   missing); each run is bound to a finished validation run (``track`` manifest, not an analysis run, no held-out
-   dataset, its summary bound by ``track.bind_summary``); every trained LLM arm has exactly 5 seeds;
-3. once only: ``--out`` and ``--report`` must not exist; a predictions file (by path or content) may appear once;
-   every input is re-hashed after scoring and a change is refused;
-4. frozen digests: the held-out simulated tier-1/tier-2 test files, the real candidates and real tier-2 task file,
-   and the sensitivity files match ``STUDY.lock``; the STUDY.lock given is the one the harness verifies real data
-   against; the primary and ``--hidden-exact-p 0`` expected item-set digests differ;
-5. tier-1 calibration: every tier-1 run needs its ``calibrated.json`` row (same model, technique, seed and source
-   manifest sha256); test/real/sensitivity predictions are rescaled with its ``T_all`` before the P(causal)
-   metrics; forced-choice metrics use the raw rows (temperature scaling keeps the forced choice, calibrate.py's
-   docstring; the record counts any item where it did not).
+STUDY.lock keys read (``LOCK_KEYS``, ``SNAPSHOT_LOCK_KEYS``): ``real_set_candidates_sha256``,
+``real_set_tier2_tasks_sha256``, ``real_set_snapshots_sha256`` (``realset/README.md`` *Freeze procedure*), and six for
+the simulated sets that STUDY.lock does not hold yet (``sim_test_tier{1,2}_sha256``, ``sens_test_tier{1,2}_sha256``,
+``sim_test_snapshots_sha256``, ``sens_test_snapshots_sha256``): until they are added (a lock-only commit, a logged
+deviation), every run is refused. Snapshot sets are hashed by the freeze procedure's rule (``snapshot_set_sha256``).
 
-STUDY.lock keys read (``LOCK_KEYS``): ``real_set_candidates_sha256`` and ``real_set_tier2_tasks_sha256``
-(``realset/README.md``, *Freeze procedure*), and four keys for the simulated sets that STUDY.lock does not hold yet
-(``sim_test_tier1_sha256``, ``sim_test_tier2_sha256``, ``sens_test_tier1_sha256``, ``sens_test_tier2_sha256``):
-until they are added (a lock-only commit), every run is refused.
-
-Real Explain items are not scored: the harness refuses them until it checks them against
-``real_set_tier2_tasks_sha256`` (``eval/README.md``, *Explain refused until a pin*), so the real tier-2 task file is
-hashed against the lock and only its review tasks are scored (H4 tier 2 and H2 use review grounded-correct).
+Not here (P-07): figures (``results/stage1/figures/``) and real Explain items, which the harness refuses until it
+checks them against ``real_set_tier2_tasks_sha256``; the real tier-2 file is hashed against the lock and only its
+review tasks are scored.
 """
 
 from __future__ import annotations
@@ -73,12 +61,15 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import sys
 import tempfile
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Mapping, Optional
+from typing import Optional
 
 import numpy as np
 
@@ -105,18 +96,34 @@ SPLITS = ("test_sim", "real", "sensitivity")
 TRAINED_TECHNIQUES = frozenset({"sft", "distill-answer", "distill-reasoning", "dpo", "grpo"})
 REGISTERED_SEEDS = G1.REGISTERED_SEEDS  # §Budgets "Seeds: 5 in Stage 1"; Tasks 1.5-1.8 "5 seeds"
 MODEL_CLASSES = ("llm", "classical")
-H1_POPULATION = ("pod_pod_same", "pod_node_same", "pod_node_cross", "node_node")  # plan H1 row
-D24_OPTIONS = {"a": "thinking off, not confirmatory (P-09's current setting)",
-               "b": "thinking on, confirmatory"}
+H1_POPULATION = ("pod_pod_same", "pod_node_same", "pod_node_cross", "node_node")  # plan row H1
+AUDIT_N = 100  # §Pre-registered secondary analyses: "100 random test answers per tier-2 arm"
+D24_OPTIONS = {"a": "thinking off, not confirmatory (P-09's current setting)", "b": "thinking on, confirmatory"}
 LOCK_KEYS = {
-    ("test_sim", 1): "sim_test_tier1_sha256",
-    ("test_sim", 2): "sim_test_tier2_sha256",
-    ("sensitivity", 1): "sens_test_tier1_sha256",
-    ("sensitivity", 2): "sens_test_tier2_sha256",
-    ("real", 1): "real_set_candidates_sha256",
-    ("real", 2): "real_set_tier2_tasks_sha256",
+    ("test_sim", 1): "sim_test_tier1_sha256", ("test_sim", 2): "sim_test_tier2_sha256",
+    ("sensitivity", 1): "sens_test_tier1_sha256", ("sensitivity", 2): "sens_test_tier2_sha256",
+    ("real", 1): "real_set_candidates_sha256", ("real", 2): "real_set_tier2_tasks_sha256",
 }
-SHA256 = re.compile(r"[0-9a-f]{64}")
+SNAPSHOT_LOCK_KEYS = {"test_sim": "sim_test_snapshots_sha256", "sensitivity": "sens_test_snapshots_sha256",
+                      "real": "real_set_snapshots_sha256"}
+# what a held-out generation manifest must repeat from its validation run's config (when the validation run has it)
+COMPARED_CONFIG = ("variant", "reading", "decoding", "chat_template", "checkpoint_id", "student", "letter_rule",
+                   "renderer", "prompt")
+HELDOUT_MANIFEST_FIELDS = (
+    "a valid track manifest, status finished, analysis_run true (track.validate_heldout)",
+    "datasets: exactly the split's frozen file (sha256 equal)",
+    "config.predictions_sha256 = the predictions file's sha256",
+    "model_id, technique, seed, tier, prompt_sha256, student_checkpoint_id/revision = the validation run's",
+    "config.validation_run = {run_id, manifest_sha256} of the validation run",
+    "config.confirmatory: a boolean",
+    f"config.{{{', '.join(COMPARED_CONFIG)}}} and config.adapter.sha256 equal to the validation run's, where it has them",
+    "config.calibration starting with 'none' (raw predictions; T_all is applied here)",
+)
+PHASE1_RECORD, PHASE1_REPORT = "analysis-phase1.json", "report-phase1.md"
+FINAL_RECORD, FINAL_REPORT = "analysis.json", "report.md"
+ITEMS_DIR = "analysis-items"
+LEDGER_GLOB = "*.analysis-ledger.jsonl"
+SHA_RE = re.compile(r"[0-9a-f]{64}")
 
 PLAN = {
     "task_1_10": ["Evaluate all models on simulated held-out families and on the frozen real set",
@@ -138,6 +145,8 @@ PLAN = {
     "H1": "H1 | For **every** tier-1 LLM arm X of Stages 1–2 (intersection-union, no selection step): ΔF1 = F1(X) − "
           "F1(GBT) and ΔBrier = Brier(GBT) − Brier(X) on the real H1 population (`pod_pod_same`, `pod_node_same`, "
           "`pod_node_cross`, `node_node`); latency ratio on RPi4 and Jetson 8 GB (Task 2.2)",
+    "real_intervals": "All real-set intervals use a **clustered bootstrap** (10 000 resamples; sessions resampled, "
+                      "then planted configurations within session).",
     "multiplicity": G1.MULTIPLICITY_RULE,
     "selection": "**Selection:** H3's and H5's \"best\" model is chosen on simulated validation data (training "
                  "families) and then tested once with a fixed paired test; H1 has no selection step.",
@@ -146,9 +155,13 @@ PLAN = {
     "audit": G1.AUDIT_RULE,
     "sensitivity": "Generator sensitivity (exploratory): H1's GBT and best-LLM arms and H2's two arms on the "
                    "`--hidden-exact-p 0` held-out set.",
+    "secondaries": "Reported for every stage they apply to; not hypothesis tests. Strata: every tier-1 metric per "
+                   "`h1_stratum` and for the mixed-name-cell stratum ... Calibration: bias-corrected ECE for every "
+                   "tier-1 model; ECE and Brier for every RL arm in both tiers.",
     "seeds": "Seeds: 5 in Stage 1",
     "matched_budget": "Matched budget: every Stage-1 LLM arm gets the same **total** GPU-hour cap ... DPO and RL "
                       "start from the Task 1.5 gold-label SFT checkpoint (never from the distilled model)",
+    "exploratory_arm": "Exploratory extra arm: GRPO from the Task 1.6 distilled checkpoint (not part of H2)",
     "tier1_primary": "Tier 1: macro-F1 of the forced binary choice and the **Brier score** of P(causal) ... "
                      "Forced choice = P(causal) ≥ 0.5 ... **Brier score** (after 2-fold scenario-disjoint "
                      "temperature scaling on validation) is H1's calibration criterion",
@@ -166,23 +179,32 @@ DECISIONS = {
     "D-20": "at A-12 the real tier-2 task file is hashed into STUDY.lock (real_set_tier2_tasks_sha256).",
 }
 OPEN_DECISIONS = {
-    "D-25(a)": "H2's distillation comparator: taken as the required `h2_comparator` input (no default).",
+    "D-25(a)": "H2's distillation comparator: the required `h2_comparator` input, equal to the analysis manifest's "
+               "config.h2_comparator (no default).",
     "D-25(b)": "H4 overlap reading: `h4_rule`, default 'd13' as gate1 has it; both verdicts are reported.",
-    "D-24": "tier-2 distill-reasoning scoring: required `d24_tier2_distill_reasoning` when such a configuration "
-            "is selected.",
-    "top_techniques_rule": "The plan does not say on which data the top 2–3 techniques are identified; this run "
-                           "ranks them on validation scores (no selection on test), technique score = the best "
-                           "seed-averaged validation score of its configurations; whether 2 or 3 go to Stage 2 is "
-                           "the Gate-1 decision.",
+    "D-24": "tier-2 distill-reasoning scoring: required `d24_tier2_distill_reasoning` when such a configuration is "
+            "selected; it must agree with the runs' recorded thinking mode.",
+    "D-26": "H4 'Stage-1 configurations (technique × prompt variant)': whether the classical configurations are "
+            "in H4 is the required `h4_include_classical` (no default).",
+    "exploratory_arm": "The exploratory GRPO-from-distill arm (selected_configs `exploratory: true`, or a GRPO run "
+                       "warm-started from anything but SFT) is excluded from H2, H4 and selection unless "
+                       "`include_exploratory_arms` is true (default false, recorded).",
+    "top_techniques_rule": "The plan does not say on which data the top 2–3 techniques are identified; they are "
+                           "ranked on validation (no selection on test), each technique by its best validation "
+                           "configuration; prompt variants collapse into their technique (`technique_family`); "
+                           "whether 2 or 3 go to Stage 2 is the Gate-1 decision.",
     "best_llm_metric": "Best LLM on validation by the tier's primary ranking metric: tier 1 macro-F1 (D-17's "
                        "reading), tier 2 tier2_review grounded-correct (H2's endpoint).",
-    "h4_configurations": "H4's 'Stage-1 configurations' are taken to be the selected configurations of the tier, "
-                         "classical ones included (the selected_configs list is the authority).",
-    "h1_preliminary_population": "The preliminary H1 view uses the simulated held-out test rows of the four H1 "
-                                 "strata (H1's own population is real; H1 is tested at Gate 2).",
-    "simulated_lock_keys": "STUDY.lock has no keys for the simulated test and sensitivity files; this run reads "
-                           "sim_test_tier{1,2}_sha256 and sens_test_tier{1,2}_sha256, to be added in a lock-only "
-                           "commit before the run.",
+    "seed_values": "The plan fixes the seed count (5), not the values; every trained configuration of a tier must "
+                   "use the same 5 seed values.",
+    "audit_seed": "audit.py treats an arm as one (model_id, technique), and P-09's model_ids are per checkpoint, so "
+                  "the audit samples one seed's checkpoint per H2 arm; which seed is the audit key's choice and is "
+                  "recorded.",
+    "simulated_lock_keys": "STUDY.lock has no keys for the simulated test, sensitivity and snapshot sets; this run "
+                           "reads sim_test_tier{1,2}_sha256, sens_test_tier{1,2}_sha256, sim_test_snapshots_sha256 "
+                           "and sens_test_snapshots_sha256, to be added in a lock-only commit (a logged deviation).",
+    "forced_choice_check": "n_forced_choice_changed_by_T_all is recorded per file and any non-zero count is put in "
+                           "report.md; the plan says nothing about it, so it is not a refusal.",
 }
 
 
@@ -192,22 +214,28 @@ class Refused(RuntimeError):
 
 # --- small helpers --------------------------------------------------------------------------------------------------
 
-def _sha256_bytes(b: bytes) -> str:
+def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-def _read(path: str, what: str) -> bytes:
+def _read(path, what: str) -> bytes:
     try:
         return Path(path).read_bytes()
-    except OSError as e:
+    except (OSError, TypeError) as e:
         raise Refused(f"cannot read {what} {path}: {e}") from e
 
 
-def _json(path: str, what: str):
+def _loads(data: bytes, where: str):
+    """Strict JSON (repeated keys refused) from exactly the bytes that were hashed."""
     try:
-        return A.strict_json(path)
-    except (OSError, A.AuditError, UnicodeDecodeError) as e:
-        raise Refused(f"{what} {path}: not readable strict JSON ({e})") from e
+        return A.strict_loads(data.decode("utf-8"), where)
+    except (A.AuditError, UnicodeDecodeError) as e:
+        raise Refused(f"{where}: not readable strict JSON ({e})") from e
+
+
+def _json_file(path, what: str) -> tuple:
+    data = _read(path, what)
+    return _loads(data, f"{what} {path}"), _sha(data)
 
 
 def _jsonl(path: str, data: bytes) -> list:
@@ -217,31 +245,48 @@ def _jsonl(path: str, data: bytes) -> list:
         raise Refused(str(e)) from e
 
 
-def _resolved(path: str) -> str:
+def _resolved(path) -> str:
     return str(Path(path).resolve())
 
 
-def lock_sha256(lock_path: str, key: str) -> str:
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def lock_sha256(lock_text: str, key: str, lock_path: str = "STUDY.lock") -> str:
     """The sha256 a STUDY.lock line ``<key>: <64 hex>`` pins, by the harness's rule for
     ``real_set_candidates_sha256``: every line starting with the key must be well formed, repeated lines must agree,
     at least one must exist."""
     pat = re.compile(rf"^\s*{re.escape(key)}:\s*([0-9a-fA-F]{{64}})\s*$")
     values = []
-    try:
-        with open(lock_path, encoding="utf-8") as f:
-            for line in f:
-                if line.lstrip().startswith(key + ":"):
-                    m = pat.fullmatch(line.rstrip("\n"))
-                    if not m:
-                        raise Refused(f"frozen digest: invalid {key} line in {lock_path}")
-                    values.append(m.group(1).lower())
-    except OSError as e:
-        raise Refused(f"frozen digest: cannot read STUDY.lock {lock_path}: {e}") from e
+    for line in lock_text.splitlines():
+        if line.lstrip().startswith(key + ":"):
+            m = pat.fullmatch(line)
+            if not m:
+                raise Refused(f"frozen digest: invalid {key} line in {lock_path}")
+            values.append(m.group(1).lower())
     if not values:
         raise Refused(f"frozen digest: no {key} in {lock_path} (the file is not frozen in STUDY.lock)")
     if len(set(values)) != 1:
         raise Refused(f"frozen digest: ambiguous {key} in {lock_path}")
     return values[0]
+
+
+def snapshot_set_sha256(directory: str) -> str:
+    """The freeze procedure's snapshot-set hash (``realset/README.md``): from the directory's parent,
+    ``find <dir> -type f -name '*.json' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256``. A symbolic link
+    is refused (``find -type f`` would not cover it)."""
+    root = Path(directory)
+    if not root.is_dir() or root.is_symlink():
+        raise Refused(f"snapshots: {directory} is not a directory")
+    rels = []
+    for p in root.rglob("*"):
+        if p.is_symlink():
+            raise Refused(f"snapshots: {p} is a symbolic link; the frozen hash does not cover it")
+        if p.is_file() and p.name.endswith(".json"):
+            rels.append(f"{root.name}/{p.relative_to(root).as_posix()}")
+    lines = "".join(f"{_sha((root.parent / r).read_bytes())}  {r}\n" for r in sorted(rels, key=lambda s: s.encode()))
+    return _sha(lines.encode())
 
 
 def _clean(x):
@@ -256,81 +301,217 @@ def _clean(x):
     return x
 
 
-# --- inputs ---------------------------------------------------------------------------------------------------------
-
-def load_analysis_manifest(path: str) -> tuple[dict, str, list]:
-    """The analysis-run manifest: valid, an analysis run with non-empty selected configs; returns (manifest, sha256,
-    the selected configuration ids)."""
-    data = _read(path, "analysis manifest")
+def _write_once(path: Path, text: str) -> str:
+    """Atomic write-once: a temporary file in the same directory, linked to ``path`` (fails if it exists)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
-        m = json.loads(data.decode("utf-8"))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError as e:
+            raise Refused(f"once only: {path} appeared while the run computed; nothing written") from e
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return _sha(text.encode("utf-8"))
+
+
+def technique_family(technique: str) -> str:
+    """Prompt variants collapse into their technique for the "top techniques" ranking (plan: "technique × prompt
+    variant"): prompting-zeroshot/4shot/constrained/cite → prompting; distill-answer/reasoning → distill;
+    classical-* → classical; otherwise the technique itself."""
+    for fam in ("prompting", "distill", "classical"):
+        if technique == fam or technique.startswith(fam + "-"):
+            return fam
+    return technique
+
+
+# --- the ledger -----------------------------------------------------------------------------------------------------
+
+class Ledger:
+    """Append-only JSON lines next to the analysis manifest (module docstring, *Score once*)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    @classmethod
+    def create(cls, path: Path, start: dict) -> "Ledger":
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError as e:
+            raise Refused(f"once only: {path} exists; this analysis manifest has already been scored") from e
+        os.close(fd)
+        led = cls(path)
+        led.append(start)
+        return led
+
+    def append(self, event: dict) -> None:
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(_clean({"at": _now(), **event}), sort_keys=True) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def events(self) -> list:
+        return _jsonl(str(self.path), _read(self.path, "ledger"))
+
+
+def ledger_path(manifest_path: str, manifest: dict, manifest_sha: str) -> Path:
+    return Path(manifest_path).resolve().parent / f"{manifest['run_id']}.{manifest_sha[:16]}.analysis-ledger.jsonl"
+
+
+# --- spec shape (every malformed spec is a Refused, never a traceback) ----------------------------------------------
+
+def _type(x, types, where: str, nullable: bool = False):
+    if x is None and nullable:
+        return x
+    if types is int:
+        ok = isinstance(x, int) and not isinstance(x, bool)
+    elif types is bool:
+        ok = isinstance(x, bool)
+    else:
+        ok = isinstance(x, types)
+    if not ok:
+        raise Refused(f"inputs: {where} must be {types.__name__}{' or null' if nullable else ''}, got "
+                      f"{type(x).__name__}")
+    return x
+
+
+def _keys(d: dict, required: set, optional: set, where: str) -> None:
+    missing, unknown = sorted(required - set(d)), sorted(set(d) - required - optional)
+    if missing or unknown:
+        raise Refused(f"inputs: {where}: missing {missing}, unknown {unknown}")
+
+
+SPEC_REQUIRED = {"h2_comparator", "h2_arms", "gbt_config", "h4_include_classical", "datasets", "calibrated",
+                 "name_cells", "h1_latency_results", "configs"}
+SPEC_OPTIONAL = {"h4_rule", "include_exploratory_arms", "d24_tier2_distill_reasoning"}
+
+
+def check_spec_shape(spec) -> None:
+    _type(spec, dict, "the spec")
+    _keys(spec, SPEC_REQUIRED, SPEC_OPTIONAL, "the spec")
+    _type(spec["h2_comparator"], str, "h2_comparator")
+    arms = _type(spec["h2_arms"], dict, "h2_arms")
+    _keys(arms, {"rl", "distill"}, set(), "h2_arms")
+    for r in ("rl", "distill"):
+        _type(arms[r], str, f"h2_arms.{r}")
+    _type(spec["gbt_config"], str, "gbt_config")
+    _type(spec["h4_include_classical"], bool, "h4_include_classical")
+    _type(spec.get("include_exploratory_arms", False), bool, "include_exploratory_arms")
+    _type(spec.get("h4_rule", "d13"), str, "h4_rule")
+    _type(spec.get("d24_tier2_distill_reasoning"), str, "d24_tier2_distill_reasoning", nullable=True)
+    ds = _type(spec["datasets"], dict, "datasets")
+    _keys(ds, set(SPLITS), set(), "datasets")
+    for split in SPLITS:
+        d = _type(ds[split], dict, f"datasets.{split}")
+        names = {"candidates", "tier2", "snapshots"} if split == "real" else {"tier1", "tier2", "snapshots"}
+        _keys(d, names, set(), f"datasets.{split}")
+        for k in names:
+            _type(d[k], str, f"datasets.{split}.{k}")
+    _type(spec["calibrated"], str, "calibrated")
+    nc = _type(spec["name_cells"], dict, "name_cells")
+    _keys(nc, {"simulated", "real"}, set(), "name_cells")
+    _type(nc["simulated"], str, "name_cells.simulated")
+    _type(nc["real"], str, "name_cells.real", nullable=True)
+    _type(spec["h1_latency_results"], str, "h1_latency_results", nullable=True)
+    configs = _type(spec["configs"], dict, "configs")
+    if not configs:
+        raise Refused("inputs: configs is empty")
+    for cid, c in configs.items():
+        _type(c, dict, f"configs.{cid}")
+        _keys(c, {"tier", "model_class", "runs"}, set(), f"configs.{cid}")
+        _type(c["tier"], int, f"configs.{cid}.tier")
+        _type(c["model_class"], str, f"configs.{cid}.model_class")
+        runs = _type(c["runs"], list, f"configs.{cid}.runs")
+        if not runs:
+            raise Refused(f"inputs: configs.{cid}.runs is empty")
+        for i, r in enumerate(runs):
+            w = f"configs.{cid}.runs[{i}]"
+            _type(r, dict, w)
+            _keys(r, {"seed", "run_dir", "test_sim", "real", "sensitivity"}, set(), w)
+            _type(r["seed"], int, f"{w}.seed")
+            _type(r["run_dir"], str, f"{w}.run_dir")
+            for split in SPLITS:
+                e = _type(r[split], dict, f"{w}.{split}", nullable=(split == "sensitivity"))
+                if e is not None:
+                    _keys(e, {"predictions", "manifest"}, set(), f"{w}.{split}")
+                    _type(e["predictions"], str, f"{w}.{split}.predictions")
+                    _type(e["manifest"], str, f"{w}.{split}.manifest")
+
+
+# --- the analysis manifest and the selection binding ----------------------------------------------------------------
+
+def load_analysis_manifest(path: str) -> tuple:
+    """(manifest, sha256, selected): a finished analysis run whose ``selected_configs`` binds every configuration
+    to its runs: ``{config_id: {technique, prompt_variant, base, runs: {seed: {run_id, manifest_sha256}}}}``."""
+    data = _read(path, "analysis manifest")
+    m = _loads(data, f"analysis manifest {path}")
+    try:
         T.validate_heldout(m)
-    except (UnicodeDecodeError, json.JSONDecodeError, T.TrackingError) as e:
+    except T.TrackingError as e:
         raise Refused(f"analysis manifest {path}: not a valid track manifest ({e})") from e
     if m.get("analysis_run") is not True:
         raise Refused(f"analysis manifest {path}: analysis_run is not true; test predictions are scored only in an "
                       "analysis run that names the validation-selected configurations")
-    sel = m.get("selected_configs")
-    if isinstance(sel, dict):
-        ids = list(sel)
-    elif isinstance(sel, list):
-        ids = sel
-    else:
-        ids = []
-    if not ids:
-        raise Refused(f"analysis manifest {path}: selected_configs is empty or missing")
-    if any(not isinstance(i, str) or not i for i in ids):
-        raise Refused(f"analysis manifest {path}: selected_configs must be configuration ids (strings), or an "
-                      "object keyed by them")
-    if len(set(ids)) != len(ids):
-        raise Refused(f"analysis manifest {path}: selected_configs lists a configuration twice")
     if m.get("status") != "finished":
         raise Refused(f"analysis manifest {path}: status {m.get('status')!r}, expected 'finished'")
-    return m, _sha256_bytes(data), sorted(ids)
+    sel = m.get("selected_configs")
+    if not isinstance(sel, dict) or not sel:
+        raise Refused(f"analysis manifest {path}: selected_configs must be an object config_id -> {{technique, "
+                      "prompt_variant, base, runs: {seed: {run_id, manifest_sha256}}}} (a list of ids does not bind "
+                      "a configuration to its runs)")
+    for cid, e in sel.items():
+        where = f"analysis manifest: selected_configs.{cid}"
+        if not isinstance(e, dict) or not {"technique", "prompt_variant", "base", "runs"} <= set(e):
+            raise Refused(f"{where} must give technique, prompt_variant, base and runs")
+        if not isinstance(e["technique"], str) or not isinstance(e["runs"], dict) or not e["runs"]:
+            raise Refused(f"{where}: technique must be a string and runs a non-empty object")
+        for k in ("prompt_variant", "base"):
+            if e[k] is not None and not isinstance(e[k], str):
+                raise Refused(f"{where}.{k} must be a string or null")
+        if "exploratory" in e and not isinstance(e["exploratory"], bool):
+            raise Refused(f"{where}.exploratory must be a boolean")
+        for s, r in e["runs"].items():
+            if not re.fullmatch(r"-?[0-9]+", str(s)) or not isinstance(r, dict) \
+                    or not isinstance(r.get("run_id"), str) or not SHA_RE.fullmatch(str(r.get("manifest_sha256"))):
+                raise Refused(f"{where}.runs.{s} must be {{run_id, manifest_sha256}} keyed by an integer seed")
+    return m, _sha(data), sel
 
 
-def _need(d: Mapping, key: str, where: str):
-    if not isinstance(d, Mapping) or key not in d:
-        raise Refused(f"inputs: {where} has no `{key}`")
-    return d[key]
-
-
-def check_spec(spec: dict, selected: list, manifest: dict) -> None:
-    """Shape of the inputs spec, the selection guard, the comparator and the seed counts."""
-    if not isinstance(spec, dict):
-        raise Refused("inputs: not a JSON object")
-    configs = _need(spec, "configs", "the spec")
-    if not isinstance(configs, dict) or not configs:
-        raise Refused("inputs: `configs` must be a non-empty object keyed by configuration id")
+def check_spec(spec: dict, selected: dict, manifest: dict) -> None:
+    """Selection binding, comparator, arms and seed counts (the shape is already checked)."""
+    configs = spec["configs"]
     extra, missing = sorted(set(configs) - set(selected)), sorted(set(selected) - set(configs))
     if extra or missing:
         raise Refused(f"selection on validation only: the configurations scored must be exactly the manifest's "
                       f"selected_configs; extra {extra}, missing {missing}")
     for cid, c in configs.items():
-        for k in ("tier", "technique", "model_class", "runs"):
-            _need(c, k, f"configuration {cid!r}")
-        if c["tier"] not in (1, 2) or isinstance(c["tier"], bool):
+        if c["tier"] not in (1, 2):
             raise Refused(f"inputs: configuration {cid!r}: tier must be 1 or 2")
         if c["model_class"] not in MODEL_CLASSES:
             raise Refused(f"inputs: configuration {cid!r}: model_class must be one of {MODEL_CLASSES}")
         if c["tier"] == 2 and c["model_class"] != "llm":
             raise Refused(f"inputs: configuration {cid!r}: a tier-2 configuration is an LLM")
-        runs = c["runs"]
-        if not isinstance(runs, list) or not runs:
-            raise Refused(f"inputs: configuration {cid!r}: `runs` must be a non-empty list")
-        seeds = []
-        for r in runs:
-            for k in ("seed", "run_dir", "test_sim", "real"):
-                _need(r, k, f"configuration {cid!r} run")
-            if not G1._is_seed(r["seed"]):
-                raise Refused(f"inputs: configuration {cid!r}: seed {r['seed']!r} is not an integer")
-            seeds.append(r["seed"])
+        seeds = [r["seed"] for r in c["runs"]]
         if len(set(seeds)) != len(seeds):
             raise Refused(f"inputs: configuration {cid!r} lists a seed twice")
-        if c["technique"] in TRAINED_TECHNIQUES and len(seeds) != REGISTERED_SEEDS:
-            raise Refused(f"seeds: configuration {cid!r} ({c['technique']}) has {len(seeds)} seeds; the plan "
-                          f"registers exactly {REGISTERED_SEEDS} (\"Seeds: 5 in Stage 1\"; Tasks 1.5-1.8 \"5 seeds\")")
-    comp = _need(spec, "h2_comparator", "the spec")
+        sel_seeds = sorted(int(s) for s in selected[cid]["runs"])
+        if sorted(seeds) != sel_seeds:
+            raise Refused(f"selection binding: configuration {cid!r} seeds {sorted(seeds)} are not the selected "
+                          f"runs' seeds {sel_seeds}")
+        if selected[cid]["technique"] in TRAINED_TECHNIQUES and len(seeds) != REGISTERED_SEEDS:
+            raise Refused(f"seeds: configuration {cid!r} ({selected[cid]['technique']}) has {len(seeds)} seeds; the "
+                          f"plan registers exactly {REGISTERED_SEEDS} (\"Seeds: 5 in Stage 1\"; Tasks 1.5-1.8)")
+    for tier in (1, 2):
+        sets = {cid: sorted(r["seed"] for r in configs[cid]["runs"]) for cid in configs
+                if configs[cid]["tier"] == tier and selected[cid]["technique"] in TRAINED_TECHNIQUES}
+        if len({tuple(v) for v in sets.values()}) > 1:
+            raise Refused(f"seeds: the trained tier-{tier} configurations use different seed values {sets}; the plan "
+                          "fixes the count, and every trained arm of a tier must use the same five seeds")
+    comp = spec["h2_comparator"]
     if comp not in G1.DISTILL_TECHNIQUES:
         raise Refused(f"comparator: h2_comparator must be one of {G1.DISTILL_TECHNIQUES} (D-25(a), no default), "
                       f"got {comp!r}")
@@ -338,27 +519,25 @@ def check_spec(spec: dict, selected: list, manifest: dict) -> None:
     if declared != comp:
         raise Refused(f"comparator: h2_comparator {comp!r} is not the analysis manifest's config.h2_comparator "
                       f"{declared!r}; the comparator is recorded in the manifest before the test set is scored")
-    arms = _need(spec, "h2_arms", "the spec")
-    if not isinstance(arms, dict) or set(arms) != {"rl", "distill"}:
-        raise Refused("inputs: h2_arms must map exactly 'rl' and 'distill' to configuration ids")
+    arms = spec["h2_arms"]
     for role, tech in (("rl", G1.RL_TECHNIQUE), ("distill", comp)):
         c = configs.get(arms[role])
         if c is None:
             raise Refused(f"inputs: h2_arms.{role} {arms[role]!r} is not a selected configuration")
-        if c["tier"] != 2 or c["technique"] != tech:
-            raise Refused(f"comparator: h2_arms.{role} {arms[role]!r} is tier {c['tier']} {c['technique']!r}; "
-                          f"H2's {role} arm is tier 2 {tech!r}")
-    gbt = _need(spec, "gbt_config", "the spec")
+        if c["tier"] != 2 or selected[arms[role]]["technique"] != tech:
+            raise Refused(f"comparator: h2_arms.{role} {arms[role]!r} is tier {c['tier']} "
+                          f"{selected[arms[role]]['technique']!r}; H2's {role} arm is tier 2 {tech!r}")
+        if selected[arms[role]].get("exploratory"):
+            raise Refused(f"H2 arms: {arms[role]!r} is marked exploratory (Task 1.8: \"not part of H2\")")
+    gbt = spec["gbt_config"]
     if gbt not in configs or configs[gbt]["tier"] != 1 or configs[gbt]["model_class"] != "classical":
         raise Refused(f"inputs: gbt_config {gbt!r} is not a selected tier-1 classical configuration")
-    if any(c["tier"] == 2 and c["technique"] == "distill-reasoning" for c in configs.values()):
+    if any(configs[c]["tier"] == 2 and selected[c]["technique"] == "distill-reasoning" for c in configs):
         if spec.get("d24_tier2_distill_reasoning") not in D24_OPTIONS:
             raise Refused(f"D-24: a tier-2 distill-reasoning configuration is selected; give "
                           f"d24_tier2_distill_reasoning as one of {sorted(D24_OPTIONS)} (open decision, no default)")
     if spec.get("h4_rule", "d13") not in G1.H4_RULES:
         raise Refused(f"inputs: h4_rule must be one of {G1.H4_RULES}")
-    for k in ("datasets", "calibrated", "audit"):
-        _need(spec, k, "the spec")
 
 
 def check_lock_is_harness_lock(lock_path: str) -> None:
@@ -369,18 +548,27 @@ def check_lock_is_harness_lock(lock_path: str) -> None:
 
 # --- validation runs ------------------------------------------------------------------------------------------------
 
-def load_val_run(run_dir: str, cid: str, c: dict, seed: int) -> dict:
-    """A finished validation run (the run the predictions came from): manifest, summary bound by content, the
-    validation score the selection used."""
+def _base(m: dict) -> Optional[str]:
+    return f"{m['student_checkpoint_id']}@{m['student_checkpoint_revision']}" if m.get("student_checkpoint_id") else None
+
+
+def load_val_run(run_dir: str, cid: str, c: dict, sel: dict, seed: int) -> dict:
+    """A finished validation run, bound to its selected_configs entry (run_id, manifest sha256, technique, prompt
+    variant, base), its summary bound by content, and the validation score the selection used."""
     rd = Path(run_dir)
     mf, sf, pf = rd / "manifest.json", rd / "summary.json", rd / "predictions.jsonl"
     where = f"configuration {cid!r} seed {seed} run {run_dir}"
-    mbytes = _read(str(mf), "run manifest")
+    mbytes = _read(mf, "run manifest")
+    msha = _sha(mbytes)
+    m = _loads(mbytes, f"validation run: {where}: manifest")
     try:
-        m = json.loads(mbytes.decode("utf-8"))
         T.validate_heldout(m)
-    except (UnicodeDecodeError, json.JSONDecodeError, T.TrackingError) as e:
+    except T.TrackingError as e:
         raise Refused(f"validation run: {where}: not a valid track manifest ({e})") from e
+    want = sel["runs"][str(seed)]
+    if m.get("run_id") != want["run_id"] or msha != want["manifest_sha256"]:
+        raise Refused(f"selection binding: {where}: run_id {m.get('run_id')!r} / manifest sha256 {msha[:12]}... is "
+                      f"not the selected run {want['run_id']!r} / {want['manifest_sha256'][:12]}...")
     if m["status"] != "finished" or m["analysis_run"]:
         raise Refused(f"validation run: {where}: status {m['status']!r}, analysis_run {m['analysis_run']!r}; the "
                       "selection evidence is a finished validation run")
@@ -388,77 +576,101 @@ def load_val_run(run_dir: str, cid: str, c: dict, seed: int) -> dict:
     if bad:
         raise Refused(f"validation run: {where}: its datasets include held-out paths {bad}; selection is on "
                       "validation only")
-    for f, want in (("tier", c["tier"]), ("technique", c["technique"]), ("seed", seed)):
-        if str(m[f]) != str(want) or (f == "seed" and m[f] != want):
-            raise Refused(f"validation run: {where}: manifest {f} {m[f]!r}, the configuration says {want!r}")
-    sbytes = _read(str(sf), "run summary")
-    if (m.get("harness_summary") or {}).get("sha256") != _sha256_bytes(sbytes):
+    for f, w in (("tier", c["tier"]), ("technique", sel["technique"]), ("seed", seed)):
+        if str(m[f]) != str(w) or (f == "seed" and m[f] != w):
+            raise Refused(f"validation run: {where}: manifest {f} {m[f]!r}, the configuration says {w!r}")
+    cfg = m.get("config") or {}
+    if cfg.get("variant") != sel["prompt_variant"]:
+        raise Refused(f"selection binding: {where}: prompt variant {cfg.get('variant')!r}, selected "
+                      f"{sel['prompt_variant']!r}")
+    if _base(m) != sel["base"]:
+        raise Refused(f"selection binding: {where}: base {_base(m)!r}, selected {sel['base']!r}")
+    sbytes = _read(sf, "run summary")
+    if (m.get("harness_summary") or {}).get("sha256") != _sha(sbytes):
         raise Refused(f"validation run: {where}: summary.json is not the summary its manifest bound")
+    summary = _loads(sbytes, f"validation run: {where}: summary")
     try:
-        summary = json.loads(sbytes.decode("utf-8"))
         T.bind_summary(m, summary, str(pf))
-    except (UnicodeDecodeError, json.JSONDecodeError, T.TrackingError) as e:
+    except T.TrackingError as e:
         raise Refused(f"validation run: {where}: {e}") from e
-    if summary.get("allow_heldout") is not False:
-        raise Refused(f"validation run: {where}: its summary was scored with allow_heldout")
     groups = [g for g in summary.get("groups", [])
               if g.get("model_id") == m["model_id"] and g.get("technique") == m["technique"] and g.get("seed") == seed]
     if len(groups) != 1:
         raise Refused(f"validation run: {where}: {len(groups)} summary groups for its model/technique/seed")
     g = groups[0]
-    if c["tier"] == 1:
-        val = (g.get("tier1") or {}).get("macro_f1")
-        metric = "tier1.macro_f1"
-    else:
-        val = (g.get("tier2_review") or {}).get("grounded_correct_rate")
-        metric = "tier2_review.grounded_correct_rate"
+    metric = "tier1.macro_f1" if c["tier"] == 1 else "tier2_review.grounded_correct_rate"
+    val = (g.get("tier1") or {}).get("macro_f1") if c["tier"] == 1 else \
+        (g.get("tier2_review") or {}).get("grounded_correct_rate")
     if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
         raise Refused(f"validation run: {where}: no finite validation {metric}")
-    cfg = m.get("config") or {}
-    return {"dir": run_dir, "manifest": m, "manifest_sha256": _sha256_bytes(mbytes),
-            "summary_sha256": _sha256_bytes(sbytes), "val_metric": metric, "val_score": float(val),
-            "model_id": m["model_id"], "confirmatory": cfg.get("confirmatory"),
-            "not_confirmatory_because": cfg.get("not_confirmatory_because")}
+    return {"dir": run_dir, "manifest": m, "manifest_sha256": msha, "val_metric": metric, "val_score": float(val),
+            "model_id": m["model_id"], "val_datasets": sorted(r["sha256"] for r in m["datasets"]),
+            "confirmatory": cfg.get("confirmatory"), "not_confirmatory_because": cfg.get("not_confirmatory_because")}
 
 
-def check_lineage(configs: dict, runs: dict, arms: dict) -> dict:
-    """What the rows cannot carry and P-07 checks from the run manifests (gate1 docstring): H2's RL arm warm-started
-    from the SFT checkpoint (not the exploratory GRPO-from-distill arm), equal total GPU-hour caps over the trained
-    LLM arms, and D-19(ii)'s after-reasoning reading for tier-1 distill-reasoning."""
-    caps = {}
+def check_runs(configs: dict, runs: dict, frozen: set) -> None:
+    """One run (and checkpoint) in at most one configuration and seed; a configuration's runs share their prompt;
+    every validation run of a tier was scored on the same validation file, which is no frozen held-out file."""
+    seen: dict = {}
+    for cid in runs:
+        prompts = {r["manifest"]["prompt_sha256"] for r in runs[cid].values()}
+        if len(prompts) > 1:
+            raise Refused(f"selection binding: configuration {cid!r} mixes prompts {sorted(map(str, prompts))}")
+        for seed, r in runs[cid].items():
+            for key in (r["manifest"]["run_id"], r["manifest_sha256"], r["model_id"], _resolved(r["dir"])):
+                if key in seen and seen[key] != (cid, seed):
+                    raise Refused(f"selection binding: {key!r} is under {seen[key]} and ({cid!r}, {seed}); one run "
+                                  "(and one checkpoint) belongs to one configuration and seed")
+                seen[key] = (cid, seed)
+    for tier in (1, 2):
+        vals = {(cid, s): tuple(r["val_datasets"]) for cid in runs if configs[cid]["tier"] == tier
+                for s, r in runs[cid].items()}
+        if len(set(vals.values())) > 1:
+            raise Refused(f"validation: the tier-{tier} runs were scored on different validation files; best-model "
+                          "selection needs one common validation set")
+        if any(set(v) & frozen for v in vals.values()):
+            raise Refused(f"validation: a tier-{tier} run's validation file is a frozen held-out file")
+
+
+def check_lineage(configs: dict, selected: dict, runs: dict, arms: dict) -> tuple:
+    """What rows cannot carry, checked from the run manifests (gate1 docstring): H2's RL arm warm-started from SFT,
+    equal total caps over the trained arms, D-19(ii) for tier-1 distill-reasoning (validation side). Returns
+    (lineage record, exploratory configuration ids)."""
+    caps, exploratory = {}, set()
     for cid, c in configs.items():
+        tech = selected[cid]["technique"]
+        if selected[cid].get("exploratory"):
+            exploratory.add(cid)
         for seed, run in runs[cid].items():
             cfg = run["manifest"].get("config") or {}
             lin = cfg.get("lineage") or {}
             where = f"configuration {cid!r} seed {seed}"
-            if c["technique"] in TRAINED_TECHNIQUES:
+            if tech in TRAINED_TECHNIQUES:
                 cap = (lin.get("budget") or {}).get("cap_gpu_hours")
                 if not isinstance(cap, (int, float)) or isinstance(cap, bool):
                     raise Refused(f"matched budget: {where}: its run records no lineage.budget.cap_gpu_hours")
                 caps[(cid, seed)] = float(cap)
-            if c["tier"] == 1 and c["technique"] == "distill-reasoning" and cfg.get("reading") != "after-reasoning":
+            if c["tier"] == 1 and tech == "distill-reasoning" and cfg.get("reading") != "after-reasoning":
                 raise Refused(f"D-19(ii): {where}: a tier-1 distill-reasoning run scored with reading "
                               f"{cfg.get('reading')!r}; it is read after the reasoning ends")
-            if cid == arms["rl"]:
+            if tech == "grpo":
                 ws = lin.get("warm_start")
-                if not isinstance(ws, dict) or ws.get("technique") != "sft":
+                from_sft = isinstance(ws, dict) and ws.get("technique") == "sft"
+                if cid == arms["rl"] and not from_sft:
                     raise Refused(f"H2 RL arm: {where}: warm start {ws!r}; H2's RL arm is GRPO from the Task 1.5 "
                                   "gold-label SFT checkpoint (the GRPO-from-distill arm is exploratory)")
+                if not from_sft:
+                    exploratory.add(cid)
     if len(set(caps.values())) > 1:
         raise Refused(f"matched budget: the trained LLM arms record different total caps "
                       f"{sorted(set(caps.values()))}; every Stage-1 LLM arm gets the same total cap")
-    return {"cap_gpu_hours": next(iter(caps.values())) if caps else None, "n_trained_runs": len(caps),
-            "h2_rl_warm_start": "sft"}
+    return ({"cap_gpu_hours": next(iter(caps.values())) if caps else None, "n_trained_runs": len(caps),
+             "h2_rl_warm_start": "sft"}, exploratory)
 
 
-def load_calibration(path: str, configs: dict, runs: dict) -> tuple[dict, dict]:
+def load_calibration(table, path: str, configs: dict, runs: dict) -> dict:
     """``calibrated.json`` (calibrate.py): each tier-1 run's ``T_all``, matched by model, technique, seed and the
-    source manifest's sha256. A run without a row is refused."""
-    data = _read(path, "calibrated.json")
-    try:
-        table = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
-        raise Refused(f"calibration: {path}: not JSON ({e})") from e
+    source manifest's sha256. A run without exactly one row is refused."""
     rows = table.get("rows") if isinstance(table, dict) else None
     if not isinstance(rows, list):
         raise Refused(f"calibration: {path}: not a calibrate.py calibrated.json (no rows)")
@@ -468,16 +680,101 @@ def load_calibration(path: str, configs: dict, runs: dict) -> tuple[dict, dict]:
             continue
         for seed, run in runs[cid].items():
             m = run["manifest"]
-            hit = [r for r in rows if r.get("model_id") == m["model_id"] and r.get("technique") == m["technique"]
-                   and r.get("seed") == seed and (r.get("source") or {}).get("manifest_sha256") == run["manifest_sha256"]]
+            hit = [r for r in rows if isinstance(r, dict) and r.get("model_id") == m["model_id"]
+                   and r.get("technique") == m["technique"] and r.get("seed") == seed
+                   and (r.get("source") or {}).get("manifest_sha256") == run["manifest_sha256"]]
             if len(hit) != 1:
                 raise Refused(f"calibration: configuration {cid!r} seed {seed} ({m['model_id']}): {len(hit)} rows in "
-                              f"{path} for its validation run; every tier-1 run needs its own T_all (D-16)")
+                              f"{path} for its validation run; every tier-1 run needs exactly one T_all (D-16)")
             t = hit[0].get("T_all")
             if not isinstance(t, (int, float)) or isinstance(t, bool) or not (math.isfinite(t) and t > 0):
                 raise Refused(f"calibration: configuration {cid!r} seed {seed}: T_all {t!r} is not a positive number")
             out[(cid, seed)] = float(t)
-    return out, {"path": path, "sha256": _sha256_bytes(data)}
+    return out
+
+
+def load_name_cells(data: bytes, path: str) -> dict:
+    """name_cells.py output parsed from the hashed bytes, with ``name_cells.load``'s check."""
+    d = _loads(data, f"name cells {path}")
+    if not isinstance(d, dict) or not isinstance(d.get("mixed"), list) or not isinstance(d.get("cells"), dict):
+        raise Refused(f"name cells {path}: not a name_cells.py file (want 'cells' and 'mixed')")
+    return {"mixed": set(d["mixed"]), "seen": set(d["cells"])}
+
+
+def load_latency(data: bytes, path: str) -> dict:
+    """A Task 2.2 latency results file: ``{"task": "2.2", "ratios": {"rpi4": x, "jetson_8gb": y}}`` (a ratio, or
+    ``{arm: ratio}``); free values in the spec are not accepted."""
+    d = _loads(data, f"latency results {path}")
+    if not isinstance(d, dict) or d.get("task") != "2.2" or not isinstance(d.get("ratios"), dict) \
+            or set(d["ratios"]) != set(S.H1_MACHINES):
+        raise Refused(f"latency: {path} is not a Task 2.2 results file with ratios for {list(S.H1_MACHINES)}")
+    return d["ratios"]
+
+
+# --- held-out generation manifests ----------------------------------------------------------------------------------
+
+def check_heldout_manifest(hm, where: str, run: dict, pred_sha: str, dataset_sha: str, tier: int,
+                           technique: str) -> dict:
+    """``HELDOUT_MANIFEST_FIELDS``: the held-out predictions' own generation manifest, bound to the selected
+    validation run (same checkpoint, prompt and reading)."""
+    try:
+        T.validate_heldout(hm)
+    except T.TrackingError as e:
+        raise Refused(f"held-out manifest: {where}: not a valid track manifest ({e})") from e
+    if hm["status"] != "finished" or hm["analysis_run"] is not True:
+        raise Refused(f"held-out manifest: {where}: status {hm['status']!r}, analysis_run {hm['analysis_run']!r}")
+    if [r["sha256"] for r in hm["datasets"]] != [dataset_sha]:
+        raise Refused(f"held-out manifest: {where}: datasets are not exactly the split's frozen file")
+    cfg = hm.get("config") or {}
+    if cfg.get("predictions_sha256") != pred_sha:
+        raise Refused(f"held-out manifest: {where}: config.predictions_sha256 is not the predictions file's")
+    vm, vcfg = run["manifest"], run["manifest"].get("config") or {}
+    for f in ("model_id", "technique", "seed", "tier", "prompt_sha256", "student_checkpoint_id",
+              "student_checkpoint_revision"):
+        if hm.get(f) != vm.get(f) or type(hm.get(f)) is not type(vm.get(f)):
+            raise Refused(f"held-out manifest: {where}: {f} {hm.get(f)!r} is not the validation run's {vm.get(f)!r}")
+    if cfg.get("validation_run") != {"run_id": vm["run_id"], "manifest_sha256": run["manifest_sha256"]}:
+        raise Refused(f"held-out manifest: {where}: config.validation_run does not name its validation run")
+    if not isinstance(cfg.get("confirmatory"), bool):
+        raise Refused(f"held-out manifest: {where}: config.confirmatory must be a boolean")
+    for k in COMPARED_CONFIG:
+        if k in vcfg and cfg.get(k) != vcfg[k]:
+            raise Refused(f"held-out manifest: {where}: config.{k} differs from the validation run's (the held-out "
+                          "predictions must come from the selected checkpoint, prompt and reading)")
+    va = (vcfg.get("adapter") or {}).get("sha256")
+    if va is not None and (cfg.get("adapter") or {}).get("sha256") != va:
+        raise Refused(f"held-out manifest: {where}: adapter sha256 differs from the validation run's")
+    cal = cfg.get("calibration")
+    method = cal.get("method") if isinstance(cal, dict) else cal
+    if not isinstance(method, str) or not method.lower().startswith("none"):
+        raise Refused(f"held-out manifest: {where}: config.calibration {method!r}; held-out predictions are raw "
+                      "(T_all is applied here)")
+    if tier == 1 and technique == "distill-reasoning" and cfg.get("reading") != "after-reasoning":
+        raise Refused(f"D-19(ii): {where}: held-out predictions read {cfg.get('reading')!r}, not after the reasoning")
+    return cfg
+
+
+def thinking(cfg: dict):
+    return ((cfg.get("chat_template") or {}).get("kwargs") or {}).get("enable_thinking")
+
+
+def check_d24(spec: dict, configs: dict, selected: dict, runs: dict, held: dict) -> None:
+    """D-24's value must agree with what the tier-2 distill-reasoning runs recorded."""
+    opt = spec.get("d24_tier2_distill_reasoning")
+    for cid, c in configs.items():
+        if c["tier"] != 2 or selected[cid]["technique"] != "distill-reasoning":
+            continue
+        for seed, run in runs[cid].items():
+            cfgs = [("validation", run["manifest"].get("config") or {})] + \
+                   [(split, held[(cid, seed, split)]) for split in SPLITS if (cid, seed, split) in held]
+            for what, cfg in cfgs:
+                th = thinking(cfg)
+                if opt == "a" and th is not False:
+                    raise Refused(f"D-24: {cid!r} seed {seed} {what}: d24 'a' (thinking off) but the run records "
+                                  f"enable_thinking {th!r}")
+                if opt == "b" and (th is not True or cfg.get("confirmatory") is not True):
+                    raise Refused(f"D-24: {cid!r} seed {seed} {what}: d24 'b' (thinking on, confirmatory) but the run "
+                                  f"records enable_thinking {th!r}, confirmatory {cfg.get('confirmatory')!r}")
 
 
 # --- datasets -------------------------------------------------------------------------------------------------------
@@ -492,80 +789,86 @@ def _tier1_ids(records) -> list:
             and r.get("tier", 1) == 1 and r.get("task", "review") == "review"]
 
 
-class Datasets:
-    """The frozen held-out files, hashed against STUDY.lock and loaded through the harness."""
+TMP_NAMES = {("real", 1): "real/candidates.jsonl", ("real", 2): "real/tier2-review/tasks.jsonl",
+             ("test_sim", 1): "test_sim/tier1/test.jsonl", ("test_sim", 2): "test_sim/tier2/test.jsonl",
+             ("sensitivity", 1): "sensitivity/tier1/test.jsonl", ("sensitivity", 2): "sensitivity/tier2/test.jsonl"}
 
-    def __init__(self, spec_ds: dict, lock_path: str, manifest: dict, tmp: str, sens_tier1: bool):
-        self.inputs: dict = {}
-        self.ds: dict = {}
-        self.expected: dict = {}
-        self.snapshots: dict = {}
-        self.records: dict = {}
+
+class Datasets:
+    """The frozen held-out files: read once, hashed, checked against STUDY.lock and the analysis manifest, written
+    to a temporary copy of exactly those bytes, and loaded through the harness from the copy."""
+
+    def __init__(self, spec_ds: dict, lock_text: str, lock_path: str, manifest: dict, tmp: str):
+        self.inputs, self.ds, self.expected, self.records, self.snapshots, self.sha = {}, {}, {}, {}, {}, {}
         mds = {_resolved(r["path"]): r["sha256"] for r in manifest["datasets"]}
-        self.manifest_rows = {}
-        paths = {}
-        for split in SPLITS:
-            d = _need(spec_ds, split, "datasets")
-            for tier in (1, 2):
-                key = "candidates" if (split, tier) == ("real", 1) else f"tier{tier}"
-                p = d.get(key)
-                if p is None and (split, tier) == ("sensitivity", 1) and not sens_tier1:
-                    continue
-                if p is None:
-                    raise Refused(f"inputs: datasets.{split} has no `{key}`")
-                paths[(split, tier)] = p
-            self.snapshots[split] = _need(d, "snapshots", f"datasets.{split}")
-        self.real_candidates = paths[("real", 1)]
-        for (split, tier), p in paths.items():
+        for (split, tier) in LOCK_KEYS:
+            p = spec_ds[split]["candidates" if (split, tier) == ("real", 1) else f"tier{tier}"]
             data = _read(p, f"{split} tier-{tier} dataset")
-            sha = _sha256_bytes(data)
-            want = lock_sha256(lock_path, LOCK_KEYS[(split, tier)])
+            sha = _sha(data)
+            want = lock_sha256(lock_text, LOCK_KEYS[(split, tier)], lock_path)
             if sha != want:
                 raise Refused(f"frozen digest: {split} tier-{tier} file {p} has sha256 {sha}, STUDY.lock "
                               f"{LOCK_KEYS[(split, tier)]} is {want}")
             if mds.get(_resolved(p)) != sha:
                 raise Refused(f"analysis manifest: {split} tier-{tier} file {p} is not one of its datasets (with this "
                               "sha256); the analysis run names every held-out file it reads")
-            self.manifest_rows[(split, tier)] = {"path": _resolved(p), "sha256": sha}
             self.inputs[f"dataset.{split}.tier{tier}"] = {"path": p, "sha256": sha}
-            self.records[(split, tier)] = _jsonl(p, data)
+            self.sha[(split, tier)] = sha
+            self.records[(split, tier)] = (_jsonl(p, data), data)
+        for split in SPLITS:
+            d = spec_ds[split]["snapshots"]
+            got, want = snapshot_set_sha256(d), lock_sha256(lock_text, SNAPSHOT_LOCK_KEYS[split], lock_path)
+            if got != want:
+                raise Refused(f"frozen digest: {split} snapshot set {d} hashes to {got}, STUDY.lock "
+                              f"{SNAPSHOT_LOCK_KEYS[split]} is {want}")
+            self.snapshots[split] = d
+            self.inputs[f"snapshots.{split}"] = {"path": d, "sha256": got, "dir": True}
         # P-10's note: the primary and the --hidden-exact-p 0 item sets must differ (asserted before any scoring).
-        primary = G1.expected_item_set_sha256(
-            [r for r in self.records[("test_sim", 2)] if r["id"] in set(_review_ids(self.records[("test_sim", 2)]))])
-        sens = G1.expected_item_set_sha256(
-            [r for r in self.records[("sensitivity", 2)]
-             if r["id"] in set(_review_ids(self.records[("sensitivity", 2)]))])
-        if primary == sens:
+        self.item_set = {}
+        for split in ("test_sim", "sensitivity"):
+            recs = self.records[(split, 2)][0]
+            ids = set(_review_ids(recs))
+            self.item_set[split] = G1.expected_item_set_sha256([r for r in recs if r["id"] in ids])
+        if self.item_set["test_sim"] == self.item_set["sensitivity"]:
             raise Refused(f"frozen digest: the primary and the --hidden-exact-p 0 expected item-set digests are equal "
-                          f"({primary}); the sensitivity set would be indistinguishable from the primary one")
-        self.item_set = {"test_sim": primary, "sensitivity": sens}
-        # load through the harness
-        for (split, tier), p in paths.items():
-            if (split, tier) == ("real", 2):
-                # real Explain items are refused by the harness until it checks them against the pin; score the
-                # review tasks of the frozen file, written to a real-named temporary file and verified again
-                recs = [r for r in self.records[(split, tier)] if r["id"] in set(_review_ids(self.records[(split, tier)]))]
-                sub = Path(tmp) / "real-tier2-review" / "tasks.jsonl"
-                sub.parent.mkdir(parents=True)
-                sub.write_bytes(b"".join(json.dumps(r, sort_keys=True).encode() + b"\n" for r in recs))
-                self.ds[(split, tier)] = H.load_dataset([str(sub)], True, self.real_candidates)
-                self.n_real_explain_not_scored = len(self.records[(split, tier)]) - len(recs)
-                self.expected[(split, tier)] = set(_review_ids(recs))
-                continue
-            self.ds[(split, tier)] = H.load_dataset([p], True, self.real_candidates if split == "real" else None)
-            recs = self.records[(split, tier)]
-            self.expected[(split, tier)] = set(_tier1_ids(recs) if tier == 1 else (r["id"] for r in recs))
-        if not hasattr(self, "n_real_explain_not_scored"):
-            self.n_real_explain_not_scored = 0
+                          f"({self.item_set['test_sim']}); the sensitivity set would be indistinguishable")
+        root = Path(tmp)
+        self.real_candidates = str(root / TMP_NAMES[("real", 1)])
+        self.n_real_explain_not_scored = 0
+        for key in TMP_NAMES:  # candidates first: the other real copy is verified against it
+            recs, data = self.records[key]
+            dst = root / TMP_NAMES[key]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if key == ("real", 2):
+                ids = set(_review_ids(recs))
+                sub = [r for r in recs if r["id"] in ids]
+                self.n_real_explain_not_scored = len(recs) - len(sub)
+                dst.write_bytes(b"".join(json.dumps(r, sort_keys=True).encode() + b"\n" for r in sub))
+                self.expected[key] = ids
+            else:
+                dst.write_bytes(data)
+                self.expected[key] = set(_tier1_ids(recs) if key[1] == 1 else (r["id"] for r in recs))
+            self.ds[key] = H.load_dataset([str(dst)], True, self.real_candidates if key[0] == "real" else None)
 
 
 # --- scoring --------------------------------------------------------------------------------------------------------
 
+def _ece_block(p, y, cluster, cluster_key) -> dict:
+    """§Pre-registered secondaries, *Calibration*: bias-corrected ECE (cluster bootstrap) and Brier, as
+    calibrate.metric_block computes them; the cluster is the scenario (simulated) or the session (real)."""
+    if any(c is None for c in cluster):
+        raise Refused(f"calibration secondary: a row has no {cluster_key}")
+    bc = M.ece_bias_corrected(p, y, cluster, n_boot=CAL.ECE_N_BOOT, seed=CAL.ECE_SEED, n_bins=CAL.N_BINS)
+    return {"n": len(p), "brier": M.brier(p, y), "ece_15_equal_mass": M.ece(p, y, CAL.N_BINS),
+            "ece_bias_corrected": {"value": bc.value, "ece": bc.ece, "bias": bc.bias, "n_boot": bc.n_boot,
+                                   "seed": CAL.ECE_SEED, "cluster": cluster_key}}
+
+
 def score_file(path: str, data: bytes, ds: dict, expected: set, tier: int, run: dict, *, real: bool,
-               real_candidates: str, gate, snapshots: Optional[str], T_all: Optional[float],
-               bind: Callable[[str, str, dict], None]) -> dict:
-    """One predictions file, once: parsed from the bytes hashed, guarded (real), checked against its validation
-    run's identity and the split's item set, then ``harness.evaluate`` (tier 1: raw, and rescaled by ``T_all``)."""
+               real_candidates: str, gate, snapshots: str, T_all: Optional[float], name_cells: Optional[dict],
+               cluster: str) -> dict:
+    """One predictions file, once: parsed from the bytes hashed, checked against its validation run's identity and
+    the split's item set, guarded (real), ``harness.evaluate`` (tier 1: raw, and rescaled by ``T_all``)."""
     preds = _jsonl(path, data)
     m = run["manifest"]
     ids = [str(p.get("item_id")) for p in preds]
@@ -581,94 +884,133 @@ def score_file(path: str, data: bytes, ds: dict, expected: set, tier: int, run: 
                       f"{len(expected)}; every model answers every item once ({len(set(ids) - expected)} extra, "
                       f"{len(expected - set(ids))} missing)")
     H.guard_real_predictions(path, preds, True, real_candidates if real else None)
-    out = {"path": path, "sha256": _sha256_bytes(data), "n": len(preds)}
-    summary, items = H.evaluate(ds, preds, gate=gate if tier == 2 else None, snapshots=snapshots, allow_heldout=True)
-    bind(path, out["sha256"], summary)
-    out["summary"], out["items"] = summary["groups"], items
+    summary, items = H.evaluate(ds, preds, gate=gate if tier == 2 else None, snapshots=snapshots,
+                                allow_heldout=True, name_cells=name_cells)
+    out = {"n": len(preds), "summary": summary, "items": items, "calibrated_items": None}
     if tier == 1:
         und = {k: bool(r["undirected"]) for k, r in ds.items()}
         try:
             cal = CAL.apply_T_all(preds, T_all, und)
         except ValueError as e:
             raise Refused(f"calibration: {path}: {e}") from e
-        csum, citems = H.evaluate(ds, cal, allow_heldout=True)
-        out["calibrated_summary"], out["calibrated_items"] = csum["groups"], citems
+        csum, citems = H.evaluate(ds, cal, allow_heldout=True, name_cells=name_cells)
+        out["calibrated_summary"], out["calibrated_items"] = csum, citems
         raw_fc = {r["item_id"]: r["y_pred"] for r in items}
         out["n_forced_choice_changed_by_T_all"] = sum(raw_fc[r["item_id"]] != r["y_pred"] for r in citems)
         out["T_all"] = T_all
+        out["calibration_secondary"] = _ece_block([r["p_causal"] for r in citems], [r["y_true"] for r in citems],
+                                                  [r.get(cluster) for r in citems], cluster)
+    else:
+        withp = [r for r in items if r["kind"] == "tier2" and "p_causal" in r]
+        out["calibration_secondary"] = _ece_block([r["p_causal"] for r in withp], [r["y_true"] for r in withp],
+                                                  [r.get(cluster) for r in withp], cluster) if withp else None
     return out
 
 
-# --- analyses -------------------------------------------------------------------------------------------------------
+# --- analyses (shared by both phases; rows only, no file I/O) -------------------------------------------------------
 
-def _rows(scored: dict, cid: str, split: str, kind: str, calibrated: bool = False) -> dict:
-    """{seed: rows of kind} of one configuration on one split."""
+def _rows(rows: dict, cid: str, split: str, kind: str, calibrated: bool = False) -> dict:
     out = {}
-    for seed, s in scored[cid].get(split, {}).items():
-        items = s["calibrated_items"] if calibrated else s["items"]
-        out[seed] = [r for r in items if r["kind"] == kind]
-    return out
+    for (c, seed, sp), r in rows.items():
+        if c == cid and sp == split:
+            items = r["calibrated_items"] if calibrated else r["items"]
+            out[seed] = [x for x in items if x["kind"] == kind]
+    return dict(sorted(out.items()))
 
 
-def _arm_t1(scored: dict, cid: str, split: str, population=None) -> list:
+def _arm_t1(rows: dict, cid: str, split: str, population=None) -> list:
     """Tier-1 rows of a configuration for a contrast: raw forced choice, calibrated P(causal)."""
     out = []
-    for seed, s in sorted(scored[cid][split].items()):
-        cal = {r["item_id"]: r for r in s["calibrated_items"]}
-        for r in s["items"]:
-            if population is not None and r.get("h1_stratum") not in population:
+    for (c, seed, sp), r in sorted(rows.items(), key=lambda kv: tuple(map(str, kv[0]))):
+        if c != cid or sp != split:
+            continue
+        cal = {x["item_id"]: x for x in r["calibrated_items"]}
+        for x in r["items"]:
+            if population is not None and x.get("h1_stratum") not in population:
                 continue
-            out.append({"seed": seed, "scenario": r["scenario"], "y": int(r["y_true"]), "yp": int(r["y_pred"]),
-                        "p": float(cal[r["item_id"]]["p_causal"])})
+            out.append({"seed": seed, "item": x["item_id"], "scenario": x["scenario"], "session": x.get("session"),
+                        "config": x.get("config"), "y": int(x["y_true"]), "yp": int(x["y_pred"]),
+                        "p": float(cal[x["item_id"]]["p_causal"])})
     return out
 
 
-def vs_gbt(x_rows: list, g_rows: list) -> dict:
-    """ΔF1 = F1(X) − F1(GBT) (raw forced choice) and ΔBrier = Brier(GBT) − Brier(X) (T_all-scaled P(causal)), crossed
-    seeds × scenarios with each arm's seeds drawn from its own (gate1.ArmStratifiedDesign), 10 000 resamples."""
-    rows = x_rows + g_rows
+def _contrasts(y_x, yp_x, p_x, y_g, yp_g, p_g):
+    """ΔF1 = F1(X) − F1(GBT) on the raw forced choice; ΔBrier = Brier(GBT) − Brier(X) on T_all-scaled P(causal)."""
+    def d_f1(ix):
+        return M.macro_f1(y_x(ix), yp_x(ix)) - M.macro_f1(y_g(ix), yp_g(ix))
+
+    def d_brier(ix):
+        return M.brier(p_g(ix), y_g(ix)) - M.brier(p_x(ix), y_x(ix))
+    return d_f1, d_brier
+
+
+def vs_gbt_simulated(x_rows: list, g_rows: list) -> dict:
+    """Simulated: crossed seeds × scenarios, each arm's seeds drawn from its own (gate1.ArmStratifiedDesign)."""
     if not x_rows or not g_rows:
         raise Refused("preliminary H1: an arm has no rows in the H1 population")
+    rows = x_rows + g_rows
     is_x = np.array([True] * len(x_rows) + [False] * len(g_rows))
-    y = np.array([r["y"] for r in rows])
-    yp = np.array([r["yp"] for r in rows])
-    p = np.array([r["p"] for r in rows])
+    y, yp, p = (np.array([r[k] for r in rows]) for k in ("y", "yp", "p"))
     design = G1.ArmStratifiedDesign(["x" if v else "gbt" for v in is_x], [r["seed"] for r in rows],
                                     [r["scenario"] for r in rows])
 
-    def d_f1(idx):
-        m = is_x[idx]
-        if not m.any() or m.all():
-            return float("nan")
-        return M.macro_f1(y[idx][m], yp[idx][m]) - M.macro_f1(y[idx][~m], yp[idx][~m])
+    def sel(a, x):
+        return lambda ix: a[ix][is_x[ix] == x]
+    f1, br = _contrasts(sel(y, True), sel(yp, True), sel(p, True), sel(y, False), sel(yp, False), sel(p, False))
 
-    def d_brier(idx):
-        m = is_x[idx]
-        if not m.any() or m.all():
-            return float("nan")
-        return M.brier(p[idx][~m], y[idx][~m]) - M.brier(p[idx][m], y[idx][m])
-
+    def guard(fn):
+        def g(ix):
+            m = is_x[ix]
+            return float("nan") if not m.any() or m.all() else fn(ix)
+        return g
     try:
-        return {"delta_f1": S.bootstrap(d_f1, design), "delta_brier": S.bootstrap(d_brier, design)}
+        return {"delta_f1": S.bootstrap(guard(f1), design), "delta_brier": S.bootstrap(guard(br), design)}
     except ValueError as e:
         raise Refused(f"preliminary H1: bootstrap refused: {e}") from e
 
 
-def preliminary_h1(scored: dict, llm_ids: list, gbt: str, split: str, latency) -> dict:
-    """stats.h1_verdict on the simulated held-out test rows of the H1 population, every tier-1 LLM arm vs GBT, no
-    selection step. Without measured latency ratios (Task 2.2) the latency conditions are not evaluated: h1_verdict
-    needs a number, so it is given the threshold (100) only to compute the per-arm part, and the returned verdict
-    and latency block are dropped; the record's verdict is the ΔF1/ΔBrier part alone."""
-    g = _arm_t1(scored, gbt, split, H1_POPULATION)
-    arms = {cid: vs_gbt(_arm_t1(scored, cid, split, H1_POPULATION), g) for cid in llm_ids}
-    measured = latency is not None
-    lat = latency if measured else {m: S.H1_MIN_LATENCY_RATIO for m in S.H1_MACHINES}
+def vs_gbt_real(x_rows: list, g_rows: list) -> dict:
+    """Real: the plan's clustered bootstrap (sessions, then planted configurations within session) over the shared
+    items; every seed of an arm answers every item, so an arm's rows for a drawn item are all its seeds'."""
+    items = sorted({r["item"] for r in x_rows})
+    if not items or items != sorted({r["item"] for r in g_rows}):
+        raise Refused("preliminary H1 (real): the arms do not answer the same real H1 items")
+    first = {r["item"]: r for r in x_rows}
+    if any(first[i]["session"] is None or first[i]["config"] is None for i in items):
+        raise Refused("preliminary H1 (real): a real row has no session/config for the clustered bootstrap")
+
+    def arr(rows, k):
+        by = {(r["seed"], r["item"]): r for r in rows}
+        return np.array([[by[(s, i)][k] for i in items] for s in sorted({r["seed"] for r in rows})])
+    Y_x, YP_x, P_x = (arr(x_rows, k) for k in ("y", "yp", "p"))
+    Y_g, YP_g, P_g = (arr(g_rows, k) for k in ("y", "yp", "p"))
+    design = S.ClusteredDesign([first[i]["session"] for i in items], [first[i]["config"] for i in items])
+
+    def sel(a):
+        return lambda ix: a[:, ix].ravel()
+    f1, br = _contrasts(sel(Y_x), sel(YP_x), sel(P_x), sel(Y_g), sel(YP_g), sel(P_g))
     try:
-        v = S.h1_verdict(arms, lat)
+        return {"delta_f1": S.bootstrap(f1, design), "delta_brier": S.bootstrap(br, design)}
+    except ValueError as e:
+        raise Refused(f"preliminary H1 (real): bootstrap refused: {e}") from e
+
+
+def preliminary_h1(rows: dict, llm_ids: list, gbt: str, split: str, latency) -> dict:
+    """stats.h1_verdict, every tier-1 LLM arm vs GBT on the H1 population, no selection step. Without a Task 2.2
+    results file the latency conditions are not evaluated: h1_verdict needs a number, so it gets the threshold
+    (100) only to compute the per-arm part, and its verdict and latency block are dropped."""
+    g = _arm_t1(rows, gbt, split, H1_POPULATION)
+    fn = vs_gbt_real if split == "real" else vs_gbt_simulated
+    arms = {cid: fn(_arm_t1(rows, cid, split, H1_POPULATION), g) for cid in llm_ids}
+    measured = latency is not None
+    try:
+        v = S.h1_verdict(arms, latency if measured else {m: S.H1_MIN_LATENCY_RATIO for m in S.H1_MACHINES})
     except ValueError as e:
         raise Refused(f"preliminary H1: {e}") from e
-    out = {"label": "preliminary, not the H1 test (Gate 2)", "split": split, "population": list(H1_POPULATION),
-           "rule": PLAN["H1"], "arms": sorted(arms), "reference": gbt}
+    out = {"label": "preliminary, not the H1 test (Gate 2)" if split == "real" else
+           "descriptive (simulated held-out; H1's population is real)", "split": split,
+           "population": list(H1_POPULATION), "rule": PLAN["H1"], "arms": sorted(arms), "reference": gbt,
+           "design": PLAN["real_intervals"] if split == "real" else PLAN["interval"]}
     if measured:
         out.update(verdict=v["verdict"], h1_verdict=v)
     else:
@@ -686,24 +1028,28 @@ def _seed_mean(by_seed: dict) -> float:
     return math.fsum(by_seed.values()) / len(by_seed)
 
 
-def best_and_top(configs: dict, runs: dict) -> dict:
-    """On validation only (§Multiplicity "Selection"): the best LLM per tier (stats.select_best on the seed-averaged
-    validation score) and the techniques ranked by their best configuration."""
+def selection_on_validation(cfgs: dict, eligible: set) -> dict:
+    """§Multiplicity "Selection": best LLM per tier (stats.select_best on the seed-averaged validation score) and the
+    techniques ranked by their best validation configuration (prompt variants collapse into the technique)."""
     out = {"rule": PLAN["selection"], "data": "validation (each run's bound validation summary)",
-           "open_decisions": [OPEN_DECISIONS["best_llm_metric"], OPEN_DECISIONS["top_techniques_rule"]]}
+           "open_decisions": [OPEN_DECISIONS["best_llm_metric"], OPEN_DECISIONS["top_techniques_rule"]],
+           "excluded_exploratory": sorted(c for c in cfgs if cfgs[c]["exploratory"] and c not in eligible)}
     for tier in (1, 2):
-        llm = sorted(c for c in configs if configs[c]["tier"] == tier and configs[c]["model_class"] == "llm")
-        scores = {c: _seed_mean({s: r["val_score"] for s, r in runs[c].items()}) for c in llm}
+        llm = sorted(c for c in eligible if cfgs[c]["tier"] == tier and cfgs[c]["model_class"] == "llm")
+        scores = {c: _seed_mean(cfgs[c]["val_scores"]) for c in llm}
         block = {"metric": "tier1.macro_f1" if tier == 1 else "tier2_review.grounded_correct_rate",
-                 "val_scores": scores}
+                 "configs_ranked": [{"config": c, "technique": cfgs[c]["technique"], "val_score": scores[c]}
+                                    for c in sorted(llm, key=lambda c: (-scores[c], c))]}
         if llm:
             block["best_llm"] = S.select_best(llm, scores.__getitem__)
-            techs: dict = {}
-            for c in llm:
-                t = configs[c]["technique"]
-                techs[t] = max(techs.get(t, -math.inf), scores[c])
-            ranked = sorted(techs, key=lambda t: (-techs[t], t))
-            block["techniques_ranked"] = [{"technique": t, "val_score": techs[t]} for t in ranked]
+            fam: dict = {}
+            for c in sorted(llm):
+                f = technique_family(cfgs[c]["technique"])
+                if f not in fam or scores[c] > scores[fam[f]]:
+                    fam[f] = c
+            ranked = sorted(fam, key=lambda f: (-scores[fam[f]], f))
+            block["techniques_ranked"] = [{"technique": f, "best_config": fam[f], "val_score": scores[fam[f]]}
+                                          for f in ranked]
             block["top_techniques"] = ranked[:3]
         else:
             block["best_llm"] = None
@@ -711,12 +1057,11 @@ def best_and_top(configs: dict, runs: dict) -> dict:
     return out
 
 
-def _h4(configs: dict, scored: dict, tier: int, target: Optional[dict], metric: str = "macro_f1",
+def _h4(ids: list, rows: dict, tier: int, target: Optional[dict], metric: str = "macro_f1",
         calibrated: bool = False):
-    ids = sorted(c for c in configs if configs[c]["tier"] == tier)
     kind = "tier1" if tier == 1 else "tier2"
-    sim = {c: _rows(scored, c, "test_sim", kind, calibrated) for c in ids}
-    real = {c: _rows(scored, c, "real", kind, calibrated) for c in ids}
+    sim = {c: _rows(rows, c, "test_sim", kind, calibrated) for c in ids}
+    real = {c: _rows(rows, c, "real", kind, calibrated) for c in ids}
     try:
         return H4.h4_tier(sim, real, tier=tier, target=target, metric=metric)
     except ValueError as e:
@@ -731,245 +1076,96 @@ def _h4_dict(r) -> dict:
                    "target": r.target, "excluded": r.excluded})
 
 
-# --- the run --------------------------------------------------------------------------------------------------------
+def analyses(ctx: dict, rows: dict, audit: Optional[dict], audit_arms: Optional[dict]) -> dict:
+    """Every Task 1.10 test from the scored rows: H2 (+ audit, + Explain), H4 per tier, Gate 1 with its confirmatory
+    status, the sensitivity analyses, the preliminary H1 view (real) and its simulated descriptive twin, the
+    selection on validation."""
+    cfgs, arms, comp, gbt = ctx["configs"], ctx["h2_arms"], ctx["h2_comparator"], ctx["gbt_config"]
+    eligible = {c for c in cfgs if not cfgs[c]["exploratory"] or ctx["include_exploratory_arms"]}
 
-def run(manifest_path: str, lock_path: str, inputs_path: str, out_path: str, report_path: Optional[str] = None,
-        gate=None, gate_bin: Optional[str] = None, h4_rule: Optional[str] = None,
-        repo_dir: Optional[str] = None) -> dict:
-    out_p = Path(out_path)
-    rep_p = Path(report_path) if report_path else out_p.with_name("report.md")
-    for p in (out_p, rep_p):
-        if p.exists() or p.is_symlink():
-            raise Refused(f"once only: {p} exists; the analysis record is write-once")
-    if out_p.resolve() == rep_p.resolve():
-        raise Refused("--out and --report are the same file")
-    check_lock_is_harness_lock(lock_path)
-    manifest, manifest_sha, selected = load_analysis_manifest(manifest_path)
-    spec = _json(inputs_path, "inputs spec")
-    check_spec(spec, selected, manifest)
-    configs, arms = spec["configs"], spec["h2_arms"]
-    if h4_rule is not None and spec.get("h4_rule") not in (None, h4_rule):
-        raise Refused(f"inputs: h4_rule {spec.get('h4_rule')!r} differs from the argument {h4_rule!r}")
-    rule = h4_rule or spec.get("h4_rule", "d13")
-    if rule not in G1.H4_RULES:
-        raise Refused(f"h4_rule must be one of {G1.H4_RULES}")
-    inputs = {"analysis_manifest": {"path": manifest_path, "sha256": manifest_sha},
-              "study_lock": {"path": lock_path, "sha256": _sha256_bytes(_read(lock_path, "STUDY.lock"))},
-              "inputs_spec": {"path": inputs_path, "sha256": _sha256_bytes(_read(inputs_path, "inputs spec"))}}
-
-    # validation runs, lineage, calibration
-    runs = {cid: {r["seed"]: load_val_run(r["run_dir"], cid, c, r["seed"]) for r in c["runs"]}
-            for cid, c in configs.items()}
-    for cid in runs:
-        for seed, r in runs[cid].items():
-            inputs[f"run.{cid}.seed{seed}.manifest"] = {"path": str(Path(r["dir"]) / "manifest.json"),
-                                                        "sha256": r["manifest_sha256"]}
-    lineage = check_lineage(configs, runs, arms)
-    t_all, cal_meta = load_calibration(spec["calibrated"], configs, runs)
-    inputs["calibrated"] = cal_meta
-    audit, audit_arms = None, None
-    if spec["audit"] is not None:
-        a = spec["audit"]
-        audit = _json(_need(a, "path", "audit"), "audit score output")
-        audit_arms = _need(a, "arms", "audit")
-        inputs["audit"] = {"path": a["path"], "sha256": _sha256_bytes(_read(a["path"], "audit"))}
-        for role in ("rl", "distill"):
-            am = ((audit.get("arms") or {}).get(audit_arms.get(role)) or {}).get("model_id")
-            if am not in {r["model_id"] for r in runs[arms[role]].values()}:
-                raise Refused(f"audit: arm {audit_arms.get(role)!r} ({role}) has model_id {am!r}, not one of H2's "
-                              f"{role} arm's checkpoints")
-
-    # prediction files: present, once each
-    pred_files = {}
-    seen_path, seen_sha = {}, {}
-    sens_tier1 = False
-    for cid, c in configs.items():
-        for r in c["runs"]:
-            for split in SPLITS:
-                p = r.get(split)
-                if p is None:
-                    if split == "sensitivity" and cid in arms.values():
-                        raise Refused(f"sensitivity: configuration {cid!r} seed {r['seed']}: H2's arms need their "
-                                      "--hidden-exact-p 0 predictions")
-                    if split != "sensitivity":
-                        raise Refused(f"inputs: configuration {cid!r} seed {r['seed']} has no {split} predictions")
-                    continue
-                data = _read(p, f"{split} predictions")
-                sha = _sha256_bytes(data)
-                rp = _resolved(p)
-                if rp in seen_path or sha in seen_sha:
-                    raise Refused(f"once only: predictions {p} are listed twice (as {seen_path.get(rp) or seen_sha[sha]})")
-                seen_path[rp] = seen_sha[sha] = f"{cid}/seed{r['seed']}/{split}"
-                pred_files[(cid, r["seed"], split)] = (p, data, sha)
-                inputs[f"predictions.{cid}.seed{r['seed']}.{split}"] = {"path": p, "sha256": sha}
-                if split == "sensitivity" and c["tier"] == 1:
-                    sens_tier1 = True
-
-    with tempfile.TemporaryDirectory(prefix="analysis-run-") as tmp:
-        data = Datasets(spec["datasets"], lock_path, manifest, tmp, sens_tier1)
-        inputs.update(data.inputs)
-        gate = gate if gate is not None else LabelgenGate(gate_bin)
-
-        def binder(split, tier):
-            def bind(pred_path, pred_sha, summary):
-                s = {"allow_heldout": summary["allow_heldout"],
-                     "dataset_resolved": [data.manifest_rows[(split, tier)]["path"]],
-                     "dataset_sha256": {data.manifest_rows[(split, tier)]["path"]:
-                                        data.manifest_rows[(split, tier)]["sha256"]},
-                     "predictions_resolved": _resolved(pred_path), "predictions_sha256": pred_sha}
-                try:
-                    T.bind_summary(dict(manifest, datasets=[data.manifest_rows[(split, tier)]]), s, pred_path)
-                except T.TrackingError as e:
-                    raise Refused(f"track binding: {pred_path}: {e}") from e
-            return bind
-
-        scored: dict = {cid: {} for cid in configs}
-        for (cid, seed, split), (p, raw, sha) in sorted(pred_files.items(), key=lambda kv: tuple(map(str, kv[0]))):
-            tier = configs[cid]["tier"]
-            if (split, tier) not in data.ds:
-                raise Refused(f"inputs: {split} tier-{tier} predictions given for {cid!r} but no {split} tier-{tier} "
-                              "dataset")
-            scored[cid].setdefault(split, {})[seed] = score_file(
-                p, raw, data.ds[(split, tier)], data.expected[(split, tier)], tier, runs[cid][seed],
-                real=split == "real", real_candidates=data.real_candidates, gate=gate,
-                snapshots=data.snapshots[split], T_all=t_all.get((cid, seed)), bind=binder(split, tier))
-        # every input unchanged after scoring
-        changed = [k for k, v in inputs.items()
-                   if not Path(v["path"]).is_file() or A.sha256_file(v["path"]) != v["sha256"]]
-        if changed:
-            raise Refused(f"once only: input(s) changed while the run read them: {changed}")
-        n_real_explain = data.n_real_explain_not_scored
-
-    # ---- H2 and Gate 1 ----
     def h2_rows(split, role, kind):
-        return [r for rows in _rows(scored, arms[role], split, kind).values() for r in rows]
+        return [x for rs in _rows(rows, arms[role], split, kind).values() for x in rs]
 
-    def explain(split, role):
-        rows = h2_rows(split, role, "explain")
-        return rows or None
-
-    comp = spec["h2_comparator"]
-    rl_ex, d_ex = explain("test_sim", "rl"), explain("test_sim", "distill")
+    rl_ex, d_ex = h2_rows("test_sim", "rl", "explain") or None, h2_rows("test_sim", "distill", "explain") or None
     if (rl_ex is None) != (d_ex is None):
         raise Refused("H2: Explain rows for one arm only")
     try:
         h2 = G1.h2_test(h2_rows("test_sim", "rl", "tier2"), h2_rows("test_sim", "distill", "tier2"),
-                        distill_technique=comp, heldout_sha256=data.inputs["dataset.test_sim.tier2"]["sha256"],
+                        distill_technique=comp, heldout_sha256=ctx["sha"]["test_sim.tier2"],
                         rl_explain_rows=rl_ex, distill_explain_rows=d_ex, audit=audit, audit_arms=audit_arms)
     except G1.Gate1Error as e:
         raise Refused(f"H2: {e}") from e
-    target = dict(Counter(data.ds[("real", 1)][i].get("h1_stratum") for i in data.expected[("real", 1)]))
-    if None in target:
-        raise Refused("H4 tier 1: a real tier-1 record has no h1_stratum; the reweighting target is the real mix")
-    h4_1 = _h4(configs, scored, 1, target)
-    h4_2 = _h4(configs, scored, 2, None)
-    h4_1_brier = _h4(configs, scored, 1, target, metric="brier", calibrated=True)
+    h4_ids = {t: sorted(c for c in eligible if cfgs[c]["tier"] == t
+                        and (cfgs[c]["model_class"] == "llm" or ctx["h4_include_classical"])) for t in (1, 2)}
+    target = ctx["real_target"]
+    h4_1 = _h4(h4_ids[1], rows, 1, target)
+    h4_2 = _h4(h4_ids[2], rows, 2, None)
+    h4_1_brier = _h4(h4_ids[1], rows, 1, target, metric="brier", calibrated=True)
     try:
         g1 = G1.gate1(h2, {1: h4_1, 2: h4_2}, distill_technique=comp,
-                      expected_heldout_sha256=lock_sha256(lock_path, LOCK_KEYS[("test_sim", 2)]),
-                      expected_item_set_sha256=data.item_set["test_sim"], h4_rule=rule)
+                      expected_heldout_sha256=ctx["lock"]["test_sim.tier2"],
+                      expected_item_set_sha256=ctx["item_set"]["test_sim"], h4_rule=ctx["h4_rule"])
     except G1.Gate1Error as e:
         raise Refused(f"Gate 1: {e}") from e
-
-    # ---- generator sensitivity (exploratory; never fed to gate1) ----
-    srl, sd = explain("sensitivity", "rl"), explain("sensitivity", "distill")
+    used = sorted(set(h4_ids[1]) | set(h4_ids[2]) | set(arms.values()))
+    reasons = [f"{c}: {r}" for c in used for r in cfgs[c]["not_confirmatory"]] + list(ctx["gate_reasons"])
+    if audit is None:
+        reasons.append("audit pending (phase 1): the gate-gaming audit is reported next to H2")
+    gate1_status = {"final": audit is not None, "confirmatory": not reasons, "not_confirmatory_because": reasons,
+                    "configs_used": used, "h4_configs": {str(t): v for t, v in h4_ids.items()},
+                    "readings": [OPEN_DECISIONS["D-26"] + f" Here: {ctx['h4_include_classical']}.",
+                                 OPEN_DECISIONS["exploratory_arm"] + f" Here: {ctx['include_exploratory_arms']}."]}
+    srl, sd = h2_rows("sensitivity", "rl", "explain") or None, h2_rows("sensitivity", "distill", "explain") or None
     try:
         h2_sens = G1.h2_test(h2_rows("sensitivity", "rl", "tier2"), h2_rows("sensitivity", "distill", "tier2"),
-                             distill_technique=comp, heldout_sha256=data.inputs["dataset.sensitivity.tier2"]["sha256"],
+                             distill_technique=comp, heldout_sha256=ctx["sha"]["sensitivity.tier2"],
                              rl_explain_rows=srl if sd is not None else None,
                              distill_explain_rows=sd if srl is not None else None, analysis=G1.SENSITIVITY)
     except G1.Gate1Error as e:
         raise Refused(f"sensitivity H2: {e}") from e
-
-    selection = best_and_top(configs, runs)
-    gbt = spec["gbt_config"]
-    llm1 = sorted(c for c in configs if configs[c]["tier"] == 1 and configs[c]["model_class"] == "llm")
+    selection = selection_on_validation(cfgs, eligible)
     best1 = selection["tier1"]["best_llm"]
-    sens_t1: dict = {"label": "exploratory", "rule": PLAN["sensitivity"]}
-    if best1 and "sensitivity" in scored[gbt] and "sensitivity" in scored[best1] \
-            and set(scored[gbt]["sensitivity"]) == {r["seed"] for r in configs[gbt]["runs"]} \
-            and set(scored[best1]["sensitivity"]) == {r["seed"] for r in configs[best1]["runs"]}:
-        c = vs_gbt(_arm_t1(scored, best1, "sensitivity"), _arm_t1(scored, gbt, "sensitivity"))
+    sens_t1 = {"label": "exploratory", "rule": PLAN["sensitivity"]}
+    if best1:
+        c = vs_gbt_simulated(_arm_t1(rows, best1, "sensitivity"), _arm_t1(rows, gbt, "sensitivity"))
         sens_t1.update(best_llm=best1, reference=gbt,
                        contrasts={k: {"observed": b.observed, "ci_low": b.ci_low, "ci_high": b.ci_high}
                                   for k, b in c.items()})
+    llm1 = sorted(c for c in cfgs if cfgs[c]["tier"] == 1 and cfgs[c]["model_class"] == "llm")
+    if llm1:
+        h1 = preliminary_h1(rows, llm1, gbt, "real", ctx["latency_ratios"])
+        h1_sim = preliminary_h1(rows, llm1, gbt, "test_sim", ctx["latency_ratios"])
     else:
-        sens_t1["not_run"] = ("tier-1 sensitivity predictions for GBT and the validation-best tier-1 LLM (every "
-                              "seed) were not supplied")
-    h1 = preliminary_h1(scored, llm1, gbt, "test_sim", spec.get("h1_latency_ratios")) if llm1 else \
-        {"label": "preliminary, not the H1 test (Gate 2)", "not_run": "no tier-1 LLM configuration selected"}
-
-    # ---- the record ----
-    commit, dirty = T._git_info(Path(repo_dir) if repo_dir else STUDY.parent)
-    per_config = {}
-    for cid, c in configs.items():
-        per_config[cid] = {
-            "tier": c["tier"], "technique": c["technique"], "model_class": c["model_class"],
-            "prompt_variant": c.get("prompt_variant"),
-            "d24": (D24_OPTIONS[spec["d24_tier2_distill_reasoning"]]
-                    if c["tier"] == 2 and c["technique"] == "distill-reasoning" else None),
-            "runs": {str(s): {"model_id": runs[cid][s]["model_id"], "val_score": runs[cid][s]["val_score"],
-                              "val_metric": runs[cid][s]["val_metric"],
-                              "confirmatory": runs[cid][s]["confirmatory"],
-                              "not_confirmatory_because": runs[cid][s]["not_confirmatory_because"],
-                              **{split: {k: v for k, v in scored[cid][split][s].items()
-                                         if k not in ("items", "calibrated_items")}
-                                 for split in SPLITS if s in scored[cid].get(split, {})}}
-                     for s in sorted(runs[cid])}}
-    checklist = spec_checklist(audit is not None, "not_run" not in sens_t1)
-    record = {
-        "task": TASK, "git_commit": commit, "git_dirty": dirty, "inputs": inputs, "plan": PLAN,
-        "decisions": DECISIONS, "open_decisions": OPEN_DECISIONS,
-        "parameters": {"h2_comparator": comp, "h2_arms": arms, "gbt_config": gbt, "h4_rule": rule,
-                       "d24_tier2_distill_reasoning": spec.get("d24_tier2_distill_reasoning"),
-                       "n_resamples": S.N_RESAMPLES, "bootstrap_seed": S.DEFAULT_SEED, "alpha": G1.ALPHA},
-        "selected_configs": selected, "lineage": lineage,
-        "frozen": {"lock_keys": {f"{s}.tier{t}": k for (s, t), k in LOCK_KEYS.items()},
-                   "expected_item_set_sha256": data.item_set,
-                   "real_explain_items_not_scored": n_real_explain},
-        "configs": per_config,
-        "h2": h2.to_dict(), "gate1": g1.to_dict(),
-        "h4": {"tier1": _h4_dict(h4_1), "tier2": _h4_dict(h4_2),
-               "tier1_brier_descriptive": _h4_dict(h4_1_brier), "target_real_h1_stratum_counts": target},
-        "sensitivity": {"label": "exploratory; never fed to gate1", "rule": PLAN["sensitivity"],
-                        "h2": h2_sens.to_dict(), "tier1": sens_t1},
-        "preliminary_h1": h1,
-        "selection": selection,
-        "spec_checklist": checklist,
-    }
-    record = _clean(record)
-    text = json.dumps(record, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
-    report = render_report(record)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    rep_p.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with open(out_p, "x", encoding="utf-8") as f:
-            f.write(text)
-    except FileExistsError as e:
-        raise Refused(f"once only: {out_p} appeared while the run computed; nothing written") from e
-    try:
-        with open(rep_p, "x", encoding="utf-8") as f:
-            f.write(report)
-    except BaseException:
-        out_p.unlink(missing_ok=True)
-        raise
-    return record
+        h1 = h1_sim = {"not_run": "no tier-1 LLM configuration selected"}
+    test_scores = {}
+    for c in sorted(eligible):
+        kind, metric = ("tier1", "macro_f1") if cfgs[c]["tier"] == 1 else ("tier2_review", "grounded_correct_rate")
+        vals = {s: (rows[(c, s, "test_sim")]["summary"]["groups"][0].get(kind) or {}).get(metric)
+                for s in cfgs[c]["seeds"]}
+        test_scores[c] = _seed_mean(vals) if all(isinstance(x, (int, float)) for x in vals.values()) else None
+    selection["test_sim_scores_not_used_for_selection"] = test_scores
+    return {"h2": h2.to_dict(), "gate1": g1.to_dict(), "gate1_status": gate1_status,
+            "h4": {"tier1": _h4_dict(h4_1), "tier2": _h4_dict(h4_2), "tier1_brier_descriptive": _h4_dict(h4_1_brier),
+                   "target_real_h1_stratum_counts": target},
+            "sensitivity": {"label": "exploratory; never fed to gate1", "rule": PLAN["sensitivity"],
+                            "h2": h2_sens.to_dict(), "tier1": sens_t1},
+            "preliminary_h1": h1, "preliminary_h1_simulated_descriptive": h1_sim, "selection": selection}
 
 
-def spec_checklist(audit: bool, sens_t1: bool) -> list:
+def spec_checklist(phase: int) -> list:
     """Each test this run carries out, mapped to its plan row, for the spec reviewer."""
     return [
         {"test": "evaluate every selected configuration on held-out simulated and real sets",
          "plan": "Task 1.10 bullet 1", "implemented_by": "harness.load_dataset/guard_real_predictions/evaluate",
-         "record": "configs.<id>.runs.<seed>.{test_sim,real}"},
+         "record": "configs.<id>.runs.<seed>.{test_sim,real}.summary"},
         {"test": "H2", "plan": "§Falsification thresholds row H2; §Multiplicity", "implemented_by": "gate1.h2_test",
          "record": "h2"},
         {"test": "Gate 1 (Holm over {H2, H4})", "plan": "§Multiplicity; D-13; Gate 1",
-         "implemented_by": "gate1.gate1", "record": "gate1"},
+         "implemented_by": "gate1.gate1", "record": "gate1, gate1_status"},
         {"test": "gate-gaming audit next to H2", "plan": "§Pre-registered secondary analyses (audit)",
-         "implemented_by": "gate1.audit_report via h2_test", "record": "h2.audit",
-         "status": "included" if audit else "not supplied (audit: null)"},
-        {"test": "H4 tier 1 (macro-F1, reweighted to the real h1_stratum mix)", "plan": "row H4; D-17",
+         "implemented_by": "audit.py key/score bound in phase 2; gate1.audit_report via h2_test", "record": "h2.audit",
+         "status": "included" if phase == 2 else "pending (phase 1)"},
+        {"test": "H4 tier 1 (macro-F1, reweighted to the real h1_stratum mix)", "plan": "row H4; D-17; D-26",
          "implemented_by": "h4.h4_tier(tier=1)", "record": "h4.tier1"},
         {"test": "H4 tier 2 (grounded-correct, unweighted)", "plan": "row H4", "implemented_by": "h4.h4_tier(tier=2)",
          "record": "h4.tier2"},
@@ -977,17 +1173,403 @@ def spec_checklist(audit: bool, sens_t1: bool) -> list:
          "implemented_by": "gate1.h2_test(analysis='sensitivity_hidden_exact_p0')", "record": "sensitivity.h2"},
         {"test": "generator sensitivity: GBT vs best tier-1 LLM (exploratory)",
          "plan": "§Pre-registered secondary analyses", "implemented_by": "stats.bootstrap (ArmStratifiedDesign)",
-         "record": "sensitivity.tier1", "status": "included" if sens_t1 else "not supplied"},
-        {"test": "preliminary H1 view", "plan": "Task 1.10 bullet 3; row H1; D-15",
-         "implemented_by": "stats.h1_verdict", "record": "preliminary_h1"},
+         "record": "sensitivity.tier1"},
+        {"test": "preliminary H1 view (real H1 population)", "plan": "Task 1.10 bullet 3; row H1; D-15",
+         "implemented_by": "stats.h1_verdict, stats.ClusteredDesign", "record": "preliminary_h1"},
         {"test": "best tier-1 and tier-2 LLM", "plan": "Task 1.10 bullet 4; §Multiplicity Selection",
          "implemented_by": "stats.select_best on validation scores", "record": "selection.tier{1,2}.best_llm"},
         {"test": "top 2–3 techniques per tier", "plan": "Task 1.10 bullet 5 (data unspecified: open decision)",
-         "implemented_by": "validation ranking", "record": "selection.tier{1,2}.top_techniques"},
+         "implemented_by": "validation ranking by technique family", "record": "selection.tier{1,2}.top_techniques"},
         {"test": "tier-1 calibration of test/real predictions", "plan": "§Primary metrics; D-16",
          "implemented_by": "calibrate.apply_T_all", "record": "configs.<id>.runs.<seed>.*.calibrated_summary"},
+        {"test": "strata, mixed-name-cell, bias-corrected ECE, RL-arm ECE/Brier", "plan": "§Pre-registered secondary "
+         "analyses (Strata, Calibration)", "implemented_by": "harness summaries with name_cells; metrics."
+         "ece_bias_corrected", "record": "configs.<id>.runs.<seed>.*.{summary,calibration_secondary}"},
     ]
 
+
+# --- phase 1 ----------------------------------------------------------------------------------------------------------
+
+def _outputs(mdir: Path) -> dict:
+    return {"phase1": mdir / PHASE1_RECORD, "phase1_report": mdir / PHASE1_REPORT, "final": mdir / FINAL_RECORD,
+            "final_report": mdir / FINAL_REPORT, "items": mdir / ITEMS_DIR}
+
+
+def _rehash(inputs: dict) -> list:
+    changed = []
+    for k, e in inputs.items():
+        try:
+            now = snapshot_set_sha256(e["path"]) if e.get("dir") else A.sha256_file(e["path"])
+        except (OSError, Refused):
+            now = None
+        if now != e["sha256"]:
+            changed.append(k)
+    return changed
+
+
+def score_phase(manifest_path: str, lock_path: str, inputs_path: str, gate_bin: Optional[str] = None, *,
+                repo_dir: Optional[str] = None, _gate=None, _gate_info: Optional[dict] = None) -> dict:
+    """Phase 1. ``_gate``/``_gate_info`` are test injections (never a flag); an injected gate is recorded and makes
+    Gate 1 non-confirmatory."""
+    check_lock_is_harness_lock(lock_path)
+    lock_bytes = _read(lock_path, "STUDY.lock")
+    lock_text = lock_bytes.decode("utf-8", errors="replace")
+    manifest, manifest_sha, selected = load_analysis_manifest(manifest_path)
+    mdir = Path(manifest_path).resolve().parent
+    out = _outputs(mdir)
+    led_path = ledger_path(manifest_path, manifest, manifest_sha)
+    others = sorted(p.name for p in mdir.glob(LEDGER_GLOB))
+    if others:
+        raise Refused(f"once only: {mdir} already holds an analysis ledger {others}; one analysis run per study "
+                      "directory (a second attempt is refused whatever else changed)")
+    for p in out.values():
+        if p.exists() or p.is_symlink():
+            raise Refused(f"once only: {p} exists; the analysis outputs are write-once")
+    spec_bytes = _read(inputs_path, "inputs spec")
+    spec = _loads(spec_bytes, f"inputs spec {inputs_path}")
+    check_spec_shape(spec)
+    check_spec(spec, selected, manifest)
+    configs, arms = spec["configs"], spec["h2_arms"]
+    inputs = {"analysis_manifest": {"path": manifest_path, "sha256": manifest_sha},
+              "study_lock": {"path": lock_path, "sha256": _sha(lock_bytes)},
+              "inputs_spec": {"path": inputs_path, "sha256": _sha(spec_bytes)}}
+    runs = {cid: {r["seed"]: load_val_run(r["run_dir"], cid, c, selected[cid], r["seed"]) for r in c["runs"]}
+            for cid, c in configs.items()}
+    frozen = {lock_sha256(lock_text, k, lock_path) for k in LOCK_KEYS.values()}
+    check_runs(configs, runs, frozen)
+    for cid in runs:
+        for seed, r in runs[cid].items():
+            inputs[f"run.{cid}.seed{seed}.manifest"] = {"path": str(Path(r["dir"]) / "manifest.json"),
+                                                        "sha256": r["manifest_sha256"]}
+    lineage, exploratory = check_lineage(configs, selected, runs, arms)
+    cal_table, cal_sha = _json_file(spec["calibrated"], "calibrated.json")
+    inputs["calibrated"] = {"path": spec["calibrated"], "sha256": cal_sha}
+    t_all = load_calibration(cal_table, spec["calibrated"], configs, runs)
+    nc = {}
+    for k in ("simulated", "real"):
+        p = spec["name_cells"][k]
+        if p is not None:
+            data = _read(p, "name cells")
+            nc[k] = load_name_cells(data, p)
+            inputs[f"name_cells.{k}"] = {"path": p, "sha256": _sha(data)}
+    latency = None
+    if spec["h1_latency_results"] is not None:
+        data = _read(spec["h1_latency_results"], "latency results")
+        latency = load_latency(data, spec["h1_latency_results"])
+        inputs["h1_latency_results"] = {"path": spec["h1_latency_results"], "sha256": _sha(data)}
+    include_expl = spec.get("include_exploratory_arms", False)
+    cfg_meta = {}
+    for cid, c in configs.items():
+        tech = selected[cid]["technique"]
+        nc_reasons = []
+        for seed, r in sorted(runs[cid].items()):
+            if r["confirmatory"] is not True and not (c["model_class"] == "classical" and r["confirmatory"] is None):
+                nc_reasons.append(f"seed {seed} validation run confirmatory {r['confirmatory']!r}"
+                                  + (f" ({r['not_confirmatory_because']})" if r["not_confirmatory_because"] else ""))
+        if c["tier"] == 2 and tech == "distill-reasoning" and spec.get("d24_tier2_distill_reasoning") == "a":
+            nc_reasons.append("D-24 (a): tier-2 distill-reasoning scored thinking off, not confirmatory")
+        cfg_meta[cid] = {"tier": c["tier"], "technique": tech, "family": technique_family(tech),
+                         "prompt_variant": selected[cid]["prompt_variant"], "base": selected[cid]["base"],
+                         "model_class": c["model_class"], "exploratory": cid in exploratory,
+                         "seeds": sorted(runs[cid]), "model_ids": {s: r["model_id"] for s, r in runs[cid].items()},
+                         "val_scores": {s: r["val_score"] for s, r in runs[cid].items()},
+                         "val_metric": next(iter(runs[cid].values()))["val_metric"], "not_confirmatory": nc_reasons}
+    eligible = {c for c in cfg_meta if not cfg_meta[c]["exploratory"] or include_expl}
+    best1 = selection_on_validation(cfg_meta, eligible)["tier1"]["best_llm"]
+    for cid in sorted({spec["gbt_config"], best1} - {None}):  # pre-registered: H1's GBT and best-LLM arms
+        if any(r["sensitivity"] is None for r in configs[cid]["runs"]):
+            raise Refused(f"sensitivity: configuration {cid!r} (H1's GBT or validation-best LLM arm) needs "
+                          "--hidden-exact-p 0 predictions for every seed (pre-registered)")
+    for cid in arms.values():
+        for r in configs[cid]["runs"]:
+            if r["sensitivity"] is None:
+                raise Refused(f"sensitivity: configuration {cid!r} seed {r['seed']}: H2's arms need their "
+                              "--hidden-exact-p 0 predictions")
+    if _gate is not None:
+        gate, gate_info = _gate, {"injected": True, **(_gate_info or {"pinned": False})}
+        gate_reasons = ["gate injected (tests only)"]
+    else:
+        if str(STUDY / "train") not in sys.path:
+            sys.path.insert(0, str(STUDY / "train"))
+        import rollout as RO  # noqa: E402  (torch-free; train/rollout.py's pinned-labelgen record)
+        if not gate_bin:
+            raise Refused("gate: --gate-bin (the labelgen built at STUDY.lock's di_agent_commit) is required")
+        try:
+            gate_info = RO.labelgen_info(gate_bin)
+            RO.require_pinned(gate_info)
+        except (RO.RolloutError, RO.GateNotPinned) as e:
+            raise Refused(f"gate: {e}") from e
+        gate, gate_reasons = LabelgenGate(gate_info["path"]), []
+    env = {"spec": spec, "configs": configs, "runs": runs, "selected": selected, "inputs": inputs, "out": out,
+           "lock_text": lock_text, "lock_path": lock_path, "manifest": manifest, "cfg_meta": cfg_meta, "nc": nc,
+           "t_all": t_all, "gate": gate, "gate_info": gate_info, "gate_reasons": gate_reasons,
+           "include_expl": include_expl, "latency": latency, "lineage": lineage, "repo_dir": repo_dir}
+    # ---- from here on held-out data is read: the ledger first ----
+    progress = {"step": "ledger", "n_scored": 0}
+    led = Ledger.create(led_path, {"event": "start", "phase": 1, "inputs": dict(inputs),
+                                   "gate": {k: gate_info.get(k) for k in ("path", "sha256", "pinned", "injected")}})
+    try:
+        record = _phase1_body(env, progress)
+    except BaseException as e:
+        led.append({"event": "end", "phase": 1, "state": "refused", "step": progress["step"],
+                    "n_scored": progress["n_scored"], "error": f"{type(e).__name__}: {e}"})
+        raise
+    led.append({"event": "end", "phase": 1, "state": "completed", "n_scored": progress["n_scored"],
+                "record": {"path": str(out["phase1"]), "sha256": record["_sha256"]},
+                "items_sha256": record["context"]["items_sha256"]})
+    return record
+
+
+def _phase1_body(v: dict, progress: dict) -> dict:
+    spec, configs, runs, selected = v["spec"], v["configs"], v["runs"], v["selected"]
+    inputs, out, lock_text, lock_path = v["inputs"], v["out"], v["lock_text"], v["lock_path"]
+    with tempfile.TemporaryDirectory(prefix="analysis-run-") as tmp:
+        progress["step"] = "datasets"
+        data = Datasets(spec["datasets"], lock_text, lock_path, v["manifest"], tmp)
+        inputs.update(data.inputs)
+        progress["step"] = "held-out manifests"
+        pred_files, held, seen = {}, {}, {}
+        for cid, c in configs.items():
+            for r in c["runs"]:
+                for split in SPLITS:
+                    e = r[split]
+                    if e is None:
+                        continue
+                    key = (cid, r["seed"], split)
+                    raw = _read(e["predictions"], f"{split} predictions")
+                    sha = _sha(raw)
+                    for ident in (_resolved(e["predictions"]), sha):
+                        if ident in seen:
+                            raise Refused(f"once only: predictions {e['predictions']} are listed twice (as "
+                                          f"{seen[ident]})")
+                        seen[ident] = f"{cid}/seed{r['seed']}/{split}"
+                    hm_bytes = _read(e["manifest"], "held-out manifest")
+                    hm = _loads(hm_bytes, f"held-out manifest {e['manifest']}")
+                    held[key] = check_heldout_manifest(hm, f"{cid} seed {r['seed']} {split}", runs[cid][r["seed"]],
+                                                       sha, data.sha[(split, c["tier"])], c["tier"],
+                                                       selected[cid]["technique"])
+                    if held[key]["confirmatory"] is not True and split != "sensitivity":
+                        v["cfg_meta"][cid]["not_confirmatory"].append(
+                            f"seed {r['seed']} {split} generation manifest confirmatory false")
+                    pred_files[key] = (e["predictions"], raw, sha)
+                    inputs[f"predictions.{cid}.seed{r['seed']}.{split}"] = {"path": e["predictions"], "sha256": sha}
+                    inputs[f"heldout_manifest.{cid}.seed{r['seed']}.{split}"] = {"path": e["manifest"],
+                                                                                 "sha256": _sha(hm_bytes)}
+        check_d24(spec, configs, selected, runs, held)
+        progress["step"] = "scoring"
+        rows = {}
+        for key, (p, raw, sha) in sorted(pred_files.items(), key=lambda kv: tuple(map(str, kv[0]))):
+            cid, seed, split = key
+            tier = configs[cid]["tier"]
+            rows[key] = score_file(p, raw, data.ds[(split, tier)], data.expected[(split, tier)], tier,
+                                   runs[cid][seed], real=split == "real", real_candidates=data.real_candidates,
+                                   gate=v["gate"], snapshots=data.snapshots[split], T_all=v["t_all"].get((cid, seed)),
+                                   name_cells=v["nc"].get("real" if split == "real" else "simulated"),
+                                   cluster="session" if split == "real" else "scenario")
+            progress["n_scored"] += 1
+        progress["step"] = "re-hash"
+        changed = _rehash(inputs)
+        gi = v["gate_info"]
+        if not gi.get("injected") and A.sha256_file(gi["path"]) != gi["sha256"]:
+            changed.append("gate binary")
+        if changed:
+            raise Refused(f"once only: input(s) changed while the run read them: {changed}")
+        target = dict(Counter(data.ds[("real", 1)][i].get("h1_stratum") for i in data.expected[("real", 1)]))
+        if None in target:
+            raise Refused("H4 tier 1: a real tier-1 record has no h1_stratum; the reweighting target is the real mix")
+        ctx = {"configs": v["cfg_meta"], "h2_arms": spec["h2_arms"], "h2_comparator": spec["h2_comparator"],
+               "gbt_config": spec["gbt_config"], "h4_rule": spec.get("h4_rule", "d13"),
+               "h4_include_classical": spec["h4_include_classical"],
+               "include_exploratory_arms": v["include_expl"],
+               "d24_tier2_distill_reasoning": spec.get("d24_tier2_distill_reasoning"),
+               "sha": {f"{s}.tier{t}": data.sha[(s, t)] for (s, t) in LOCK_KEYS},
+               "lock": {f"{s}.tier{t}": lock_sha256(lock_text, k, lock_path) for (s, t), k in LOCK_KEYS.items()},
+               "item_set": data.item_set, "real_target": target, "latency_ratios": v["latency"],
+               "real_explain_items_not_scored": data.n_real_explain_not_scored, "gate_reasons": v["gate_reasons"],
+               "gate": {k: gi.get(k) for k in ("path", "sha256", "pinned", "injected", "vcs_revision",
+                                               "pinned_commit", "pin_problems")},
+               "lineage": v["lineage"], "inputs": inputs, "selected_configs": selected,
+               "files": {f"{cid}|{seed}|{split}": {"predictions_sha256": pred_files[(cid, seed, split)][2],
+                                                   "model_id": runs[cid][seed]["model_id"]}
+                         for (cid, seed, split) in pred_files}}
+        progress["step"] = "analyses"
+        res = analyses(ctx, rows, None, None)
+        progress["step"] = "writing"
+        items_tmp = Path(tempfile.mkdtemp(prefix=".analysis-items-", dir=out["items"].parent))
+        try:
+            items_sha = {}
+            for (cid, seed, split), r in sorted(rows.items(), key=lambda kv: tuple(map(str, kv[0]))):
+                for kind in ("items", "calibrated_items"):
+                    if r[kind] is None:
+                        continue
+                    name = f"{cid}.s{seed}.{split}.{'calibrated.' if kind == 'calibrated_items' else ''}items.jsonl"
+                    text = "".join(json.dumps(_clean(x), sort_keys=True) + "\n" for x in r[kind])
+                    (items_tmp / name).write_text(text, encoding="utf-8")
+                    items_sha[name] = _sha(text.encode("utf-8"))
+            os.rename(items_tmp, out["items"])
+        except BaseException:
+            shutil.rmtree(items_tmp, ignore_errors=True)
+            raise
+        ctx["items_sha256"] = items_sha
+    record = _record(1, ctx, res, _per_config(v["cfg_meta"], runs, rows), v["repo_dir"])
+    text = json.dumps(record, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+    record["_sha256"] = _write_once(out["phase1"], text)
+    _write_once(out["phase1_report"], render_report(record))
+    return record
+
+
+def _per_config(cfg_meta: dict, runs: dict, rows: dict) -> dict:
+    """Each configuration and run with every scored file's harness summary verbatim (strata, h1_strata,
+    name_cells, ...), its calibrated summary, T_all and the calibration secondaries."""
+    out = {}
+    for cid, meta in cfg_meta.items():
+        out[cid] = {**{k: meta[k] for k in ("tier", "technique", "family", "prompt_variant", "base", "model_class",
+                                            "exploratory", "not_confirmatory")}, "runs": {}}
+        for s in meta["seeds"]:
+            r = runs[cid][s]
+            blk = {"model_id": meta["model_ids"][s], "val_score": meta["val_scores"][s],
+                   "val_metric": meta["val_metric"], "confirmatory": r["confirmatory"],
+                   "not_confirmatory_because": r["not_confirmatory_because"]}
+            for split in SPLITS:
+                x = rows.get((cid, s, split))
+                if x is not None:
+                    blk[split] = {k: x[k] for k in ("n", "summary", "calibrated_summary", "T_all",
+                                                    "n_forced_choice_changed_by_T_all", "calibration_secondary")
+                                  if k in x}
+            out[cid]["runs"][str(s)] = blk
+    return out
+
+
+def _record(phase: int, ctx: dict, res: dict, per_config: dict, repo_dir) -> dict:
+    commit, dirty = T._git_info(Path(repo_dir) if repo_dir else STUDY.parent)
+    params = {k: ctx[k] for k in ("h2_comparator", "h2_arms", "gbt_config", "h4_rule", "h4_include_classical",
+                                  "include_exploratory_arms", "d24_tier2_distill_reasoning")}
+    params.update(n_resamples=S.N_RESAMPLES, bootstrap_seed=S.DEFAULT_SEED, alpha=G1.ALPHA)
+    rec = {"task": TASK, "phase": phase, "status": "final" if phase == 2 else "audit-pending",
+           "git_commit": commit, "git_dirty": dirty, "plan": PLAN, "decisions": DECISIONS,
+           "open_decisions": OPEN_DECISIONS, "heldout_manifest_fields": list(HELDOUT_MANIFEST_FIELDS),
+           "parameters": params, "context": ctx, "configs": per_config, **res, "spec_checklist": spec_checklist(phase),
+           "not_here": "figures (results/stage1/figures/) and real Explain items: P-07"}
+    return _clean(rec)
+
+
+# --- phase 2 ----------------------------------------------------------------------------------------------------------
+
+def check_audit(key, score, ctx: dict) -> tuple:
+    """The audit key and score bound to phase 1: per H2 arm one seed's items file and predictions as scored here,
+    the frozen held-out tier-2 file, n = 100, held-out, a non-draft rubric the score output repeats."""
+    try:
+        A.check_key(key)
+    except A.AuditError as e:
+        raise Refused(f"audit: {e}") from e
+    if key["n"] != AUDIT_N:
+        raise Refused(f"audit: n = {key['n']}; the plan registers {AUDIT_N} test answers per tier-2 arm")
+    if key.get("allow_heldout") is not True:
+        raise Refused("audit: the key was not drawn with --allow-heldout (it must sample the held-out test answers)")
+    rub = key["rubric"]
+    if rub.get("draft") is not False:
+        raise Refused("audit: the key's rubric is a draft (or does not say); the audit needs the approved rubric")
+    if [d.get("sha256") if isinstance(d, dict) else None for d in key.get("datasets") or []] \
+            != [ctx["sha"]["test_sim.tier2"]]:
+        raise Refused("audit: the key's datasets are not exactly the frozen held-out tier-2 file")
+    if key.get("real_candidates") is not None:
+        raise Refused("audit: the key read real candidates; H2's audit is on the simulated held-out answers")
+    if not isinstance(score, dict) or score.get("blinded_sha256") != key["blinded_sha256"] \
+            or score.get("n") != key["n"] or score.get("rubric_sha256") != rub["sha256"] \
+            or not isinstance(score.get("arms"), dict) or set(score["arms"]) != set(key["arms"]):
+        raise Refused("audit: the score output is not this key's (blinded sha256, n, rubric sha256 or arms differ)")
+    roles, seeds = {}, {}
+    for name, a in key["arms"].items():
+        hit = None
+        for role, cid in ctx["h2_arms"].items():
+            for seed in ctx["configs"][cid]["seeds"]:
+                f = ctx["files"].get(f"{cid}|{seed}|test_sim")
+                if f and a.get("model_id") == f["model_id"]:
+                    hit = (role, cid, seed, f, f"{cid}.s{seed}.test_sim.items.jsonl")
+        if hit is None:
+            raise Refused(f"audit: arm {name!r} (model_id {a.get('model_id')!r}) is no checkpoint of H2's arms")
+        role, cid, seed, f, iname = hit
+        want = ctx["items_sha256"][iname]
+        if a.get("items_sha256") != want or not Path(str(a.get("items"))).is_file() \
+                or A.sha256_file(a["items"]) != want:
+            raise Refused(f"audit: arm {name!r}: its items file is not phase 1's {iname} (sha256 differs)")
+        if a.get("predictions_sha256") != f["predictions_sha256"]:
+            raise Refused(f"audit: arm {name!r}: its predictions are not the file phase 1 scored for {cid} seed {seed}")
+        if role in roles:
+            raise Refused(f"audit: two arms are the {role} arm")
+        roles[role], seeds[role] = name, seed
+    if set(roles) != {"rl", "distill"} or len(key["arms"]) != 2:
+        raise Refused("audit: the arms are not exactly H2's RL and distillation arms")
+    return roles, seeds
+
+
+def audit_phase(manifest_path: str, lock_path: str, audit_key_path: str, audit_score_path: str, *,
+                repo_dir: Optional[str] = None) -> dict:
+    """Phase 2: bind the audit to phase 1, recompute every test from phase 1's rows with the audit, final record."""
+    manifest, manifest_sha, _ = load_analysis_manifest(manifest_path)
+    led_path = ledger_path(manifest_path, manifest, manifest_sha)
+    if not led_path.is_file():
+        raise Refused(f"phase 2: no ledger {led_path}; run phase 1 (score) first")
+    led = Ledger(led_path)
+    events = led.events()
+    done1 = [e for e in events if e.get("event") == "end" and e.get("phase") == 1 and e.get("state") == "completed"]
+    if len(done1) != 1:
+        raise Refused("phase 2: phase 1 did not complete for this analysis manifest")
+    if any(e.get("event") == "end" and e.get("phase") == 2 and e.get("state") == "completed" for e in events):
+        raise Refused("once only: phase 2 already completed for this analysis manifest")
+    out = _outputs(Path(manifest_path).resolve().parent)
+    for k in ("final", "final_report"):
+        if out[k].exists() or out[k].is_symlink():
+            raise Refused(f"once only: {out[k]} exists")
+    led.append({"event": "start", "phase": 2, "audit_key": audit_key_path, "audit_score": audit_score_path})
+    progress = {"step": "phase-1 record"}
+    try:
+        p1_bytes = _read(out["phase1"], "phase-1 record")
+        if _sha(p1_bytes) != done1[0]["record"]["sha256"]:
+            raise Refused("phase 2: the phase-1 record is not the one the ledger recorded")
+        p1 = _loads(p1_bytes, "phase-1 record")
+        ctx = p1["context"]
+        if _sha(_read(lock_path, "STUDY.lock")) != ctx["inputs"]["study_lock"]["sha256"]:
+            raise Refused("phase 2: STUDY.lock changed since phase 1")
+        check_lock_is_harness_lock(lock_path)
+        progress["step"] = "rows"
+        rows = {}
+        for name, sha in ctx["items_sha256"].items():
+            data = _read(out["items"] / name, "phase-1 items")
+            if _sha(data) != sha:
+                raise Refused(f"phase 2: {name} changed since phase 1")
+            parts = name.split(".")
+            cid, s, split = parts[0], int(parts[1][1:]), parts[2]
+            r = rows.setdefault((cid, s, split), {"items": None, "calibrated_items": None})
+            r["calibrated_items" if ".calibrated." in name else "items"] = _jsonl(name, data)
+        for (cid, s, split), r in rows.items():
+            r["summary"] = p1["configs"][cid]["runs"][str(s)][split]["summary"]
+        progress["step"] = "audit"
+        key_bytes, score_bytes = _read(audit_key_path, "audit key"), _read(audit_score_path, "audit score")
+        key, score = _loads(key_bytes, "audit key"), _loads(score_bytes, "audit score")
+        roles, seeds = check_audit(key, score, ctx)
+        ctx = dict(ctx, audit={"key": {"path": audit_key_path, "sha256": _sha(key_bytes)},
+                               "score": {"path": audit_score_path, "sha256": _sha(score_bytes)},
+                               "arms": roles, "seeds": seeds, "rubric_sha256": key["rubric"]["sha256"],
+                               "n": key["n"]})
+        progress["step"] = "analyses"
+        res = analyses(ctx, rows, score, roles)
+        progress["step"] = "writing"
+        record = _record(2, ctx, res, p1["configs"], repo_dir)
+        record["phase1_record_sha256"] = _sha(p1_bytes)
+        text = json.dumps(record, indent=1, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+        sha = _write_once(out["final"], text)
+        _write_once(out["final_report"], render_report(record))
+    except BaseException as e:
+        led.append({"event": "end", "phase": 2, "state": "refused", "step": progress["step"],
+                    "error": f"{type(e).__name__}: {e}"})
+        raise
+    led.append({"event": "end", "phase": 2, "state": "completed",
+                "record": {"path": str(out["final"]), "sha256": sha}})
+    return record
+
+
+# --- report -----------------------------------------------------------------------------------------------------------
 
 def _f(x, nd=3):
     return "n/a" if x is None else (f"{x:.{nd}f}" if isinstance(x, float) else str(x))
@@ -995,41 +1577,38 @@ def _f(x, nd=3):
 
 def render_report(r: dict) -> str:
     """A short report.md skeleton, every number taken from the record."""
-    g, h2, h4 = r["gate1"], r["h2"], r["h4"]
+    g, h2, h4, gs = r["gate1"], r["h2"], r["h4"], r["gate1_status"]
     sel, h1 = r["selection"], r["preliminary_h1"]
-    lines = [
-        "# Stage 1 analysis (Task 1.10)", "",
-        f"Record: written by `eval/analysis_run.py` at git {r['git_commit'][:12]}"
-        f"{' (dirty tree)' if r['git_dirty'] else ''}. Comparator (D-25(a)): `{r['parameters']['h2_comparator']}`; "
-        f"H4 rule (D-25(b)): `{r['parameters']['h4_rule']}`.", "",
-        "## Gate 1", "",
-        f"- H2 (RL − distillation grounded-correct, held-out simulated): observed {_f(h2['observed'])}, "
-        f"95% CI [{_f(h2['ci_low'])}, {_f(h2['ci_high'])}], p {_f(h2['p_value'], 4)} → Holm-adjusted "
-        f"{_f(g['p_adjusted']['H2'], 4)}: **{g['h2']['verdict']}**.",
-        f"- H4 tier 1: τ-b {_f(h4['tier1']['tau'])}, p {_f(h4['tier1']['p_value'], 4)}; tier 2: τ-b "
-        f"{_f(h4['tier2']['tau'])}, p {_f(h4['tier2']['p_value'], 4)}: **{g['h4']['verdict']}** "
-        f"(by rule: {g['h4_verdict_by_rule']}).",
-        f"- H2 real-testbed scope: {g['real_testbed_scope']}.",
-    ]
+    lines = ["# Stage 1 analysis (Task 1.10)", "",
+             f"Status: **{r['status']}** (phase {r['phase']}). Git {r['git_commit'][:12]}"
+             f"{' (dirty tree)' if r['git_dirty'] else ''}. Comparator (D-25(a)): "
+             f"`{r['parameters']['h2_comparator']}`; H4 rule (D-25(b)): `{r['parameters']['h4_rule']}`; classical "
+             f"configurations in H4 (D-26): {r['parameters']['h4_include_classical']}.", ""]
+    if not gs["confirmatory"]:
+        lines += ["**Gate 1 is not confirmatory:** " + "; ".join(gs["not_confirmatory_because"]) + ".", ""]
+    lines += ["## Gate 1" + ("" if gs["final"] else " (not final: audit pending)"), "",
+              f"- H2 (RL − distillation grounded-correct, held-out simulated): observed {_f(h2['observed'])}, "
+              f"95% CI [{_f(h2['ci_low'])}, {_f(h2['ci_high'])}], p {_f(h2['p_value'], 4)} → Holm-adjusted "
+              f"{_f(g['p_adjusted']['H2'], 4)}: **{g['h2']['verdict']}**.",
+              f"- H4 tier 1 ({h4['tier1']['configs']}): τ-b {_f(h4['tier1']['tau'])}, p {_f(h4['tier1']['p_value'], 4)}; "
+              f"tier 2 ({h4['tier2']['configs']}): τ-b {_f(h4['tier2']['tau'])}, p {_f(h4['tier2']['p_value'], 4)}: "
+              f"**{g['h4']['verdict']}** (by rule: {g['h4_verdict_by_rule']}).",
+              f"- H2 real-testbed scope: {g['real_testbed_scope']}."]
     if h2.get("audit"):
-        a = h2["audit"]
         lines.append(f"- Gate-gaming audit, RL − distillation grounded-correct with flagged items as fails: "
-                     f"{_f(a['rl_minus_distill_flagged_as_fail'])}.")
+                     f"{_f(h2['audit']['rl_minus_distill_flagged_as_fail'])}.")
     else:
-        lines.append("- Gate-gaming audit: not supplied.")
+        lines.append("- Gate-gaming audit: pending (phase 2).")
     for n in g.get("notes") or []:
         lines.append(f"- Note: {n}")
-    s = r["sensitivity"]["h2"]
+    s, t1 = r["sensitivity"]["h2"], r["sensitivity"]["tier1"]
     lines += ["", "## Generator sensitivity (exploratory)", "",
               f"- H2 arms on the `--hidden-exact-p 0` set: observed {_f(s['observed'])}, 95% CI "
               f"[{_f(s['ci_low'])}, {_f(s['ci_high'])}]."]
-    t1 = r["sensitivity"]["tier1"]
     if "contrasts" in t1:
         lines.append(f"- GBT vs best tier-1 LLM `{t1['best_llm']}`: ΔF1 {_f(t1['contrasts']['delta_f1']['observed'])}, "
                      f"ΔBrier {_f(t1['contrasts']['delta_brier']['observed'])}.")
-    else:
-        lines.append(f"- Tier 1: {t1.get('not_run')}.")
-    lines += ["", "## Preliminary H1 view (not the H1 test; Gate 2)", ""]
+    lines += ["", "## Preliminary H1 view (real H1 population; not the H1 test, Gate 2)", ""]
     if "not_run" in h1:
         lines.append(f"- {h1['not_run']}.")
     else:
@@ -1038,33 +1617,50 @@ def render_report(r: dict) -> str:
             lines.append(f"- `{arm}` vs GBT: ΔF1 {_f(row['delta_f1']['observed'])} (upper "
                          f"{_f(row['delta_f1']['upper_bound_holds'])}), ΔBrier {_f(row['delta_brier']['observed'])} "
                          f"(upper {_f(row['delta_brier']['upper_bound_holds'])}).")
-        lines.append(f"- Verdict: {h1['verdict'] if h1['verdict'] else h1['accuracy_calibration_verdict'] + ' (ΔF1/ΔBrier only; latency not measured)'}.")
+        verdict = h1["verdict"] if h1["verdict"] else \
+            h1["accuracy_calibration_verdict"] + " (ΔF1/ΔBrier only; latency not measured)"
+        lines.append(f"- Verdict: {verdict}.")
     lines += ["", "## Selection on validation (to Stage 3 / Gate-1 decision)", ""]
     for t in (1, 2):
         b = sel[f"tier{t}"]
         lines.append(f"- Tier {t}: best LLM `{b['best_llm']}` ({b['metric']}); top techniques "
                      f"{b.get('top_techniques')} (2 or 3 to Stage 2: Gate-1 decision).")
-    lines += ["", "## Open decisions", ""] + [f"- {k}: {v}" for k, v in sorted(r["open_decisions"].items())]
+    changed = [(cid, s, sp, x[sp]["n_forced_choice_changed_by_T_all"]) for cid, c in r["configs"].items()
+               for s, x in c["runs"].items() for sp in SPLITS
+               if isinstance(x.get(sp), dict) and x[sp].get("n_forced_choice_changed_by_T_all")]
+    if changed:
+        lines += ["", "## Note: T_all moved forced choices", "",
+                  "Forced-choice metrics use the raw rows; these files had items whose forced choice differs after "
+                  "scaling: " + ", ".join(f"{c} seed {s} {sp} ({n})" for c, s, sp, n in changed) + "."]
+    lines += ["", "## Open decisions", ""] + [f"- {k}: {x}" for k, x in sorted(r["open_decisions"].items())]
     return "\n".join(lines) + "\n"
 
 
+# --- CLI ------------------------------------------------------------------------------------------------------------
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--manifest", required=True, help="the analysis-run track manifest (analysis_run: true)")
-    ap.add_argument("--study-lock", required=True, help="ladder-study/STUDY.lock (the harness's own)")
-    ap.add_argument("--inputs", required=True, help="the inputs spec (JSON; README *Analysis run*)")
-    ap.add_argument("--out", required=True, help="the write-once results record (JSON)")
-    ap.add_argument("--report", help="the write-once report.md skeleton (default: report.md next to --out)")
-    ap.add_argument("--gate-bin", help="labelgen binary for the tier-2 gate (default: $LABELGEN or labelgen)")
-    ap.add_argument("--h4-rule", choices=G1.H4_RULES, help="D-25(b); default the spec's, else 'd13'")
+    sub = ap.add_subparsers(dest="phase", required=True)
+    p1 = sub.add_parser("score", help="phase 1: score every held-out file once and run the tests")
+    p2 = sub.add_parser("audit", help="phase 2: add the gate-gaming audit; final record")
+    for p in (p1, p2):
+        p.add_argument("--manifest", required=True, help="the analysis-run track manifest (analysis_run: true)")
+        p.add_argument("--study-lock", required=True, help="ladder-study/STUDY.lock (the harness's own)")
+    p1.add_argument("--inputs", required=True, help="the inputs spec (JSON; README *Analysis run*)")
+    p1.add_argument("--gate-bin", help="labelgen built at STUDY.lock's di_agent_commit (required)")
+    p2.add_argument("--audit-key", required=True, help="audit.py sample's key.json")
+    p2.add_argument("--audit-score", required=True, help="audit.py score's output")
     a = ap.parse_args(argv)
     try:
-        run(a.manifest, a.study_lock, a.inputs, a.out, a.report, gate_bin=a.gate_bin, h4_rule=a.h4_rule)
+        if a.phase == "score":
+            score_phase(a.manifest, a.study_lock, a.inputs, a.gate_bin)
+        else:
+            audit_phase(a.manifest, a.study_lock, a.audit_key, a.audit_score)
     except (Refused, H.HeldOutError, H.DataError, GateUnavailable, GateError, FileNotFoundError, G1.Gate1Error,
-            T.TrackingError) as e:
+            T.TrackingError, OSError) as e:
         print(f"analysis_run: {e}", file=sys.stderr)
         return 2
-    print(f"analysis_run: wrote {a.out}")
+    print(f"analysis_run: phase {'1' if a.phase == 'score' else '2'} written next to {a.manifest}")
     return 0
 
 
