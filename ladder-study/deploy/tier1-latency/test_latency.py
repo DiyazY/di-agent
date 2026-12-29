@@ -1224,5 +1224,135 @@ class F16Equivalence(unittest.TestCase):
                 srv.kill()
 
 
+# --- Task 2.2 results file (P-07b) ---------------------------------------------------------
+
+class Task22Ratios(Tmp):
+    """``latency.py ratios`` on result directories written the way ``run`` writes them (summary = manifest config,
+    latency.jsonl bound by its sha256)."""
+
+    def setUp(self):
+        super().setUp()
+        self.items = self.root / "real" / "candidates.jsonl"
+        self.items.parent.mkdir(parents=True)
+        self.items.write_text('{"id": "x"}\n')
+        self.hosts = {"rpi4": ("pi", "aarch64", "Cortex-A72"), "jetson_8gb": ("orin", "aarch64", "ARMv8 Processor")}
+
+    def result(self, name, arm, medians_ms, host, model="lgbm", confirmatory=True, real=True, items=None, edit=None):
+        self.n = getattr(self, "n", 0) + 1
+        rd = self.root / f"{name}-{self.n}"
+        rd.mkdir()
+        rows = [{"index": 0, "latency_ns": 1, "warmup": True}] + \
+            [{"index": i, "latency_ns": int(ms * 1e6), "warmup": False} for i, ms in enumerate(medians_ms)]
+        lat = "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows).encode()
+        items = items or self.items
+        summary = {"arm": arm, "model_id": "lgbm-evidence" if arm == "classical" else "gguf:m.gguf",
+                   "technique": "classical-temperature" if arm == "classical" else "gguf-zeroshot",
+                   "real_set_run": real, "confirmatory": confirmatory,
+                   "confirmatory_reasons": [] if confirmatory else ["--cache-prompt off"],
+                   "latency": LT.stats_ms([r["latency_ns"] for r in rows if not r["warmup"]]),
+                   "items": {"path": str(items), "sha256": LT.file_sha256(items)},
+                   "arm_config": {"model": model} if arm == "classical" else {"gguf_sha256": "a" * 64},
+                   "host": {"uname": {"node": host[0], "machine": host[1]}, "cpu_model": host[2]}}
+        if edit:
+            edit(summary)
+        with mock.patch.object(LT.T, "_git_info", return_value=("0" * 40, False)):
+            man = LT.T.create_manifest(run_id=f"tier1-latency-{arm}", repo_dir=LT.STUDY.parent, dataset_paths=[items],
+                                       config=summary, seed=0, technique=summary["technique"], tier=1,
+                                       model_id=summary["model_id"], student_checkpoint_id=None,
+                                       student_checkpoint_revision=None, wall_time_seconds=1.0, gpu_hours=0.0,
+                                       started_at="2026-01-01T00:00:00+00:00", ended_at="2026-01-01T00:00:01+00:00",
+                                       status="finished")
+        man["latency_jsonl_sha256"] = hashlib.sha256(lat).hexdigest()
+        (rd / "latency.jsonl").write_bytes(lat)
+        (rd / "summary.json").write_text(json.dumps(summary, indent=1, sort_keys=True))
+        LT.T.write_manifest(rd / "manifest.json", man)
+        return str(rd)
+
+    def four(self, **over):
+        d = {}
+        for m, (g, ll) in {"rpi4": ([1.0, 2.0, 3.0], [400.0, 500.0, 600.0]),
+                           "jetson_8gb": ([0.5, 0.5, 0.5], [40.0, 50.0, 60.0])}.items():
+            d[m] = {"gbt": over.get(f"{m}_gbt") or self.result(f"{m}-gbt", "classical", g, self.hosts[m]),
+                    "llm": over.get(f"{m}_llm") or self.result(f"{m}-llm", "llm", ll, self.hosts[m])}
+        return d
+
+    def refused(self, text, results):
+        with self.assertRaises(LT.Refused) as cm:
+            LT.task22(results)
+        self.assertIn(text, str(cm.exception))
+
+    def test_ratio_is_llm_median_over_gbt_median_in_load_latencys_shape(self):
+        rec = LT.task22(self.four())
+        self.assertEqual(rec["task"], "2.2")
+        self.assertEqual(rec["ratios"], {"rpi4": 500.0 / 2.0, "jetson_8gb": 50.0 / 0.5})
+        self.assertTrue(rec["confirmatory"], rec["not_confirmatory_because"])
+        self.assertEqual(set(rec["machines"]["rpi4"]["gbt"]["sha256"]), {"summary.json", "manifest.json", "latency.jsonl"})
+        sys.path.insert(0, str(LT.STUDY / "eval"))
+        import analysis_run as AR  # the consumer's own check
+        data = json.dumps(rec).encode()
+        self.assertEqual(AR.load_latency(data, "t.json"), rec["ratios"])
+
+    def test_cli_writes_once(self):
+        r = self.four()
+        out = self.root / "tier1_latency.json"
+        argv = ["ratios", "--rpi4-gbt", r["rpi4"]["gbt"], "--rpi4-llm", r["rpi4"]["llm"], "--jetson-gbt",
+                r["jetson_8gb"]["gbt"], "--jetson-llm", r["jetson_8gb"]["llm"], "--out", str(out)]
+        self.assertEqual(run_main(argv)[0], 0)
+        self.assertEqual(json.loads(out.read_text())["ratios"]["rpi4"], 250.0)
+        rc, err = run_main(argv)
+        self.assertEqual(rc, 2)
+        self.assertIn("never overwritten", err)
+
+    def test_not_confirmatory_when_a_result_is_not_or_not_real(self):
+        rec = LT.task22(self.four(jetson_8gb_llm=self.result("j-llm", "llm", [50.0], self.hosts["jetson_8gb"],
+                                                             confirmatory=False)))
+        self.assertFalse(rec["confirmatory"])
+        self.assertIn("jetson_8gb llm: not confirmatory (--cache-prompt off)", rec["not_confirmatory_because"])
+        rec = LT.task22(self.four(rpi4_gbt=self.result("r-gbt", "classical", [2.0], self.hosts["rpi4"], real=False)))
+        self.assertFalse(rec["confirmatory"])
+        self.assertIn("rpi4 gbt: not a --real-set-run", rec["not_confirmatory_because"][0])
+
+    def test_gbt_must_be_the_lgbm_classical_arm(self):
+        self.refused("GBT is the LightGBM classical arm",
+                     self.four(rpi4_gbt=self.result("r-gbt", "classical", [2.0], self.hosts["rpi4"], model="lr")))
+        self.refused("GBT is the LightGBM classical arm",
+                     self.four(rpi4_gbt=self.result("r-gbt", "llm", [2.0], self.hosts["rpi4"])))
+
+    def test_llm_must_be_the_llm_arm(self):
+        self.refused("not the llm arm", self.four(rpi4_llm=self.result("r-llm", "classical", [2.0], self.hosts["rpi4"])))
+
+    def test_same_host_per_machine_and_two_hosts(self):
+        self.refused("come from different hosts",
+                     self.four(rpi4_llm=self.result("r-llm", "llm", [500.0], self.hosts["jetson_8gb"])))
+        self.refused("come from one host", self.four(
+            jetson_8gb_gbt=self.result("j-gbt", "classical", [0.5], self.hosts["rpi4"]),
+            jetson_8gb_llm=self.result("j-llm", "llm", [50.0], self.hosts["rpi4"])))
+
+    def test_one_items_file(self):
+        other = self.root / "real2" / "candidates.jsonl"
+        other.parent.mkdir()
+        other.write_text('{"id": "y"}\n')
+        self.refused("measured different items files",
+                     self.four(rpi4_llm=self.result("r-llm", "llm", [500.0], self.hosts["rpi4"], items=other)))
+
+    def test_summary_bound_to_manifest_and_latency_rows(self):
+        r = self.four()
+        sp = Path(r["rpi4"]["gbt"]) / "summary.json"
+        s = json.loads(sp.read_text())
+        s["latency"]["median_ms"] = 0.001
+        sp.write_text(json.dumps(s))
+        self.refused("is not its manifest's config", r)
+        r = self.four(rpi4_gbt=self.result("r2-gbt", "classical", [2.0], self.hosts["rpi4"]))
+        (Path(r["rpi4"]["gbt"]) / "latency.jsonl").write_text("")
+        self.refused("does not hash to its manifest's latency_jsonl_sha256", r)
+        self.refused("is not the summary's", self.four(
+            rpi4_gbt=self.result("r3-gbt", "classical", [2.0], self.hosts["rpi4"],
+                                 edit=lambda s: s["latency"].update(median_ms=0.001))))
+
+    def test_machines_exactly_two(self):
+        r = self.four()
+        self.refused("give results for exactly", {"rpi4": r["rpi4"]})
+
+
 if __name__ == "__main__":
     unittest.main()

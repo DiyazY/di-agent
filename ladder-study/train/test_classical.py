@@ -570,3 +570,235 @@ class Refusals(ToySplit):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- held-out mode (P-07b) ---------------------------------------------------------------
+
+FAKE_GIT = ("0" * 40, False)
+
+
+def sha256_file(p) -> str:
+    import hashlib
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def analysis_fixture(root: Path, runs: dict, datasets: list, name: str = "analysis", edit_selected=None,
+                     analysis_run: bool = True) -> str:
+    """An analysis-run manifest under ``root/name`` whose selected_configs binds ``runs`` ({config id: [validation run
+    dirs]}) by run_id and manifest sha256, and whose datasets are ``datasets`` (the held-out files)."""
+    import track as T
+    sel = {}
+    for cid, dirs in runs.items():
+        ms = [(json.loads((Path(d) / "manifest.json").read_text()), sha256_file(Path(d) / "manifest.json")) for d in dirs]
+        m0 = ms[0][0]
+        base = (f"{m0['student_checkpoint_id']}@{m0['student_checkpoint_revision']}"
+                if m0.get("student_checkpoint_id") else None)
+        sel[cid] = {"technique": m0["technique"], "prompt_variant": (m0.get("config") or {}).get("variant"),
+                    "base": base, "runs": {str(m["seed"]): {"run_id": m["run_id"], "manifest_sha256": s}
+                                           for m, s in ms}}
+    if edit_selected:
+        edit_selected(sel)
+    d = root / name
+    d.mkdir(parents=True, exist_ok=True)
+    sp = d / "selected-configs.json"
+    sp.write_text(json.dumps(sel, sort_keys=True))
+    with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
+        m = T.create_manifest(run_id="stage1-analysis", repo_dir=C.STUDY.parent, dataset_paths=datasets,
+                              config={"task": "1.10"}, seed=0, technique="analysis", tier="both", model_id="analysis",
+                              student_checkpoint_id=None, student_checkpoint_revision=None, wall_time_seconds=0.0,
+                              gpu_hours=0.0, started_at="2026-01-01T00:00:00+00:00",
+                              ended_at="2026-01-01T00:00:01+00:00", status="finished", analysis_run=analysis_run,
+                              selected_configs_path=str(sp) if analysis_run else None)
+    if not analysis_run:
+        m["selected_configs"] = sel  # invalid on purpose only through analysis_run False + no selection
+        m["selected_configs"] = None
+    mp = d / "manifest.json"
+    T.write_manifest(mp, m)
+    return str(mp)
+
+
+def check_with_analysis_run(test, hm_path: str, pred_path: str, val_dir: str, dataset: str, tier: int,
+                            model_class: str) -> dict:
+    """``eval/analysis_run.check_heldout_manifest`` (the consumer's own check) on a runner's held-out output."""
+    import analysis_run as AR
+    hm = json.loads(Path(hm_path).read_text())
+    vm = json.loads((Path(val_dir) / "manifest.json").read_text())
+    run = {"manifest": vm, "manifest_sha256": sha256_file(Path(val_dir) / "manifest.json")}
+    return AR.check_heldout_manifest(hm, "test", run, sha256_file(pred_path), sha256_file(dataset), tier, model_class,
+                                     vm["technique"])
+
+
+class HeldoutMode(unittest.TestCase):
+    """classical.run_heldout and the shared train/heldout.py guards (torch-free)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory()
+        cls.root = Path(cls._td.name)
+        cls.train, cls.val = toy_split(cls.root)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(C.T, "_git_info", return_value=FAKE_GIT):
+            C.run(cls.train, cls.val, str(cls.root / "out"), models=("lr",), exploratory_platt=True)
+        cls.temp = str(cls.root / "out" / "lr-evidence-temperature-seed0")
+        cls.raw = str(cls.root / "out" / "lr-evidence-raw-seed0")
+        cls.platt = str(cls.root / "out" / "lr-evidence-platt-exploratory-seed0")
+        recs = toy_records(30, [f"toy-te{k:02d}" for k in range(3)], seed=3)
+        recs[0]["tier0"] = {"settled": True, "rule": "composition", "action": "confirm"}  # not scored
+        cls.test_recs = recs
+        cls.test = write_jsonl(cls.root / "heldout" / "test" / "tier1" / "test.jsonl", recs)
+        cls.analysis = analysis_fixture(cls.root, {"t1-gbt": [cls.temp], "t1-raw": [cls.raw]}, [cls.test])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def setUp(self):
+        self.n = getattr(self, "n", 0)
+
+    def out(self):
+        HeldoutMode._k = getattr(HeldoutMode, "_k", 0) + 1
+        return str(self.root / f"held-{HeldoutMode._k}")
+
+    def heldout(self, run=None, analysis=None, path=None, split="test_sim", **kw):
+        with mock.patch.object(C.T, "_git_info", return_value=FAKE_GIT):
+            return C.run_heldout(run or self.temp, self.analysis if analysis is None else analysis, path or self.test,
+                                 split, self.out(), **kw)
+
+    def refused(self, text, **kw):
+        with self.assertRaises(C.Refused) as cm:
+            self.heldout(**kw)
+        self.assertIn(text, str(cm.exception))
+        return str(cm.exception)
+
+    def test_validation_runs_record_confirmatory(self):
+        for d, want in ((self.temp, True), (self.raw, False), (self.platt, False)):
+            cfg = json.loads((Path(d) / "manifest.json").read_text())["config"]
+            self.assertIs(cfg["confirmatory"], want, d)
+            self.assertEqual(cfg["confirmatory_rule"], C.CONFIRMATORY_RULE)
+
+    def test_end_to_end_meets_the_analysis_runs_contract(self):
+        res = self.heldout()
+        preds = read_lines(res["predictions"])
+        scored = [r for r in self.test_recs if not r["tier0"]["settled"]]
+        self.assertEqual([p["item_id"] for p in preds], [r["id"] for r in scored])
+        want = C.score_saved(self.temp, scored)
+        self.assertEqual([p["p_causal"] for p in preds], [float(min(1.0, max(0.0, x))) for x in want["p_raw"]])
+        self.assertEqual({p["technique"] for p in preds}, {"classical-temperature"})
+        cfg = check_with_analysis_run(self, res["manifest"], res["predictions"], self.temp, self.test, 1, "classical")
+        self.assertIs(cfg["confirmatory"], True)
+        self.assertTrue(cfg["calibration"].startswith("none"))
+        self.assertEqual(sorted(p.name for p in Path(res["dir"]).iterdir()), ["manifest.json", "predictions.jsonl"])
+
+    def test_raw_run_is_not_confirmatory(self):
+        res = self.heldout(run=self.raw)
+        cfg = json.loads(Path(res["manifest"]).read_text())["config"]
+        self.assertIs(cfg["confirmatory"], False)
+        self.assertIn("not the confirmatory variant", cfg["not_confirmatory_because"][0])
+
+    def test_cli(self):
+        out = self.out()
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(C.T, "_git_info", return_value=FAKE_GIT):
+            rc = C.main(["--validation-run", self.temp, "--analysis-manifest", self.analysis, "--heldout", self.test,
+                         "--heldout-split", "test_sim", "--out", out])
+        self.assertEqual(rc, 0)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            C.main(["--validation-run", self.temp, "--analysis-manifest", self.analysis, "--heldout", self.test,
+                    "--heldout-split", "test_sim", "--out", out, "--models", "lgbm"])
+
+    # the guards (train/heldout.py and classical-specific), one refusal each
+    def test_needs_the_analysis_manifest(self):
+        self.refused("analysis manifest: held-out mode needs --analysis-manifest", analysis="")
+
+    def test_analysis_manifest_must_be_an_analysis_run(self):
+        p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.val], name="not-analysis", analysis_run=False)
+        self.refused("analysis_run False, status 'finished'; held-out mode needs a finished analysis run", analysis=p)
+
+    def test_selected_configs_file_bound(self):
+        p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.test], name="sel-changed")
+        (Path(p).parent / "selected-configs.json").write_text("{}")
+        self.refused("no longer hashes to the recorded sha256", analysis=p)
+
+    def test_validation_run_must_be_selected(self):
+        p = analysis_fixture(self.root, {"t1-raw": [self.raw]}, [self.test], name="other-selected")
+        self.refused("is not one of the analysis manifest's selected runs", analysis=p)
+
+    def test_validation_run_sha_bound(self):
+        p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.test], name="sha-bound",
+                             edit_selected=lambda s: s["t1-gbt"]["runs"]["0"].update(manifest_sha256="0" * 64))
+        self.refused("is not one of the analysis manifest's selected runs", analysis=p)
+
+    def test_validation_run_technique_bound(self):
+        p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.test], name="tech-bound",
+                             edit_selected=lambda s: s["t1-gbt"].update(technique="classical-raw"))
+        self.refused("selected_configs.t1-gbt says 'classical-raw'", analysis=p)
+
+    def test_platt_run_refused(self):
+        p = analysis_fixture(self.root, {"t1-platt": [self.platt]}, [self.test], name="platt")
+        self.refused("is not a raw or temperature train/classical.py", run=self.platt, analysis=p)
+
+    def test_heldout_file_must_be_an_analysis_dataset(self):
+        other = write_jsonl(self.root / "heldout2" / "test" / "tier1" / "test.jsonl", self.test_recs[:10])
+        self.refused("is not one of the analysis manifest's datasets", path=other)
+
+    def test_heldout_file_changed(self):
+        p = write_jsonl(self.root / "heldout3" / "test" / "tier1" / "test.jsonl", self.test_recs)
+        a = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [p], name="changed")
+        write_jsonl(Path(p), self.test_recs[:5])
+        self.refused("is not one of the analysis manifest's datasets with this sha256", path=p, analysis=a)
+
+    def test_heldout_path_required(self):
+        a = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.val], name="val-as-heldout")
+        self.refused("is not a held-out (test or real) path", path=self.val, analysis=a)
+
+    def test_split_label(self):
+        self.refused("--heldout-split real but", split="real")
+        self.refused("--heldout-split must be one of", split="val")
+
+    def test_existing_output(self):
+        out = self.out()
+        with mock.patch.object(C.T, "_git_info", return_value=FAKE_GIT):
+            C.run_heldout(self.temp, self.analysis, self.test, "test_sim", out)
+            with self.assertRaises(C.Refused) as cm:
+                C.run_heldout(self.temp, self.analysis, self.test, "test_sim", out)
+        self.assertIn("output:", str(cm.exception))
+
+    def test_records_need_evidence_features(self):
+        recs = copy.deepcopy(self.test_recs)
+        del recs[3]["abs_r"]
+        p = write_jsonl(self.root / "heldout4" / "test" / "tier1" / "test.jsonl", recs)
+        a = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [p], name="no-features")
+        self.refused("lacks the evidence features", path=p, analysis=a)
+
+    def real_set(self, tag, frozen_ok=True):
+        recs = copy.deepcopy(self.test_recs)
+        for r in recs:
+            r.update(source="real")
+        p = write_jsonl(self.root / tag / "real" / "candidates.jsonl", recs)
+        a = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [p], name=f"a-{tag}")
+        lock = sha256_file(p) if frozen_ok else "0" * 64
+        return p, a, mock.patch.object(C.H, "_frozen_candidates_hash", return_value=lock)
+
+    def test_real_set_verified_against_the_freeze_and_predictions_guarded(self):
+        p, a, lock = self.real_set("real-ok")
+        calls = []
+        orig = C.H.guard_real_predictions
+
+        def spy(path, preds, allow, cands):
+            calls.append((path, len(preds), allow, cands))
+            return orig(path, preds, allow, cands)
+        with lock, mock.patch.object(C.H, "guard_real_predictions", side_effect=spy):
+            res = self.heldout(path=p, analysis=a, split="real")
+        self.assertEqual(calls, [(p, len(self.test_recs) - 1, True, p)])  # C-09: the predictions pass the guard
+        self.assertEqual(sorted(x.name for x in Path(res["dir"]).iterdir()), ["manifest.json", "predictions.jsonl"])
+        self.assertEqual(json.loads(Path(res["manifest"]).read_text())["datasets"][0]["sha256"], sha256_file(p))
+
+    def test_real_set_not_frozen_refused(self):
+        p, a, lock = self.real_set("real-bad", frozen_ok=False)
+        with lock:
+            self.refused("real set: real-set file", path=p, analysis=a, split="real")
+
+    def test_real_records_need_the_real_split(self):
+        recs = copy.deepcopy(self.test_recs)
+        recs[2]["source"] = "real"
+        p = write_jsonl(self.root / "heldout5" / "test" / "tier1" / "test.jsonl", recs)
+        a = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [p], name="real-in-sim")
+        self.refused("real set: ", path=p, analysis=a)

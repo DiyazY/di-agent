@@ -179,6 +179,15 @@ CONFIRMATORY_RULE = ("true only for classical-temperature: the confirmatory cali
                      "technique == classical-temperature)")
 
 
+def feature_text() -> str:
+    """What ``prompt_sha256`` hashes for a classical run (plan Task 0.12's "prompt" read for a model that is sent
+    features, not text; ``eval/analysis_run`` requires a prompt_sha256 on every run): a canonical JSON of the
+    feature set, the causal and orientation feature columns in order, and the estimators' feature transform."""
+    return json.dumps({"feature_set": FEATURE_SET, "features": EVIDENCE_NAMES, "orient_features": ORIENT_NAMES,
+                       "transform": "pilot/classical.py evidence_num / orient_feats; lr: StandardScaler fitted on the "
+                                    "training rows; lgbm: raw"}, sort_keys=True, separators=(",", ":"))
+
+
 def is_confirmatory(technique: str) -> bool:
     return technique == TECH_TEMP
 
@@ -595,7 +604,7 @@ def _run(train_path, val_path, out_dir, seed, models, exploratory_platt, repo_di
                 run_id=run_id, repo_dir=repo_dir, dataset_paths=[train_path, val_path], config=cfg,
                 seed=seed, technique=tech, tier=TIER, model_id=model_id, student_checkpoint_id=None,
                 student_checkpoint_revision=None, wall_time_seconds=arm["seconds"], gpu_hours=0.0,
-                started_at=started, ended_at=_now(), status="finished")
+                started_at=started, ended_at=_now(), status="finished", prompt_text=feature_text())
             for row in m["datasets"]:  # the hash of the bytes this run parsed
                 if row["sha256"] != read_hashes[row["path"]]:
                     raise Refused(f"{row['path']} changed while the run read it")
@@ -696,7 +705,8 @@ def _heldout(validation_run, analysis_manifest, path, split, out_dir, real_candi
     rd = HO.preflight(out_dir, val, split)
     HO.check_configuration(val, {}, {"model_id": MODEL_IDS[vcfg["model"]], "student_checkpoint_id": None,
                                      "student_checkpoint_revision": None, "technique": vm["technique"],
-                                     "seed": vm["seed"], "tier": TIER}, None)
+                                     "seed": vm["seed"], "tier": TIER},
+                           hashlib.sha256(feature_text().encode("utf-8")).hexdigest())
     started, t0 = _now(), time.perf_counter()
     scored = score_saved(val["dir"], heldout["records"])
     preds = [prediction(r, vm["model_id"], vm["seed"], vm["technique"], float(p), o)
@@ -711,8 +721,8 @@ def _heldout(validation_run, analysis_manifest, path, split, out_dir, real_candi
     pbytes = predictions_bytes(preds)
     m = HO.build_manifest(val=val, analysis=analysis, heldout=heldout, preds_bytes=pbytes,
                           inherited={k: vcfg[k] for k in HELDOUT_INHERIT if k in vcfg}, confirmatory=not why,
-                          not_confirmatory_because=why, prompt_text=None, repo_dir=repo_dir, started=started,
-                          seconds=seconds, gpu_hours=0.0,
+                          not_confirmatory_because=why, prompt_text=feature_text(), repo_dir=repo_dir,
+                          started=started, seconds=seconds, gpu_hours=0.0,
                           extra={"probabilities": "the saved model's raw p (classical.score_saved p_raw); the analysis "
                                                   "run applies T_all (D-16)",
                                  "validation_calibration": vcfg.get("calibration"), "versions": versions([vcfg["model"]])})
