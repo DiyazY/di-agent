@@ -257,9 +257,17 @@ class TestThrowawayAnalysisManifest(unittest.TestCase):
                 ThrowawayStudy(Path(td), "scratch/manifest.json").build()
         self.assertIn("is not under the study's results directory", str(cm.exception))
 
-    def test_inside_the_results_dir_the_analysis_run_refuses(self):
+    def test_a_second_analysis_manifest_in_the_results_dir_the_runner_refuses(self):  # round 3, M1
+        import classical as CL
         with tempfile.TemporaryDirectory() as td:
-            st = ThrowawayStudy(Path(td), "results/stage1/scratch/manifest.json").build()
+            with self.assertRaises(CL.Refused) as cm:
+                ThrowawayStudy(Path(td), "results/stage1/scratch/manifest.json").build()
+        self.assertIn("is not the study's analysis manifest", str(cm.exception))
+
+    def test_manifest_rewritten_after_generation_the_analysis_run_refuses(self):
+        # generated under the study's manifest path with another selection, then that manifest replaced
+        with tempfile.TemporaryDirectory() as td:
+            st = ThrowawayStudy(Path(td), "results/stage1/manifest.json").build()
             hm = json.loads(Path(st.hms[("t1-gbt", 0, "test_sim")]).read_text())
             self.assertNotEqual(hm["config"]["analysis_manifest"]["sha256"], TAR.sha(st.manifest))
             with self.assertRaises(AR.Refused) as cm:

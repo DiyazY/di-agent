@@ -101,6 +101,21 @@ def _analysis_run():
     return AR
 
 
+ANALYSIS_MANIFEST_NAME = "manifest.json"
+ANALYSIS_MANIFEST_RULE = ("held-out generation is licensed only by <STUDY.lock dir>/results/stage1/manifest.json, and only "
+                          "while no other analysis manifest (a manifest.json anywhere under results/stage1 with "
+                          "analysis_run true and a config.audit object) exists there")
+
+
+def _is_analysis_manifest(p: Path) -> bool:
+    try:
+        m = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(m, dict) and m.get("analysis_run") is True and isinstance((m.get("config") or {}).get("audit"),
+                                                                                dict)
+
+
 def load_analysis(path: str) -> dict:
     """The analysis-run manifest (``analysis manifest`` guard): exactly what phase 1 loads
     (``analysis_run.load_analysis_manifest``: finished, analysis_run true, the selected_configs shape, config.audit),
@@ -116,6 +131,14 @@ def load_analysis(path: str) -> dict:
         m, sha, sel = AR.load_analysis_manifest(path)
     except AR.Refused as e:
         raise HeldoutRefused(f"analysis manifest: {e}") from e
+    if Path(path).resolve() != (rdir / ANALYSIS_MANIFEST_NAME).resolve():
+        raise HeldoutRefused(f"analysis manifest: {path} is not the study's analysis manifest "
+                             f"{rdir / ANALYSIS_MANIFEST_NAME} (ANALYSIS_MANIFEST_RULE)")
+    others = sorted(str(p) for p in rdir.rglob(ANALYSIS_MANIFEST_NAME)
+                    if p.resolve() != Path(path).resolve() and _is_analysis_manifest(p))
+    if others:
+        raise HeldoutRefused(f"analysis manifest: the results directory holds other analysis manifests {others}; one "
+                             "analysis manifest per study licenses held-out generation (ANALYSIS_MANIFEST_RULE)")
     led = rdir / AR.LEDGER_NAME
     if led.exists() or led.is_symlink():
         raise HeldoutRefused(f"analysis manifest: {led} exists; phase 1 has started, so no further held-out predictions "
@@ -349,6 +372,11 @@ def build_manifest(*, val: dict, analysis: dict, heldout: dict, preds_bytes: byt
         selected_configs_path=analysis["selected_file"])
     if m["git_commit"] != vm.get("git_commit"):
         raise HeldoutRefused(f"generation: the checkout moved to {m['git_commit']} while the run scored")
+    if vm.get("git_dirty") is not False:
+        m["config"]["confirmatory"] = False
+        m["config"]["not_confirmatory_because"].append(
+            f"the validation run's git tree was dirty or unrecorded (git_dirty {vm.get('git_dirty')!r}): the code it "
+            "ran is not its commit")
     if m["git_dirty"] is not False:
         m["config"]["confirmatory"] = False
         m["config"]["not_confirmatory_because"].append("the scoring checkout's git tree is dirty (git_dirty true): "

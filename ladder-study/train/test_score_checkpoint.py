@@ -1090,7 +1090,10 @@ class TestHeldoutMode(Tier1Fixture):
         with mock.patch.object(SC.T, "_git_info", return_value=TC.FAKE_GIT):
             (row,) = self.score(self.run)["runs"]
         self.vdir = row["dir"]
-        self.analysis = TC.analysis_fixture(self.root, {"t1-sft": [self.vdir]}, [self.test])
+
+    @property
+    def analysis(self):
+        return self.TC.analysis_fixture(self.root, {"t1-sft": [self.vdir]}, [self.test])
 
     def base(self):
         model, tok = super().base()

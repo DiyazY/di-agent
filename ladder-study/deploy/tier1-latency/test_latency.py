@@ -1245,19 +1245,35 @@ class Task22Ratios(Tmp):
         self.hosts = {m: dict(h) for m, h in HOSTS.items()}
         self.analysis = self.analysis_manifest()
 
-    def analysis_manifest(self, edit=None, name="a"):
-        sel = {"t1-gbt": {"technique": "classical-temperature", "prompt_variant": None, "base": None,
-                          "runs": {"0": dict(GBT_RUN)}},
-               "t1-sft": {"technique": "sft", "prompt_variant": "zeroshot", "base": "Qwen/Qwen3-1.7B@" + "b" * 40,
-                          "runs": {str(s): {"run_id": f"sft-s{s}-val", "manifest_sha256": "c" * 64} for s in range(5)}},
-               "t1-zeroshot": {"technique": "prompting-zeroshot", "prompt_variant": "zeroshot",
-                               "base": "Qwen/Qwen3-1.7B@" + "b" * 40,
-                               "runs": {"0": {"run_id": "zs-val", "manifest_sha256": "d" * 64}}}}
-        if edit:
-            edit(sel)
+    def analysis_manifest(self, edit=None, name="a", spec_edit=None):
+        """(analysis manifest, inputs spec): the selected configurations bound to run manifests on disk (tier-1 GBT,
+        SFT and zero-shot, a tier-2 GRPO), the spec naming their tiers, model classes and runs."""
         d = self.root / name
         d.mkdir()
+        cfgs = {"t1-gbt": (1, "classical", "classical-temperature", None, [0]),
+                "t1-sft": (1, "llm", "sft", "zeroshot", list(range(5))),
+                "t1-zeroshot": (1, "llm", "prompting-zeroshot", "zeroshot", [0]),
+                "t2-grpo": (2, "llm", "grpo", "cite", list(range(5)))}
+        sel, spec = {}, {"gbt_config": "t1-gbt", "configs": {}}
+        for cid, (tier, mc, tech, variant, seeds) in cfgs.items():
+            runs, sruns = {}, []
+            for sd in seeds:
+                rd = d / "runs" / f"{cid}-s{sd}"
+                rd.mkdir(parents=True)
+                rid = GBT_RUN["run_id"] if cid == "t1-gbt" else f"{cid}-s{sd}-val"
+                (rd / "manifest.json").write_text(json.dumps({"run_id": rid, "tier": tier, "technique": tech}))
+                runs[str(sd)] = {"run_id": rid, "manifest_sha256": LT.file_sha256(rd / "manifest.json")}
+                sruns.append({"seed": sd, "run_dir": str(rd)})
+            sel[cid] = {"technique": tech, "prompt_variant": variant,
+                        "base": None if mc == "classical" else "Qwen/Qwen3-1.7B@" + "b" * 40, "runs": runs}
+            spec["configs"][cid] = {"tier": tier, "model_class": mc, "runs": sruns}
+        self.gbt_sha = sel["t1-gbt"]["runs"]["0"]["manifest_sha256"]
+        if edit:
+            edit(sel)
+        if spec_edit:
+            spec_edit(spec)
         (d / "sel.json").write_text(json.dumps(sel))
+        (d / "inputs.json").write_text(json.dumps(spec))
         with mock.patch.object(LT.T, "_git_info", return_value=("0" * 40, False)):
             m = LT.T.create_manifest(run_id="stage1-analysis", repo_dir=LT.STUDY.parent, dataset_paths=[self.items],
                                      config={"task": "1.10", "audit": {"draw_seed": 1, "model_seed": 0,
@@ -1268,7 +1284,7 @@ class Task22Ratios(Tmp):
                                      ended_at="2026-01-01T00:00:01+00:00", status="finished", analysis_run=True,
                                      selected_configs_path=str(d / "sel.json"))
         LT.T.write_manifest(d / "manifest.json", m)
-        return str(d / "manifest.json")
+        return str(d / "manifest.json"), str(d / "inputs.json")
 
     def result(self, name, arm, medians_ms, host, confirmatory=True, real=True, items=None, edit=None, gguf="f" * 64,
                shots=0, model="lgbm", technique="classical-temperature"):
@@ -1287,7 +1303,7 @@ class Task22Ratios(Tmp):
                    "latency": LT.stats_ms([r["latency_ns"] for r in rows if not r["warmup"]]) if medians_ms else
                    {"median_ms": 1.0},
                    "items": {"path": str(items), "sha256": LT.file_sha256(items)},
-                   "arm_config": ({"model": model, **GBT_RUN, "run_manifest_sha256": GBT_RUN["manifest_sha256"]}
+                   "arm_config": ({"model": model, "run_id": GBT_RUN["run_id"], "run_manifest_sha256": self.gbt_sha}
                                   if arm == "classical" else {"gguf_sha256": gguf, "shots": shots}),
                    "host": {"uname": {"node": h["node"], "machine": h["machine"]}, "cpu_model": h["cpu"],
                             "device_tree_model": h["dt"], "total_memory_bytes": h["mem"]}}
@@ -1310,7 +1326,7 @@ class Task22Ratios(Tmp):
                "jetson_8gb": ([0.5, 0.5, 0.5], {"t1-sft": [40.0, 50.0, 60.0], "t1-zeroshot": [80.0]})}
     GGUF = {"t1-sft": "1" * 64, "t1-zeroshot": "2" * 64}
 
-    def inputs(self, arms=("t1-sft",), **over):
+    def inputs(self, arms=("t1-sft", "t1-zeroshot"), **over):
         gbt, llm = {}, {}
         for m, (g, ll) in self.MEDIANS.items():
             gbt[m] = over.get(f"{m}_gbt") or self.result(f"{m}-gbt", "classical", g, m)
@@ -1319,51 +1335,82 @@ class Task22Ratios(Tmp):
         return gbt, llm
 
     def task22(self, inputs, analysis=None, **kw):
-        return LT.task22(*inputs, analysis or self.analysis, **kw)
+        return LT.task22(*inputs, *(analysis or self.analysis), **kw)
 
     def refused(self, text, inputs, analysis=None, **kw):
         with self.assertRaises(LT.Refused) as cm:
             self.task22(inputs, analysis, **kw)
         self.assertIn(text, str(cm.exception))
 
-    def test_stage1_one_arm_in_load_latencys_shape(self):
+    def test_every_tier1_llm_arm_in_load_latencys_shape(self):
         rec = self.task22(self.inputs())
         self.assertEqual(rec["task"], "2.2")
-        self.assertEqual(rec["ratios"], {"rpi4": 500.0 / 2.0, "jetson_8gb": 50.0 / 0.5})
-        self.assertTrue(rec["confirmatory"], rec["not_confirmatory_because"])
-        self.assertEqual(rec["gbt_config"], "t1-gbt")
-        self.assertEqual(set(rec["machines"]["rpi4"]["gbt"]["sha256"]), {"summary.json", "manifest.json", "latency.jsonl"})
-        sys.path.insert(0, str(LT.STUDY / "eval"))
-        import analysis_run as AR  # the consumer's own check
-        got = AR.load_latency(json.dumps(rec).encode(), "t.json")
-        self.assertEqual((got["ratios"], got["confirmatory"]), (rec["ratios"], True))
-
-    def test_every_arm_and_the_minimum_per_machine(self):
-        rec = self.task22(self.inputs(arms=("t1-sft", "t1-zeroshot")))
         self.assertEqual(rec["ratios_by_arm"], {"rpi4": {"t1-sft": 250.0, "t1-zeroshot": 150.0},
                                                 "jetson_8gb": {"t1-sft": 100.0, "t1-zeroshot": 160.0}})
         self.assertEqual(rec["ratios"], {"rpi4": 150.0, "jetson_8gb": 100.0})
         self.assertEqual((rec["machines"]["rpi4"]["min_arm"], rec["machines"]["jetson_8gb"]["min_arm"]),
                          ("t1-zeroshot", "t1-sft"))
+        self.assertTrue(rec["confirmatory"], rec["not_confirmatory_because"])
+        self.assertTrue(rec["arms_complete"])
+        self.assertEqual(rec["gbt_config"], "t1-gbt")
+        self.assertEqual(set(rec["machines"]["rpi4"]["gbt"]["sha256"]), {"summary.json", "manifest.json", "latency.jsonl"})
+        sys.path.insert(0, str(LT.STUDY / "eval"))
+        import analysis_run as AR  # the consumer's own check, bound to the same analysis manifest
+        got = AR.load_latency(json.dumps(rec).encode(), "t.json", LT.file_sha256(self.analysis[0]))
+        self.assertEqual((got["ratios"], got["confirmatory"]), (rec["ratios_by_arm"], True))
+        with self.assertRaises(AR.Refused) as cm:  # review 63 N1(b): another analysis manifest's file
+            AR.load_latency(json.dumps(rec).encode(), "t.json", "0" * 64)
+        self.assertIn("was made against analysis manifest", str(cm.exception))
 
-    def test_best_llm_list_stage2(self):
+    def test_every_tier1_llm_arm_required(self):  # review 63 N1(a): a subset no longer stands for every arm
+        self.refused("measured LLM arms ['t1-sft'], required ['t1-sft', 't1-zeroshot']", self.inputs(arms=("t1-sft",)))
+
+    def test_best_llm_list_subset_of_the_tier1_llm_arms(self):  # review 63 M2(i)
         bl = self.root / "best.json"
-        bl.write_text(json.dumps({"t2s-4b": {"technique": "sft", "prompt_variant": "zeroshot"}}))
-        self.GGUF = dict(self.GGUF, **{"t2s-4b": "3" * 64})
-        self.MEDIANS = {m: (g, dict(ll, **{"t2s-4b": [900.0]})) for m, (g, ll) in self.MEDIANS.items()}
-        rec = self.task22(self.inputs(arms=("t1-sft", "t2s-4b")), best_llms=str(bl))
-        self.assertEqual(rec["ratios_by_arm"]["rpi4"]["t2s-4b"], 450.0)
+        bl.write_text(json.dumps(["t1-sft"]))
+        rec = self.task22(self.inputs(arms=("t1-sft",)), best_llms=str(bl))
+        self.assertEqual(rec["ratios_by_arm"]["rpi4"], {"t1-sft": 250.0})
+        self.assertFalse(rec["arms_complete"])
         self.assertEqual(rec["best_llm_list"]["sha256"], LT.file_sha256(bl))
-        self.refused("neither a selected configuration", self.inputs(arms=("t1-sft", "t2s-4b")))
+        for bad in (["anything"], ["t2-grpo"], ["t1-gbt"]):
+            bl.write_text(json.dumps(bad))
+            self.refused("which are not tier-1 LLM configurations of this analysis run", self.inputs(arms=("t1-sft",)),
+                         best_llms=str(bl))
+
+    def test_tier2_or_unselected_config_never_an_arm(self):  # review 63 M2(ii)
+        g, ll = self.inputs()
+        ll = {m: dict(d, **{"t2-grpo": self.result(f"{m}-t2", "llm", [9000.0], m, gguf="7" * 64)}) for m, d in ll.items()}
+        self.refused("measured LLM arms ['t1-sft', 't1-zeroshot', 't2-grpo'], required", (g, ll))
+        sel = LT._selection(*self.analysis, None)
+        for cid in ("t2-grpo", "t1-gbt", "invented"):
+            with self.assertRaises(LT.Refused) as cm:
+                LT._bind_llm(sel, cid, {"arm": "llm", "arm_config": {"shots": 0}}, "w")
+            self.assertIn("is not a tier-1 LLM configuration of this analysis run", str(cm.exception))
+
+    def test_inputs_bound_to_the_selected_runs(self):
+        a = self.analysis_manifest(lambda s: s["t1-sft"]["runs"]["0"].update(manifest_sha256="9" * 64), name="a5")
+        self.refused("is not the selected run, or not of the configuration's tier", self.inputs(), analysis=a)
+        a = self.analysis_manifest(spec_edit=lambda sp: sp["configs"]["t1-zeroshot"].update(tier=2), name="a6")
+        self.refused("is not the selected run, or not of the configuration's tier", self.inputs(), analysis=a)
+        a = self.analysis_manifest(spec_edit=lambda sp: sp["configs"].update(x={"tier": 1, "model_class": "llm",
+                                                                                "runs": []}), name="a7")
+        self.refused("--inputs configuration 'x' is not a selected configuration", self.inputs(), analysis=a)
+        a = self.analysis_manifest(spec_edit=lambda sp: sp.update(gbt_config="t1-sft"), name="a8")
+        self.refused("is not a tier-1 classical configuration", self.inputs(), analysis=a)
+        a = self.analysis_manifest(spec_edit=lambda sp: sp.pop("configs"), name="a9")
+        self.refused("is not the analysis inputs spec for this manifest", self.inputs(), analysis=a)
 
     def test_cli_writes_once(self):
         g, ll = self.inputs()
         out = self.root / "tier1_latency.json"
-        argv = ["ratios", "--analysis-manifest", self.analysis, "--gbt", f"rpi4={g['rpi4']}",
-                "--gbt", f"jetson_8gb={g['jetson_8gb']}", "--llm", f"rpi4=t1-sft={ll['rpi4']['t1-sft']}",
-                "--llm", f"jetson_8gb=t1-sft={ll['jetson_8gb']['t1-sft']}", "--out", str(out)]
+        argv = ["ratios", "--analysis-manifest", self.analysis[0], "--inputs", self.analysis[1],
+                "--gbt", f"rpi4={g['rpi4']}", "--gbt", f"jetson_8gb={g['jetson_8gb']}"]
+        for m in ("rpi4", "jetson_8gb"):
+            for c in ("t1-sft", "t1-zeroshot"):
+                argv += ["--llm", f"{m}={c}={ll[m][c]}"]
+        argv += ["--out", str(out)]
         self.assertEqual(run_main(argv)[0], 0)
-        self.assertEqual(json.loads(out.read_text())["ratios"]["rpi4"], 250.0)
+        self.assertEqual(json.loads(out.read_text())["ratios"]["rpi4"], 150.0)
         rc, err = run_main(argv)
         self.assertEqual(rc, 2)
         self.assertIn("never overwritten", err)
@@ -1385,9 +1432,10 @@ class Task22Ratios(Tmp):
                      self.inputs(rpi4_gbt=self.result("r-gbt", "classical", [2.0], "rpi4", model="lr")))
         self.refused("GBT is the LightGBM classical arm", self.inputs(rpi4_gbt=self.result("r-gbt", "llm", [2.0], "rpi4")))
 
-    def test_gbt_bound_to_the_selected_classical_run(self):
-        a = self.analysis_manifest(lambda s: s["t1-gbt"]["runs"]["0"].update(manifest_sha256="9" * 64), name="a2")
-        self.refused("is not a selected classical configuration's run", self.inputs(), analysis=a)
+    def test_gbt_bound_to_the_analysis_runs_gbt_configuration(self):
+        self.refused("is not a run of the analysis run's GBT configuration 't1-gbt'", self.inputs(
+            rpi4_gbt=self.result("r", "classical", [2.0], "rpi4",
+                                 edit=lambda s: s["arm_config"].update(run_manifest_sha256="9" * 64))))
 
     def test_gbt_raw_run_is_not_confirmatory(self):
         a = self.analysis_manifest(lambda s: s["t1-gbt"].update(technique="classical-raw"), name="a3")
@@ -1395,13 +1443,8 @@ class Task22Ratios(Tmp):
         self.assertFalse(rec["confirmatory"])
         self.assertIn("is not the confirmatory classical-temperature run", rec["not_confirmatory_because"][0])
 
-    def test_llm_must_be_the_llm_arm_of_a_selected_llm_configuration(self):
+    def test_llm_must_be_the_llm_arm(self):
         self.refused("not the llm arm", self.inputs(**{"rpi4_t1-sft": self.result("r", "classical", [2.0], "rpi4")}))
-        g, ll = self.inputs()
-        ll = {m: {"t1-gbt": d["t1-sft"]} for m, d in ll.items()}
-        self.refused("is a classical configuration, not an LLM arm", (g, ll))
-        ll2 = {m: {"t9-unknown": d["t1-gbt"]} for m, d in ll.items()}
-        self.refused("neither a selected configuration", (g, ll2))
 
     def test_llm_prompt_variant_must_match(self):
         self.refused("the result was measured 4shot", self.inputs(**{"rpi4_t1-sft": self.result(
@@ -1432,10 +1475,6 @@ class Task22Ratios(Tmp):
     def test_jetson_identity(self):
         self.hosts["jetson_8gb"]["dt"] = "Some ARM Board"
         self.refused("is not a Jetson", self.inputs())
-
-    def test_gbt_run_selected_once(self):
-        a = self.analysis_manifest(lambda s: s.update({"t1-gbt2": dict(s["t1-gbt"])}), name="a4")
-        self.refused("is not a selected classical configuration's run", self.inputs(), analysis=a)
 
     def test_same_host_per_machine_and_two_hosts(self):
         self.refused("come from different hosts", self.inputs(**{"rpi4_t1-sft": self.result(

@@ -598,9 +598,9 @@ def analysis_fixture(root: Path, runs: dict, datasets: list, name: str = "analys
                                            for m, s in ms}}
     if edit_selected:
         edit_selected(sel)
-    d = root / "results" / "stage1" / name  # under the study's results dir (STUDY.lock patched to root, lock_patch)
+    d = root / "results" / "stage1"  # the study's analysis manifest (STUDY.lock patched to root, lock_patch); rewritten
     d.mkdir(parents=True, exist_ok=True)
-    sp = d / "selected-configs.json"
+    sp = d / f"selected-configs-{name}.json"
     sp.write_text(json.dumps(sel, sort_keys=True))
     with mock.patch.object(T, "_git_info", return_value=FAKE_GIT):
         m = T.create_manifest(run_id="stage1-analysis", repo_dir=C.STUDY.parent, dataset_paths=datasets,
@@ -656,7 +656,11 @@ class HeldoutMode(unittest.TestCase):
         cls.test = write_jsonl(cls.root / "heldout" / "test" / "tier1" / "test.jsonl", recs)
         cls._lock = lock_patch(cls.root)
         cls._lock.start()
-        cls.analysis = analysis_fixture(cls.root, {"t1-gbt": [cls.temp], "t1-raw": [cls.raw]}, [cls.test])
+
+    @property
+    def analysis(self):
+        """The default analysis manifest, rewritten at the study path on each use (other tests rewrite it)."""
+        return analysis_fixture(self.root, {"t1-gbt": [self.temp], "t1-raw": [self.raw]}, [self.test])
 
     @classmethod
     def tearDownClass(cls):
@@ -731,6 +735,35 @@ class HeldoutMode(unittest.TestCase):
     def test_analysis_manifest_must_be_in_the_study_results_dir(self):
         p = analysis_fixture(self.root / "elsewhere", {"t1-gbt": [self.temp]}, [self.test], name="throwaway")
         self.refused("is not under the study's results directory", analysis=p)
+
+    def test_one_analysis_manifest_per_study(self):  # round 3, M1 (review 63's probe)
+        import shutil
+        a = self.analysis
+        other = Path(a).parent / "other" / "manifest.json"
+        other.parent.mkdir()
+        shutil.copy(a, other)
+        try:
+            self.refused("the results directory holds other analysis manifests", analysis=a)
+            self.refused("is not the study's analysis manifest", run=self.raw, analysis=str(other))
+        finally:
+            shutil.rmtree(other.parent)
+
+    def test_heldout_manifest_lands_under_results_but_is_no_analysis_manifest(self):
+        out = Path(self.analysis).parent / "held"
+        with mock.patch.object(C.T, "_git_info", return_value=FAKE_GIT):
+            C.run_heldout(self.temp, self.analysis, self.test, "test_sim", str(out))
+            C.run_heldout(self.raw, self.analysis, self.test, "test_sim", str(out))  # still one analysis manifest
+        import shutil
+        shutil.rmtree(out)
+
+    def test_dirty_validation_run_is_not_confirmatory(self):  # round 3, M3 (review 63's probe)
+        d, a = self.forged_temp(lambda m: m.update(git_dirty=True), "dirty-val")
+        with mock.patch.object(C.T, "_git_info", return_value=FAKE_GIT):
+            res = C.run_heldout(d, a, self.test, "test_sim", self.out())
+        cfg = json.loads(Path(res["manifest"]).read_text())["config"]
+        self.assertIs(cfg["confirmatory"], False)
+        self.assertIn("the validation run's git tree was dirty or unrecorded (git_dirty True)",
+                      cfg["not_confirmatory_because"][-1])
 
     def test_no_generation_after_phase_1_started(self):
         p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.test], name="ledger")
@@ -854,7 +887,7 @@ class HeldoutMode(unittest.TestCase):
 
     def test_selected_configs_file_bound(self):
         p = analysis_fixture(self.root, {"t1-gbt": [self.temp]}, [self.test], name="sel-changed")
-        (Path(p).parent / "selected-configs.json").write_text("{}")
+        (Path(p).parent / "selected-configs-sel-changed.json").write_text("{}")
         self.refused("no longer hashes to the recorded sha256", analysis=p)
 
     def test_validation_run_must_be_selected(self):

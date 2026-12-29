@@ -13,6 +13,7 @@ of one tier-1 arm on one machine.
         [--ngl 0|99 --tegrastats /usr/bin/tegrastats] [--ctx 4096] [--warmup 3] [--allow-unpinned]
     # Task 2.2 results file (eval/analysis_run.py's h1_latency_results) from four saved result directories
     python ladder-study/deploy/tier1-latency/latency.py ratios --analysis-manifest results/stage1/manifest.json \
+        --inputs results/stage1/inputs.json \
         --gbt rpi4=<dir> --gbt jetson_8gb=<dir> --llm rpi4=<config id>=<dir> --llm jetson_8gb=<config id>=<dir> \
         [more --llm per arm] [--best-llm-list <best LLM per size.json>] --out results/stage2/tier1_latency.json
     # after the real-set freeze only (STUDY.lock real_set_* filled): latency and memory, nothing else written
@@ -1316,10 +1317,13 @@ def _host(summary: dict) -> tuple:
     return (u.get("node"), u.get("machine"), h.get("cpu_model"), h.get("device_tree_model"))
 
 
-def _selection(analysis_manifest: str, best_llms: str | None) -> dict:
-    """The configurations a result may be bound to: the analysis manifest's ``selected_configs``
-    (``eval/analysis_run.load_analysis_manifest``) and, for Stage 2, a best-LLM list
-    ``{config_id: {technique, prompt_variant}}`` (its sha256 recorded)."""
+def _selection(analysis_manifest: str, inputs: str, best_llms: str | None) -> dict:
+    """The configurations results are bound to: the analysis manifest's ``selected_configs``
+    (``eval/analysis_run.load_analysis_manifest``) and the analysis inputs spec that names each configuration's tier,
+    model class and validation runs -- each run's manifest re-hashed to its selected ``manifest_sha256`` and of the
+    spec's tier, so the tier-1 LLM configurations (the H1 arms) and the GBT configuration come from the analysis run,
+    not from the operator. ``best_llms`` (a JSON list or object of config ids, its sha256 recorded) may only name
+    tier-1 LLM configurations of that run."""
     if str(STUDY / "eval") not in sys.path:
         sys.path.insert(0, str(STUDY / "eval"))
     import analysis_run as AR  # noqa: PLC0415
@@ -1327,48 +1331,71 @@ def _selection(analysis_manifest: str, best_llms: str | None) -> dict:
         _, msha, sel = AR.load_analysis_manifest(analysis_manifest)
     except AR.Refused as e:
         raise Refused(f"ratios: {e}") from e
-    out = {"analysis_manifest": {"path": str(Path(analysis_manifest).resolve()), "sha256": msha}, "selected": sel,
-           "best_llms": {}, "best_llms_file": None}
+    try:
+        spec = json.loads(Path(inputs).read_bytes())
+        configs, gbt_config = spec["configs"], spec["gbt_config"]
+        tiers = {}
+        for cid, c in configs.items():
+            if cid not in sel:
+                raise Refused(f"ratios: --inputs configuration {cid!r} is not a selected configuration")
+            for r in c["runs"]:
+                mb = (Path(r["run_dir"]) / "manifest.json").read_bytes()
+                if hashlib.sha256(mb).hexdigest() != sel[cid]["runs"][str(r["seed"])]["manifest_sha256"] \
+                        or str(json.loads(mb).get("tier")) != str(c["tier"]):
+                    raise Refused(f"ratios: --inputs configuration {cid!r} seed {r['seed']}: its run {r['run_dir']} is "
+                                  "not the selected run, or not of the configuration's tier")
+            tiers[cid] = (int(c["tier"]), c["model_class"])
+    except Refused:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+        raise Refused(f"ratios: --inputs {inputs} is not the analysis inputs spec for this manifest "
+                      f"({type(e).__name__}: {e})") from e
+    tier1_llm = sorted(c for c, (t, mc) in tiers.items() if t == 1 and mc == "llm")
+    if gbt_config not in tiers or tiers[gbt_config] != (1, "classical"):
+        raise Refused(f"ratios: --inputs gbt_config {gbt_config!r} is not a tier-1 classical configuration")
+    out = {"analysis_manifest": {"path": str(Path(analysis_manifest).resolve()), "sha256": msha},
+           "inputs": {"path": str(Path(inputs).resolve()), "sha256": file_sha256(inputs)}, "selected": sel,
+           "tier1_llm": tier1_llm, "gbt_config": gbt_config, "arms": tier1_llm, "best_llms_file": None}
     if best_llms:
         try:
             data = Path(best_llms).read_bytes()
             bl = json.loads(data)
         except (OSError, ValueError) as e:
             raise Refused(f"ratios: --best-llm-list {best_llms}: not readable JSON ({e})") from e
-        if not isinstance(bl, dict) or not bl or any(
-                not isinstance(v, dict) or not isinstance(v.get("technique"), str) for v in bl.values()):
-            raise Refused(f"ratios: --best-llm-list {best_llms} must be {{config_id: {{technique, prompt_variant}}}}")
-        out["best_llms"] = bl
+        if not isinstance(bl, (dict, list)) or not bl or not all(isinstance(c, str) for c in bl):
+            raise Refused(f"ratios: --best-llm-list {best_llms} must be a non-empty list (or object) of config ids")
+        bad = sorted(c for c in bl if c not in tier1_llm)
+        if bad:
+            raise Refused(f"ratios: --best-llm-list names {bad}, which are not tier-1 LLM configurations of this analysis "
+                          f"run ({tier1_llm})")
+        out["arms"] = sorted(bl)
         out["best_llms_file"] = {"path": str(Path(best_llms).resolve()), "sha256": hashlib.sha256(data).hexdigest()}
     return out
 
 
 def _bind_gbt(sel: dict, summary: dict, where: str) -> tuple:
-    """(config id, technique) of the selected classical configuration whose run the GBT result measured."""
+    """(config id, technique) of the analysis run's GBT configuration, whose selected run the result measured."""
     ac = summary.get("arm_config") or {}
     if summary.get("arm") != "classical" or ac.get("model") != "lgbm":
         raise Refused(f"ratios: {where}: a {summary.get('arm')!r} result of model {ac.get('model')!r}; GBT is the "
                       "LightGBM classical arm")
-    hits = [cid for cid, e in sel["selected"].items() if str(e.get("technique", "")).startswith("classical")
-            and any(r.get("run_id") == ac.get("run_id") and r.get("manifest_sha256") == ac.get("run_manifest_sha256")
-                    for r in e["runs"].values())]
-    if len(hits) != 1:
+    cid = sel["gbt_config"]
+    if not any(r.get("run_id") == ac.get("run_id") and r.get("manifest_sha256") == ac.get("run_manifest_sha256")
+               for r in sel["selected"][cid]["runs"].values()):
         raise Refused(f"ratios: {where}: run {ac.get('run_id')!r} (manifest {str(ac.get('run_manifest_sha256'))[:12]}) "
-                      "is not a selected classical configuration's run in the analysis manifest")
-    return hits[0], sel["selected"][hits[0]]["technique"]
+                      f"is not a run of the analysis run's GBT configuration {cid!r}")
+    return cid, sel["selected"][cid]["technique"]
 
 
 def _bind_llm(sel: dict, cid: str, summary: dict, where: str) -> dict:
-    """The configuration ``cid`` an LLM result is bound to: selected (or on the best-LLM list), an LLM technique,
-    its prompt variant the result's shots."""
+    """The configuration ``cid`` an LLM result is bound to: a tier-1 LLM configuration of the analysis run, its
+    prompt variant the result's shots."""
     if summary.get("arm") != "llm":
         raise Refused(f"ratios: {where}: a {summary.get('arm')!r} result, not the llm arm")
-    entry = sel["selected"].get(cid) or sel["best_llms"].get(cid)
-    if not isinstance(entry, dict):
-        raise Refused(f"ratios: {where}: configuration {cid!r} is neither a selected configuration of the analysis "
-                      "manifest nor on --best-llm-list")
-    if str(entry.get("technique", "")).startswith("classical"):
-        raise Refused(f"ratios: {where}: configuration {cid!r} is a classical configuration, not an LLM arm")
+    if cid not in sel["tier1_llm"]:
+        raise Refused(f"ratios: {where}: configuration {cid!r} is not a tier-1 LLM configuration of this analysis run "
+                      f"({sel['tier1_llm']}); a tier-2, classical or unselected configuration is never a latency arm")
+    entry = sel["selected"][cid]
     shots = (summary.get("arm_config") or {}).get("shots")
     variant = "4shot" if shots == 4 else "zeroshot"
     if (entry.get("prompt_variant") or "zeroshot") != variant:
@@ -1377,7 +1404,7 @@ def _bind_llm(sel: dict, cid: str, summary: dict, where: str) -> dict:
     return entry
 
 
-def task22(gbt: dict, llms: dict, analysis_manifest: str, best_llms: str | None = None) -> dict:
+def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms: str | None = None) -> dict:
     """``gbt`` = {machine: dir}, ``llms`` = {machine: {config_id: dir}} for both ``TASK22_MACHINES`` → the Task 2.2
     file: per-arm ratios (LLM median / GBT median, same machine), ``ratios[machine]`` = their minimum."""
     if set(gbt) != set(TASK22_MACHINES) or set(llms) != set(TASK22_MACHINES):
@@ -1386,7 +1413,10 @@ def task22(gbt: dict, llms: dict, analysis_manifest: str, best_llms: str | None 
     arms = {m: sorted(llms[m]) for m in TASK22_MACHINES}
     if not arms["rpi4"] or arms["rpi4"] != arms["jetson_8gb"]:
         raise Refused(f"ratios: the same LLM configurations must be measured on both machines, got {arms}")
-    sel = _selection(analysis_manifest, best_llms)
+    sel = _selection(analysis_manifest, inputs, best_llms)
+    if arms["rpi4"] != sel["arms"]:
+        raise Refused(f"ratios: measured LLM arms {arms['rpi4']}, required {sel['arms']} (every tier-1 LLM arm of the "
+                      "analysis run, H1 row \"for every X\"; or exactly --best-llm-list)")
     by_arm, ratios, machines, why, items, gguf = {}, {}, {}, [], set(), {}
     gbt_cfg = set()
     for mach in TASK22_MACHINES:
@@ -1442,7 +1472,8 @@ def task22(gbt: dict, llms: dict, analysis_manifest: str, best_llms: str | None 
     return {"task": "2.2", "ratios": ratios, "ratios_by_arm": by_arm, "ratio_definition": TASK22_RATIO,
             "plan": TASK22_PLAN, "confirmatory": not why, "not_confirmatory_because": why,
             "confirmatory_rule": TASK22_CONFIRMATORY, "machine_rule": TASK22_MACHINE_RULE,
-            "analysis_manifest": sel["analysis_manifest"], "best_llm_list": sel["best_llms_file"],
+            "analysis_manifest": sel["analysis_manifest"], "inputs": sel["inputs"],
+            "best_llm_list": sel["best_llms_file"], "arms_complete": sel["arms"] == sel["tier1_llm"],
             "gbt_config": next(iter(gbt_cfg)), "items_sha256": next(iter(items)), "machines": machines,
             "written_at": _now()}
 
@@ -1460,8 +1491,10 @@ def ratios_main(argv) -> int:
                                  description="Task 2.2 results file for eval/analysis_run.py's h1_latency_results")
     ap.add_argument("--analysis-manifest", required=True,
                     help="the analysis run's manifest: GBT and LLM results are bound to its selected configurations")
-    ap.add_argument("--best-llm-list", help="Stage 2: JSON {config_id: {technique, prompt_variant}} of the best "
-                                            "tier-1 LLM at each size (an LLM may also be a selected configuration)")
+    ap.add_argument("--inputs", required=True,
+                    help="the analysis inputs spec (configs with tier, model_class and runs; gbt_config)")
+    ap.add_argument("--best-llm-list", help="JSON list of config ids: a subset of the analysis run's tier-1 LLM "
+                                            "configurations (the analysis run itself needs every one)")
     ap.add_argument("--gbt", action="append", default=[], help="MACHINE=DIR, once per machine")
     ap.add_argument("--llm", action="append", default=[], help="MACHINE=CONFIG_ID=DIR, per LLM arm and machine")
     ap.add_argument("--out", required=True, help="the results file (results/stage2/tier1_latency.json); must not exist")
@@ -1478,7 +1511,7 @@ def ratios_main(argv) -> int:
             if cid in llms[m]:
                 raise Refused(f"ratios: --llm {m}={cid} given twice")
             llms[m][cid] = d
-        rec = task22(gbt, llms, a.analysis_manifest, a.best_llm_list)
+        rec = task22(gbt, llms, a.analysis_manifest, a.inputs, a.best_llm_list)
         try:
             fd = os.open(a.out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except OSError as e:

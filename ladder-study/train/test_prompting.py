@@ -834,7 +834,10 @@ class TestHeldoutMode(Split):
         self.cs = str(self.root / "out" / PR.run_id_for("prompting-constrained", 1, PR.DEFAULT_STUDENT))
         self.zs = str(self.root / "out" / PR.run_id_for("prompting-zeroshot", 1, PR.DEFAULT_STUDENT))
         self.fs = str(self.root / "out" / PR.run_id_for("prompting-4shot", 1, PR.DEFAULT_STUDENT))
-        self.analysis = TC.analysis_fixture(self.root, {"t1-zeroshot": [self.zs], "t1-4shot": [self.fs]}, [self.test])
+
+    @property
+    def analysis(self):
+        return self.TC.analysis_fixture(self.root, {"t1-zeroshot": [self.zs], "t1-4shot": [self.fs]}, [self.test])
 
     def named(self, name="tiny-test"):
         model, tok = self.model()
@@ -1053,7 +1056,10 @@ class TestHeldoutTier2(unittest.TestCase):
                                      started_at="2026-01-01T00:00:00+00:00", ended_at="2026-01-01T00:00:01+00:00",
                                      status="finished", prompt_text="PTEXT")
         PR.T.write_manifest(self.vdir / "manifest.json", m)
-        self.analysis = TC.analysis_fixture(self.root, {"t2-cite": [str(self.vdir)]}, [self.test])
+
+    @property
+    def analysis(self):
+        return self.TC.analysis_fixture(self.root, {"t2-cite": [str(self.vdir)]}, [self.test])
 
     def model(self):
         model, tok = tiny(["A B C D E review explain"])
