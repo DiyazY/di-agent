@@ -308,6 +308,9 @@ class TestGate1Holm(unittest.TestCase):
             self.assertAlmostEqual(out.h2["lower_bound"], float(np.quantile(s, a_eff / 2)), places=12)
             self.assertNotAlmostEqual(out.h2["lower_bound"], float(np.quantile(s, a_eff)), places=6)
             self.assertAlmostEqual(out.h2["holds_level"], 1 - a_eff)
+            # favours_distillation reads the unadjusted two-sided 95% interval's upper end
+            self.assertAlmostEqual(out.h2["upper_bound_95"], float(np.quantile(s, 0.975)), places=12)
+            self.assertNotAlmostEqual(out.h2["upper_bound_95"], float(np.quantile(s, 0.95)), places=6)
 
     def test_bound_agrees_reports_disagreement(self):
         neg = h2(rl=arm("grpo", distill_mid), d=arm("distill-answer", rl_good))

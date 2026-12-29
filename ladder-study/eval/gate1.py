@@ -713,8 +713,6 @@ def gate1(h2_result: H2Result, h4_results: Mapping[int, h4.H4TierResult], *, dis
     registered configuration (each departure named), whose numbers do not follow from its bootstrap samples or
     whose digest does not match, and H4 tier results not produced by the registered rule (tier 1 by macro-F1 and
     reweighted, tier 2 unweighted, p by exact permutation)."""
-    if h4_rule not in H4_RULES:
-        raise Gate1Error(f"h4_rule must be one of {H4_RULES}, got {h4_rule!r}")
     _check_h2(h2_result, distill_technique, expected_heldout_sha256)
     tiers = _h4_tiers(h4_results)
     out = _decide(h2_result.p_value, h2_result.bootstrap, tiers, ALPHA, h4_rule)
