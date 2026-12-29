@@ -14,13 +14,10 @@ reference (1 seed), and tier-2 GRPO and answer-only distillation (5 seeds each).
 from __future__ import annotations
 
 import contextlib
-import copy
 import hashlib
 import io
 import json
 import math
-import os
-import random
 import sys
 import tempfile
 import unittest
