@@ -688,6 +688,48 @@ class TestVariant(unittest.TestCase):
         aud["score"] = None
         self.refused2("not the draw audit.sample makes", aud)
 
+    @contextlib.contextmanager
+    def ledger_rewritten(self, edit):
+        """Rewrite the ledger's events with ``edit`` and re-chain every line (what a careful forger would do), then
+        restore it."""
+        p = self.st.mdir / AR.LEDGER_NAME
+        orig = p.read_bytes()
+        events = [json.loads(x) for x in orig.decode().splitlines()]
+        edit(events)
+        prev, out = AR.GENESIS, []
+        for e in events:
+            e["prev_sha256"] = prev
+            line = json.dumps(e, sort_keys=True)
+            out.append(line)
+            prev = hashlib.sha256(line.encode()).hexdigest()
+        p.write_text("\n".join(out) + "\n")
+        try:
+            yield
+        finally:
+            p.write_bytes(orig)
+
+    def test_phase2_unexpected_event(self):
+        with self.ledger_rewritten(lambda ev: ev.insert(2, dict(ev[0]))):
+            self.refused2("unexpected ledger event ('start', 1, None)", self.aud)
+
+    def test_phase2_items_list_bound_to_ledger(self):
+        with self.ledger_rewritten(lambda ev: ev[1]["items_files"].pop()):
+            self.refused2("inputs or items files are not the ones the ledger recorded", self.aud)
+
+    def test_phase2_inputs_bound_to_ledger(self):
+        with self.ledger_rewritten(lambda ev: ev[0]["inputs"]["calibrated"].update(sha256="0" * 64)):
+            self.refused2("inputs or items files are not the ones the ledger recorded", self.aud)
+
+    def test_phase2_other_manifest(self):
+        keep = self.st.manifest
+        try:
+            self.st.write_manifest(where=self.st.mdir / "other" / "manifest.json",
+                                   audit_plan={"draw_seed": 8, "model_seed": 0})
+            with self.assertRaisesRegex(AR.Refused, "the analysis manifest is not the one phase 1 scored"):
+                self.st.audit(self.aud)
+        finally:
+            self.st.manifest = keep
+
     def test_phase2_results_must_equal_phase1(self):
         orig = AR.analyses
 
@@ -1185,6 +1227,12 @@ class TestGuards(StudyCase):
         with mock.patch.object(AR, "analyses", side_effect=lambda ctx, *a: (_ for _ in ()).throw(
                 AR.Refused("reasons " + json.dumps(ctx["configs"]["t2-distill"]["not_confirmatory"])))):
             self.refused("seed 3 test_sim generation manifest confirmatory false")
+
+    def test_heldout_manifest_reading_compared_at_tier2(self):
+        for sd in SEEDS5:
+            forge_run(self.st, "t2-grpo", sd, lambda m: m["config"].update(reading="gated-answer"))
+        self.hm("t2-grpo", 1, "real", lambda c: c.update(reading="first-token"))
+        self.refused("config.reading differs from the validation run's")
 
     def test_heldout_manifest_template_compared(self):
         def f(c):
