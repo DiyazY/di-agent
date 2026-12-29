@@ -793,8 +793,23 @@ class HeldoutMode(unittest.TestCase):
 
     def test_real_set_not_frozen_refused(self):
         p, a, lock = self.real_set("real-bad", frozen_ok=False)
-        with lock:
+        with lock, mock.patch.object(C, "score_saved", side_effect=AssertionError("scored before the freeze check")):
             self.refused("real set: real-set file", path=p, analysis=a, split="real")
+
+    def test_validation_run_selected_twice_refused(self):
+        p = analysis_fixture(self.root, {"t1-gbt": [self.temp], "t1-gbt2": [self.temp]}, [self.test], name="twice")
+        self.refused("is more than one of the analysis manifest's selected runs", analysis=p)
+
+    def test_validation_run_must_be_finished(self):
+        d = self.root / "failed-run"
+        import shutil
+        shutil.copytree(self.temp, d)
+        mp = d / "manifest.json"
+        m = json.loads(mp.read_text())
+        m["status"] = "failed"
+        mp.write_text(json.dumps(m))
+        p = analysis_fixture(self.root, {"t1-gbt": [str(d)]}, [self.test], name="failed")
+        self.refused("has status 'failed', analysis_run False", run=str(d), analysis=p)
 
     def test_real_records_need_the_real_split(self):
         recs = copy.deepcopy(self.test_recs)
