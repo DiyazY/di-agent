@@ -2201,7 +2201,36 @@ class Task22Ratios(Tmp):
 
     def test_an_arm_without_selected_runs_refused(self):  # L17: "runs": [] in --inputs
         a = self.analysis_manifest(spec_edit=lambda sp: sp["configs"]["t1-zeroshot"].update(runs=[]), name="l17")
-        self.refused("configuration 't1-zeroshot': no selected run in --inputs", self.inputs(), analysis=a)
+        self.refused("--inputs configuration 't1-zeroshot' seeds [] are not the selected runs' seeds [0] (missing [0]",
+                     self.inputs(), analysis=a)
+
+    def test_inputs_list_every_selected_seed(self):  # P-03e r2 item 1 (adversarial finding 1)
+        drop4 = lambda sp: sp["configs"]["t1-sft"].update(runs=sp["configs"]["t1-sft"]["runs"][:4])  # noqa: E731
+        # seed 4 scored with another template and left out of the spec: refused for the seed, not hidden
+        a = self.analysis_manifest(spec_edit=drop4, name="s1", run_edit=lambda c, sd, m: m["config"].update(
+            chat_template={"chat_template_sha256": "8" * 64}) if c == "t1-sft" and sd == 4 else None)
+        self.refused("--inputs configuration 't1-sft' seeds [0, 1, 2, 3] are not the selected runs' seeds "
+                     "[0, 1, 2, 3, 4] (missing [4], not selected [], listed twice [])", self.inputs(), analysis=a)
+        # an after-reasoning arm whose spec covers 4 of its 5 seeds, measured at those 4
+        b = self.reasoning_analysis("s2")
+        spec = json.loads(Path(b[1]).read_text())
+        drop4(spec)
+        Path(b[1]).write_text(json.dumps(spec))
+        self.refused("seeds [0, 1, 2, 3] are not the selected runs' seeds [0, 1, 2, 3, 4] (missing [4]",
+                     self.reasoning_inputs(seeds=range(4)), analysis=b)
+
+        def twice(sp):
+            sp["configs"]["t1-sft"]["runs"][4] = dict(sp["configs"]["t1-sft"]["runs"][3])
+        self.refused("seeds [0, 1, 2, 3, 3] are not the selected runs' seeds [0, 1, 2, 3, 4] (missing [4], not "
+                     "selected [], listed twice [3])", self.inputs(),
+                     analysis=self.analysis_manifest(spec_edit=twice, name="s3"))
+
+        def extra(sp):
+            sp["configs"]["t1-zeroshot"]["runs"].append({"seed": 7, "run_dir": sp["configs"]["t1-zeroshot"]["runs"][0]
+                                                         ["run_dir"]})
+        self.refused("--inputs configuration 't1-zeroshot' seeds [0, 7] are not the selected runs' seeds [0] "
+                     "(missing [], not selected [7]", self.inputs(), analysis=self.analysis_manifest(spec_edit=extra,
+                                                                                                    name="s4"))
 
     def test_arm_kind_from_the_selected_runs(self):  # review 68 M2 / probe P3
         a = self.analysis_manifest(lambda s: s["t1-sft"].update(technique="sft-lora"), name="m2a",
@@ -2435,12 +2464,43 @@ class Task22Ratios(Tmp):
         for cid in ("t1-sft", "t1-zeroshot"):
             self.first_token_refused("prompt_sha256 '" + "9" * 64 + "' is not the scored runs' '" + self.PROMPT, cid,
                                      result_edit=lambda ac: ac.update(prompt_sha256="9" * 64), name=f"p1{cid}")
+            self.first_token_refused("prompt_sha256 None is not the scored runs' '" + self.PROMPT, cid,  # r2 item 3
+                                     result_edit=lambda ac: ac.pop("prompt_sha256"), name=f"p0{cid}")
             self.first_token_refused(f"configuration {cid!r}: its first-token runs do not record one prompt_sha256",
                                      cid, run_edit=lambda sd, m: m.pop("prompt_sha256") if sd == 0 else None,
                                      name=f"p2{cid}")
         self.first_token_refused("configuration 't1-sft': its first-token runs do not record one prompt_sha256",
                                  "t1-sft", run_edit=lambda sd, m: m.update(prompt_sha256="9" * 64) if sd == 4 else None,
                                  name="p3")
+
+    def test_malformed_or_non_hex_records_refused(self):  # P-03e r2 item 2 (adversarial finding 2)
+        tpl = lambda v: lambda sd, m: m["config"].update(chat_template=v) if sd == 0 else None  # noqa: E731
+        for i, bad in enumerate(("x", ["a"], 5)):  # chat_template not a dict
+            self.first_token_refused("configuration 't1-zeroshot': a selected run manifest is malformed", "t1-zeroshot",
+                                     run_edit=tpl(bad), name=f"mt{i}")
+        for i, bad in enumerate(("x", ["a"], 5)):  # config not a dict
+            self.first_token_refused("configuration 't1-sft': a selected run manifest is malformed", "t1-sft",
+                                     run_edit=lambda sd, m, bad=bad: m.update(config=bad) if sd == 0 else None,
+                                     name=f"mc{i}")
+        # a sha that is not 64 lowercase hex, on the run side (all runs agreeing, the result recording it too)
+        for i, bad in enumerate(("", "7" * 63, "7" * 65, "G" * 64, "A" * 64, ["7" * 64], {"x": 1}, 7)):
+            self.first_token_refused("its first-token runs do not record one chat template sha256", "t1-zeroshot",
+                                     run_edit=lambda sd, m, bad=bad: m["config"].update(
+                                         chat_template={"chat_template_sha256": bad}),
+                                     result_edit=lambda ac, bad=bad: ac.update(chat_template={"chat_template_sha256":
+                                                                                              bad}), name=f"ht{i}")
+            self.first_token_refused("its first-token runs do not record one prompt_sha256", "t1-zeroshot",
+                                     run_edit=lambda sd, m, bad=bad: m.update(prompt_sha256=bad),
+                                     result_edit=lambda ac, bad=bad: ac.update(prompt_sha256=bad), name=f"hp{i}")
+        # and on the result side: an empty or non-hex value is never the runs' (named in the refusal)
+        for i, bad in enumerate(("", "7" * 63, ["7" * 64])):
+            self.first_token_refused(f"chat template sha256 {bad!r} is not the scored runs'", "t1-sft",
+                                     result_edit=lambda ac, bad=bad: ac.update(chat_template={"chat_template_sha256":
+                                                                                              bad}), name=f"rt{i}")
+            self.first_token_refused(f"prompt_sha256 {bad!r} is not the scored runs'", "t1-sft",
+                                     result_edit=lambda ac, bad=bad: ac.update(prompt_sha256=bad), name=f"rp{i}")
+        self.first_token_refused("chat template sha256 'x' is not the scored runs'", "t1-sft",  # not a dict
+                                 result_edit=lambda ac: ac.update(chat_template="x"), name="rs")
 
     def test_first_token_arms_record_what_they_bind(self):  # P-03e: the honest first-token path
         rec = self.task22(self.inputs())

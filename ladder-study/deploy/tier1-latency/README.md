@@ -181,17 +181,23 @@ in `ratios` is descriptive only). Checks here:
   `prompting-zeroshot`/`prompting-4shot` and none is; every run's technique is the configuration's; an unknown
   technique or a mix is refused; the reading is the runs' one `config.reading`, and a result measured with another
   `--reading` (or another `--reasoning-cap`) is refused;
-- what the measurement must reproduce from the selected runs (`ARM_RULE`), each refused naming both values:
+- the `--inputs` spec lists exactly the selected seeds of each configuration, each once (as
+  `eval/analysis_run.check_spec`); a missing, unselected or repeated seed is refused by name, so the checks below see
+  every selected run, and an after-reasoning arm cannot drop a seed from its minimum;
+- what the measurement must reproduce from the selected runs (`ARM_RULE`), each refused naming both values (a
+  malformed run manifest is refused, never a traceback; a sha256 must be 64 lowercase hex characters):
   - both readings: the chat template. Every selected run must record one
-    `config.chat_template.chat_template_sha256` (`train/prompting.py` and `train/score_checkpoint.py` record it
-    for both readings), all the same, and every result's `arm_config.chat_template.chat_template_sha256` must be
-    it; a run without the record, or runs that disagree, are refused;
+    `config.chat_template.chat_template_sha256` (`train/score_checkpoint.py` records it for both readings,
+    `train/prompting.py` for its first-token runs), all the same, and every result's
+    `arm_config.chat_template.chat_template_sha256` must be it; a run without the record, or runs that disagree,
+    are refused;
   - after-reasoning also: the separator (one `config.separator`, equal to the result's) and the cap (above);
   - first-token also: the prompt. Every selected run must record one `prompt_sha256` and every result's
     `arm_config.prompt_sha256` must be it. Both are the sha256 of `prompting.tier1_prompt_text` (the decider
     prompt, system prompt, letter layout, questions, options, shots and letter rule): `prompting.py` records it for
-    its runs and `score_checkpoint.py` for a first-token scored checkpoint, as `latency.py llm` does, so a different
-    4-shot train file or a changed decider prompt is refused. A scored checkpoint's training prompt hash is a
+    its runs and `score_checkpoint.py` for a first-token scored checkpoint, as `latency.py llm` does, so a result
+    measured with different shots or a changed decider prompt is refused (a 4-shot train file that differs only in
+    records that are not shots gives the same shots and the same hash). A scored checkpoint's training prompt hash is a
     different quantity (`config.training_prompt_sha256`, checked by `score_checkpoint.py` itself) and is not compared;
   - not bound for after-reasoning: the prompt. An after-reasoning run's `prompt_sha256` hashes the after-reasoning
     rule and cap together with `tier1_prompt_text`; a latency result records only `tier1_prompt_text`'s sha256, so
