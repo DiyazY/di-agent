@@ -1877,6 +1877,9 @@ class Task22Ratios(Tmp):
                 if mc == "llm":
                     rm.update(student_checkpoint_id="Qwen/Qwen3-1.7B", student_checkpoint_revision="b" * 40,
                               config={"reading": "first-token" if tier == 1 else None})
+                    if tier == 1:  # what prompting.py / score_checkpoint.py record for a first-token run
+                        rm["config"]["chat_template"] = {"chat_template_sha256": self.TPL, "kwargs": {}}
+                        rm["prompt_sha256"] = self.PROMPT
                 if tech == "sft":  # a scored checkpoint run (train/score_checkpoint.py): its lineage
                     rm["config"]["lineage"] = {"run_id": f"{cid}-s{sd}", "manifest_sha256": f"{sd}" * 64,
                                                 "adapter_sha256": f"{sd + 5}" * 64,
@@ -1959,6 +1962,7 @@ class Task22Ratios(Tmp):
         if record_edit:
             record_edit(rec)
         return {"gguf_sha256": gguf, "shots": shots, "reading": reading, "reasoning_cap": cap, "pinned": True,
+                "chat_template": {"chat_template_sha256": self.TPL}, "prompt_sha256": self.PROMPT,
                 "build_record": {"path": "/b/build.json", "sha256": LT._canon_sha(rec), "record": rec,
                                  "problems": []}}
 
@@ -1976,6 +1980,8 @@ class Task22Ratios(Tmp):
     @staticmethod
     def base_prov(repo="Qwen/Qwen3-1.7B", rev="b" * 40):
         return {"kind": "base", "repo": repo, "revision": rev, "confirmatory": True}
+
+    TPL, PROMPT = "7" * 64, "6" * 64  # the scored runs' chat template sha256 and first-token prompt_sha256
 
     MEDIANS = {"rpi4": ([1.0, 2.0, 3.0], {"t1-sft": [400.0, 500.0, 600.0], "t1-zeroshot": [300.0]}),
                "jetson_8gb": ([0.5, 0.5, 0.5], {"t1-sft": [40.0, 50.0, 60.0], "t1-zeroshot": [80.0]})}
@@ -2371,14 +2377,80 @@ class Task22Ratios(Tmp):
                          chat_template={"chat_template_sha256": "8" * 64})), analysis=a)
         b = self.reasoning_analysis("r6", run_edit=lambda c, sd, m: m["config"].pop("separator")
                                     if c == "t1-sft" and sd == 2 else None)
-        self.refused("do not record one separator and one chat template sha256", self.reasoning_inputs(), analysis=b)
+        self.refused("its after-reasoning runs do not record one separator", self.reasoning_inputs(), analysis=b)
         # review 72 L-2 (A1/A2): runs that each record one, but not the same one (deterministic, no set order)
         b = self.reasoning_analysis("r7", run_edit=lambda c, sd, m: m["config"].update(
             separator={"text": "\n", "token_ids": [198], "think_end_id": 151668}) if c == "t1-sft" and sd == 2 else None)
-        self.refused("do not record one separator and one chat template sha256", self.reasoning_inputs(), analysis=b)
+        self.refused("its after-reasoning runs do not record one separator", self.reasoning_inputs(), analysis=b)
         b = self.reasoning_analysis("r8", run_edit=lambda c, sd, m: m["config"].update(
             chat_template={"chat_template_sha256": "8" * 64}) if c == "t1-sft" and sd == 2 else None)
-        self.refused("do not record one separator and one chat template sha256", self.reasoning_inputs(), analysis=b)
+        self.refused("its after-reasoning runs do not record one chat template sha256", self.reasoning_inputs(),
+                     analysis=b)
+        b = self.reasoning_analysis("r9", run_edit=lambda c, sd, m: m["config"].pop("chat_template")
+                                    if c == "t1-sft" and sd == 2 else None)
+        self.refused("its after-reasoning runs do not record one chat template sha256", self.reasoning_inputs(),
+                     analysis=b)
+
+    def test_after_reasoning_prompt_sha256_not_compared(self):  # P-03e item 3: not the same quantity
+        a = self.reasoning_analysis("r10", run_edit=lambda c, sd, m: m.update(prompt_sha256="9" * 64)
+                                    if c == "t1-sft" else None)
+        rec = self.task22(self.reasoning_inputs(), analysis=a)
+        self.assertNotIn("prompt_sha256", rec["arms"]["t1-sft"])
+        self.assertEqual(rec["arms"]["t1-zeroshot"]["prompt_sha256"], self.PROMPT)
+
+    def first_token_refused(self, text, cid, run_edit=None, result_edit=None, name="f"):
+        """``cid``'s selected runs edited by ``run_edit(seed, manifest)``, or its results by ``result_edit(arm_config)``
+        on every machine, is refused with ``text``."""
+        a = self.analysis_manifest(name=name, run_edit=(lambda c, sd, m: run_edit(sd, m) if c == cid else None)
+                                   if run_edit else None)
+        over = {}
+        if result_edit:
+            for m, (_, ll) in self.MEDIANS.items():
+                over[f"{m}_{cid}"] = self.result(f"{m}-{cid}-e", "llm", ll[cid], m, gguf=self.GGUF[cid],
+                                                 edit=lambda s: result_edit(s["arm_config"]))
+        self.refused(text, self.inputs(**over), analysis=a)
+
+    def test_first_token_arm_measured_with_the_scored_template(self):  # P-03e item 2
+        for cid in ("t1-sft", "t1-zeroshot"):  # trained and prompting
+            self.first_token_refused("chat template sha256 '" + "8" * 64 + "' is not the scored runs' '" + self.TPL,
+                                     cid, result_edit=lambda ac: ac.update(chat_template={"chat_template_sha256":
+                                                                                          "8" * 64}), name=f"t{cid}")
+            self.first_token_refused("chat template sha256 None is not the scored runs'", cid,
+                                     result_edit=lambda ac: ac.pop("chat_template"), name=f"u{cid}")
+
+    def test_first_token_runs_record_one_template(self):  # P-03e item 1
+        self.first_token_refused("configuration 't1-sft': its first-token runs do not record one chat template sha256",
+                                 "t1-sft", run_edit=lambda sd, m: m["config"].update(
+                                     chat_template={"chat_template_sha256": "8" * 64}) if sd == 3 else None, name="d1")
+        for cid in ("t1-sft", "t1-zeroshot"):  # a run without the record
+            self.first_token_refused(f"configuration {cid!r}: its first-token runs do not record one chat template "
+                                     "sha256", cid, run_edit=lambda sd, m: m["config"].pop("chat_template")
+                                     if sd == 0 else None, name=f"d2{cid}")
+        self.first_token_refused("its first-token runs do not record one chat template sha256 (config.chat_template."
+                                 "chat_template_sha256; recorded: ['None'])", "t1-zeroshot",
+                                 run_edit=lambda sd, m: m["config"]["chat_template"].pop("chat_template_sha256"),
+                                 name="d3")
+
+    def test_first_token_prompt_is_the_scored_runs(self):  # P-03e item 3
+        for cid in ("t1-sft", "t1-zeroshot"):
+            self.first_token_refused("prompt_sha256 '" + "9" * 64 + "' is not the scored runs' '" + self.PROMPT, cid,
+                                     result_edit=lambda ac: ac.update(prompt_sha256="9" * 64), name=f"p1{cid}")
+            self.first_token_refused(f"configuration {cid!r}: its first-token runs do not record one prompt_sha256",
+                                     cid, run_edit=lambda sd, m: m.pop("prompt_sha256") if sd == 0 else None,
+                                     name=f"p2{cid}")
+        self.first_token_refused("configuration 't1-sft': its first-token runs do not record one prompt_sha256",
+                                 "t1-sft", run_edit=lambda sd, m: m.update(prompt_sha256="9" * 64) if sd == 4 else None,
+                                 name="p3")
+
+    def test_first_token_arms_record_what_they_bind(self):  # P-03e: the honest first-token path
+        rec = self.task22(self.inputs())
+        self.assertEqual(rec["arms"]["t1-sft"], {"kind": "trained", "reading": "first-token", "cap": None,
+                                                 "seeds": [0, 1, 2, 3, 4], "chat_template_sha256": self.TPL,
+                                                 "prompt_sha256": self.PROMPT})
+        self.assertEqual(rec["arms"]["t1-zeroshot"], {"kind": "prompting", "reading": "first-token", "cap": None,
+                                                      "seeds": [0], "chat_template_sha256": self.TPL,
+                                                      "prompt_sha256": self.PROMPT})
+        self.assertTrue(rec["confirmatory"], rec["not_confirmatory_because"])
 
     def test_first_token_arm_takes_one_result_per_machine(self):  # lead decision 2
         g, ll = self.inputs()

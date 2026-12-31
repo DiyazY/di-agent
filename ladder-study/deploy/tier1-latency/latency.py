@@ -1595,7 +1595,13 @@ ARM_RULE = ("a configuration is a trained arm when its technique is one of TRAIN
             "of PROMPTING_TIER1 and no selected run has a lineage; every selected run's manifest technique is the "
             "configuration's; anything else (an unknown technique, a mix) is refused. Its reading is the selected "
             "runs' config.reading (one value, first-token or after-reasoning), and an after-reasoning arm's cap is "
-            "their config.decoding.reasoning_cap")
+            "their config.decoding.reasoning_cap. What a measurement must reproduce from the selected runs: for both "
+            "readings their one config.chat_template.chat_template_sha256 (every run records one, all the same); "
+            "after-reasoning also their one config.separator; first-token also their one prompt_sha256, the sha256 "
+            "of prompting.tier1_prompt_text, which train/prompting.py and train/score_checkpoint.py record for a "
+            "first-token run as latency.py llm does (a scored checkpoint's training prompt hash is "
+            "config.training_prompt_sha256, not compared here); an after-reasoning run's prompt_sha256 hashes the "
+            "after-reasoning rule and cap as well, which a latency result does not record, so it is not compared")
 SEED_RULE = ("first-token arms: one result per machine, built from any selected seed (one forward pass of a fixed "
              "shape: latency does not depend on the weights' values), the seed recorded; after-reasoning arms: one "
              "result per selected seed and machine (the reasoning length depends on the weights), every selected seed "
@@ -1621,7 +1627,8 @@ def _bind_llm(sel: dict, cid: str, summary: dict, where: str) -> dict:
 
 
 def _arm(sel: dict, cid: str) -> dict:
-    """{kind: trained|prompting, reading, cap, seeds} of configuration ``cid`` from its selected runs (``ARM_RULE``)."""
+    """{kind: trained|prompting, reading, cap, seeds, chat_template_sha256, and separator (after-reasoning) or
+    prompt_sha256 (first-token)} of configuration ``cid`` from its selected runs (``ARM_RULE``)."""
     entry, runs = sel["selected"][cid], sel["run_manifests"].get(cid) or {}
     tech = entry["technique"]
     if not runs:
@@ -1648,13 +1655,24 @@ def _arm(sel: dict, cid: str) -> dict:
     if reading == READING_AFTER and (len(caps) != 1 or not isinstance(cap, int) or isinstance(cap, bool)):
         raise Refused(f"ratios: configuration {cid!r}: its after-reasoning runs record reasoning caps {sorted(map(str, caps))}")
     out = {"kind": kind, "reading": reading, "cap": cap, "seeds": sorted(int(k) for k in runs)}
-    if reading == READING_AFTER:  # what the measurement must reproduce: the decision position and the template
+    # what the measurement must reproduce (ARM_RULE): the template, both readings
+    tpls = {((m.get("config") or {}).get("chat_template") or {}).get("chat_template_sha256") for m in runs.values()}
+    if len(tpls) != 1 or not isinstance(next(iter(tpls)), str):
+        raise Refused(f"ratios: configuration {cid!r}: its {reading} runs do not record one chat template sha256 "
+                      f"(config.chat_template.chat_template_sha256; recorded: {sorted(map(str, tpls))})")
+    out["chat_template_sha256"] = next(iter(tpls))
+    if reading == READING_AFTER:  # the decision position
         seps = {json.dumps((m.get("config") or {}).get("separator"), sort_keys=True) for m in runs.values()}
-        tpls = {((m.get("config") or {}).get("chat_template") or {}).get("chat_template_sha256") for m in runs.values()}
-        if len(seps) != 1 or len(tpls) != 1 or None in tpls or json.loads(next(iter(seps))) is None:
-            raise Refused(f"ratios: configuration {cid!r}: its after-reasoning runs do not record one separator and one "
-                          "chat template sha256 (config.separator, config.chat_template)")
-        out.update(separator=json.loads(next(iter(seps))), chat_template_sha256=next(iter(tpls)))
+        if len(seps) != 1 or json.loads(next(iter(seps))) is None:
+            raise Refused(f"ratios: configuration {cid!r}: its after-reasoning runs do not record one separator "
+                          "(config.separator)")
+        out["separator"] = json.loads(next(iter(seps)))
+    else:  # the prompt: prompting.tier1_prompt_text's sha256, as latency.py llm records it
+        pshas = {m.get("prompt_sha256") for m in runs.values()}
+        if len(pshas) != 1 or not isinstance(next(iter(pshas)), str):
+            raise Refused(f"ratios: configuration {cid!r}: its first-token runs do not record one prompt_sha256 "
+                          f"(recorded: {sorted(map(str, pshas))})")
+        out["prompt_sha256"] = next(iter(pshas))
     return out
 
 
@@ -1719,14 +1737,16 @@ def _chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[d
     if arm["reading"] == READING_AFTER and ac.get("reasoning_cap") != arm["cap"]:
         raise Refused(f"ratios: {where}: reasoning cap {ac.get('reasoning_cap')!r}, the configuration's runs were "
                       f"scored with {arm['cap']!r}")
-    if arm["reading"] == READING_AFTER:
-        if ac.get("separator") != arm["separator"]:
-            raise Refused(f"ratios: {where}: separator {ac.get('separator')!r} at the decision position, the "
-                          f"configuration's runs were scored with {arm['separator']!r}")
-        if (ac.get("chat_template") or {}).get("chat_template_sha256") != arm["chat_template_sha256"]:
-            raise Refused(f"ratios: {where}: chat template sha256 "
-                          f"{(ac.get('chat_template') or {}).get('chat_template_sha256')!r} is not the scored runs' "
-                          f"{arm['chat_template_sha256']!r}")
+    if arm["reading"] == READING_AFTER and ac.get("separator") != arm["separator"]:
+        raise Refused(f"ratios: {where}: separator {ac.get('separator')!r} at the decision position, the "
+                      f"configuration's runs were scored with {arm['separator']!r}")
+    if (ac.get("chat_template") or {}).get("chat_template_sha256") != arm["chat_template_sha256"]:
+        raise Refused(f"ratios: {where}: chat template sha256 "
+                      f"{(ac.get('chat_template') or {}).get('chat_template_sha256')!r} is not the scored runs' "
+                      f"{arm['chat_template_sha256']!r}")
+    if arm["reading"] == READING_FIRST and ac.get("prompt_sha256") != arm["prompt_sha256"]:
+        raise Refused(f"ratios: {where}: prompt_sha256 {ac.get('prompt_sha256')!r} is not the scored runs' "
+                      f"{arm['prompt_sha256']!r} (prompting.tier1_prompt_text: the prompt variant's text and shots)")
     prov = rec.get("provenance")
     if not isinstance(prov, dict):
         raise Refused(f"ratios: {where}: the build record has no provenance object")
