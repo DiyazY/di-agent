@@ -81,11 +81,11 @@ checkpoint's base and its files to hash to the pinned entry. Every checkpoint fi
 pinned non-tokenizer, non-documentation file present with its pinned sha256 and no other such file present, so a
 cache filled by `from_pretrained` (no LICENSE or README.md) passes and an extra weight shard is refused;
 `merge_adapter.py` checks the merge's base the same way, and `ratios` lists a merge whose base was not checked as a
-reason. `PINNED_SNAPSHOTS.json` holds Qwen3-0.6B only (hashed from the local cache; its LFS blob names
-agree). **Qwen3-1.7B, 4B and 8B are not in it yet and fail closed:** their base builds, the tokenizer pin of every
-build of those sizes and their merges (`merge_adapter.py` checks the base snapshot against the same file) are not
-confirmatory until an entry is added, from the snapshot the scored runs loaded (check each blob name against its
-sha256 or git blob sha1) or the Hub's file listing at the pin, with the method recorded.
+reason. `PINNED_SNAPSHOTS.json` holds every STUDY.lock student: Qwen3-0.6B (hashed from the local cache; its LFS blob
+names agree), Qwen3-1.7B, 4B and 8B (from the Hub's file listing at each pinned revision: LFS files take the listing's
+sha256, every other file was downloaded and its size and git blob sha1 checked against the listing; the same procedure
+re-derives the 0.6B entry byte-identically). A repo or revision without an entry still fails closed: its base builds,
+the tokenizer pin of its builds and its merges are not confirmatory.
 
 **Before the Stage-2 merges:** `merge_adapter.MERGE_ATOL` (1e-4 absolute on logits) is calibrated on the tiny test
 models only; measure the fp32 merged-vs-adapter difference on a real student (0.6B) first. A too-tight bound refuses a

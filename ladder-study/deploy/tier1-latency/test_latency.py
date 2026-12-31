@@ -2436,5 +2436,31 @@ class Task22Ratios(Tmp):
         g, ll = self.inputs()
         self.refused("give GBT and LLM results for exactly", ({"rpi4": g["rpi4"]}, ll))
 
+class PinnedSnapshotsFile(unittest.TestCase):
+    """PINNED_SNAPSHOTS.json covers exactly STUDY.lock's student pins, each with a complete set of model files."""
+
+    def test_every_student_pin_has_an_entry_and_no_other_entry_exists(self):
+        pins = {f"{repo}@{rev}" for rev, repos in BG.student_revisions().items() for repo in repos}
+        data = json.loads(BG.PINNED_SNAPSHOTS.read_text(encoding="utf-8"))
+        self.assertEqual(set(data) - {"_comment"}, pins)
+        for pin in sorted(pins):
+            repo, rev = pin.split("@")
+            files = BG.pinned_files(repo, rev)
+            self.assertIsNotNone(files, pin)
+            for name, sha in files.items():
+                self.assertRegex(sha, r"^[0-9a-f]{64}$", f"{pin} {name}")
+            model = BG.model_files(files)
+            self.assertIn("config.json", model, pin)
+            shards = sorted(n for n in model if n.endswith(".safetensors"))
+            if shards != ["model.safetensors"]:
+                self.assertIn("model.safetensors.index.json", model, pin)
+                total = {n.rsplit("-of-", 1)[1].split(".")[0] for n in shards}
+                self.assertEqual(len(total), 1, f"{pin}: shards of different counts {shards}")
+                n = int(total.pop())
+                self.assertEqual(shards, [f"model-{i:05d}-of-{n:05d}.safetensors" for i in range(1, n + 1)], pin)
+            for tok in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
+                self.assertIn(tok, files, f"{pin}: tokenizer_pinned needs {tok}")
+
+
 if __name__ == "__main__":
     unittest.main()
