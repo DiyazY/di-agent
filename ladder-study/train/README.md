@@ -493,9 +493,34 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python -m unittest discover -s train -p 'test_m
 - Before loading, the base snapshot's loaded files (not tokenizer, not LICENSE/README) are checked against
   `deploy/tier1-latency/PINNED_SNAPSHOTS.json` (missing, other sha256 or an unpinned extra file refuses; a size with
   no entry is recorded unpinned and the merge is not confirmatory).
-- Checks (each refuses): merged float32 logits vs adapter-on-base on 4 synthetic token sequences within 1e-4
-  absolute; the saved checkpoint reloaded equals the merged model cast to bfloat16 tensor by tensor; the adapter
-  re-hashed after merging. The bfloat16 cast's logit deviation is recorded, not checked.
+- Checks (each refuses):
+  - **Weights (the primary guard).** The LoRA factors are read from the hashed copy; the adapter must be plain LoRA
+    (no rsLoRA, DoRA, rank/alpha patterns), so the scale is `lora_alpha / r`, and every peft LoRA layer must report
+    it. The modules peft wrapped must be exactly the modules in the adapter file. After `merge_and_unload` each
+    targeted weight is compared with `e = W + s*(B@A)` computed in float64:
+    `|merged - e| <= 1.01 * 2^-24 * (|e| + (r+1)*s*(|B|@|A|)) + 2^-149`. That is the float32 rounding bound of
+    peft's `W += (B@A)*s`, about one ulp of the weight when the update is small. Every other tensor must be
+    bit-identical to the base.
+  - **Logits (end to end).** The merged float32 logits must match adapter-on-base on 4 synthetic token sequences
+    within **1e-2** absolute.
+  - The saved checkpoint reloaded must equal the merged model cast to bfloat16, tensor by tensor.
+  - The adapter is re-hashed after merging.
+
+  The bfloat16 cast's logit deviation is recorded, not checked. `merge.json` records the modules checked, the worst
+  weight deviation (absolute, in ulps, and as a fraction of the bound) and the largest update.
+- Calibrated on the real Qwen3-0.6B at its pin (CPU, float32, all-linear LoRA with B ~ N(0, s)).
+  `RealModelMerge` in `test_merge_adapter.py` reruns the measurement; it is skipped when the snapshot is not cached
+  or with `MERGE_SKIP_REAL_MODEL=1`.
+
+  | case | logit diff (merged vs adapter-on-base) | weight check |
+  |---|---|---|
+  | honest, r=16, s = 0.002 / 0.02 / 0.2 | 1.4e-4 / 2.3e-4 / 4.0e-3 (lead's run: 1.6e-4 / 3.2e-4 / 6.1e-3) | passes, at most 0.95 of the bound |
+  | honest, r=64, s = 0.02 / 0.2 | 4.4e-4 / 6.2e-3 (lead's run: 1.1e-3 at s=0.02) | passes, at most 0.31 of the bound |
+  | layer 14 `mlp.down_proj` left out, r=16 | 0.43 at s=0.02 (lead's run: 3.3e-2 / 0.55 / 18.3 at s = 0.002 / 0.02 / 0.2) | refused, about 1e6x the bound |
+  | layer 14 `mlp.down_proj` at 2x scale, r=16, s=0.02 | 0.43 | refused, about 1e6x the bound |
+
+  The old 1e-4 logits tolerance refused every honest merge. 1e-2 passes the largest honest value with a 1.6x margin
+  and sits 3.3x below the smallest wrong one.
 - `merge.json` (canonical JSON): training run_id, run_dir, manifest sha256, adapter sha256 (before and after), base
   repo/revision and whether it was injected, dtypes, sha256 of every merged file, the check, torch/transformers/peft
   versions, git commit/dirty, and `confirmatory` (`score_checkpoint.confirmatory_status` plus an injected base or a

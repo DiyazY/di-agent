@@ -4,6 +4,11 @@
 
 A toy tier-1 SFT run is trained with ``sft.main`` on the ``tiny_lm`` base (``test_score_checkpoint.Tier1Fixture``),
 then merged with the same random base re-created and injected (no download).
+
+``RealModelMerge`` runs the weight and logits checks on the real Qwen3-0.6B at its STUDY.lock pin from the local Hub
+cache (never downloaded): honest merges at r=16 and r=64 pass, a module left out of the fold and a module folded at
+twice its scale are refused. It is skipped without the train stack or the cached snapshot, or with
+``MERGE_SKIP_REAL_MODEL=1`` (it loads the 0.6B six times, about 15 s on an M-series CPU).
 """
 
 from __future__ import annotations
@@ -11,7 +16,10 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +32,43 @@ from test_score_checkpoint import Tier1Fixture, edit_manifest  # noqa: E402
 import merge_adapter as MA  # noqa: E402
 import loop as L  # noqa: E402
 import prompting as PR  # noqa: E402
+
+
+@contextlib.contextmanager
+def tampered_merge(how, module=None, ids=None):
+    """Patch ``LoraModel.merge_and_unload`` (what ``PeftModel.merge_and_unload`` delegates to) to merge for real, then break the result: ``left_out`` restores one
+    LoRA module's base weight (that module not folded in), ``double_scale`` folds its update in a second time (a
+    2x scale), ``non_target`` moves ``model.norm.weight`` by one float32 ulp. ``module`` defaults to the module with
+    the largest update. Yields a dict that receives the module, and, with ``ids``, the adapter-on-base and broken
+    merged logits."""
+    import torch
+    from peft.tuners.lora import LoraLayer, LoraModel
+    real, seen = LoraModel.merge_and_unload, {}
+
+    def wrapped(self, *a, **k):  # self: the LoraModel; self.model is the base with LoRA layers injected
+        mods = {n: m for n, m in self.model.named_modules() if isinstance(m, LoraLayer)}
+        deltas = {n: m.get_delta_weight("default").detach().clone() for n, m in mods.items()}
+        name = module or max(deltas, key=lambda n: float(deltas[n].abs().max()))
+        base_w = mods[name].get_base_layer().weight.detach().clone()
+        if ids is not None:
+            seen["ref"] = MA.logits(self.model, ids)
+        merged = real(self, *a, **k)
+        with torch.no_grad():
+            if how == "left_out":
+                merged.get_submodule(name).weight.copy_(base_w)
+            elif how == "double_scale":
+                merged.get_submodule(name).weight.add_(deltas[name])
+            elif how == "non_target":
+                w = merged.get_submodule("model.norm").weight
+                w.copy_(torch.nextafter(w, w + 1))
+            else:
+                raise ValueError(how)
+        seen["module"] = name
+        if ids is not None:
+            seen["got"] = MA.logits(merged, ids)
+        return merged
+    with mock.patch.object(LoraModel, "merge_and_unload", wrapped):
+        yield seen
 
 
 @unittest.skipUnless(TRAIN_STACK, SKIP_REASON)
@@ -63,6 +108,12 @@ class TestMerge(Tier1Fixture):
         self.assertNotIn(MA.MERGE_NAME, rec["files"])
         self.assertLessEqual(rec["check"]["max_abs_logit_diff"], MA.MERGE_ATOL)
         self.assertGreater(rec["check"]["adapter_effect_max_abs_logit_diff"], 100 * MA.MERGE_ATOL)  # not vacuous
+        w = rec["check"]["weights"]
+        n_sd = len(self.base()[0].state_dict())
+        self.assertEqual((w["modules_checked"], w["non_target_tensors_identical"]), (14, n_sd - 14))  # 2 layers x 7
+        self.assertLessEqual(w["max_bound_fraction"], 1.0)
+        self.assertEqual((w["rule"], w["scale"]), (MA.WEIGHT_CHECK_RULE, 2.0))  # lora_alpha 8 / r 4
+        self.assertGreater(w["max_abs_update"], 1000 * w["max_abs_deviation"])  # not vacuous
         self.assertFalse(rec["confirmatory"])
         self.assertTrue(any("injected" in r for r in rec["not_confirmatory_because"]))
         for k in ("torch", "transformers", "peft"):
@@ -101,10 +152,66 @@ class TestMerge(Tier1Fixture):
         def skewed(model, ids):
             out = real(model, ids)
             calls.append(1)
-            return out + 1e-2 if len(calls) == 3 else out  # the third call is the merged model's
+            return out + 3.3e-2 if len(calls) == 3 else out  # the merged model's; the smallest wrong merge measured
         with mock.patch.object(MA, "logits", side_effect=skewed):
             self.assertRefused(lambda: self.merge(run), "the merged model's logits differ")
         self.assertFalse((self.root / "merged").exists())
+
+    def merge_refusal(self, how, **kw):
+        """The refusal message of a merge whose fold ``tampered_merge`` breaks, and the module it broke."""
+        run = self.run_dir()
+        with tampered_merge(how, **kw) as seen, self.assertRaises(PR.Refused) as cm:
+            self.merge(run, out=f"m-{how}")
+        self.assertFalse((self.root / f"m-{how}").exists())
+        return str(cm.exception), seen["module"]
+
+    def test_weight_check_refuses_a_module_left_out(self):
+        msg, module = self.merge_refusal("left_out")
+        self.assertIn(f"weight check: {module}.weight deviates", msg)
+
+    def test_weight_check_refuses_a_wrong_scale(self):
+        msg, module = self.merge_refusal("double_scale")
+        self.assertIn(f"weight check: {module}.weight deviates", msg)
+        self.assertIn("x the float32 rounding bound", msg)
+
+    def test_weight_check_refuses_a_changed_non_target(self):
+        msg, _ = self.merge_refusal("non_target")
+        self.assertIn("tensors the adapter does not target changed in the merge: ['model.norm.weight']", msg)
+
+    def test_weight_check_refuses_a_module_set_mismatch(self):
+        run = self.run_dir()
+        real = MA.lora_modules
+        for change, text in ((lambda s: s - {sorted(s)[0]}, "in the adapter but not wrapped ['model.layers.0."),
+                             (lambda s: s | {"model.layers.9.mlp.up_proj"}, "wrapped but not in the adapter "
+                                                                            "['model.layers.9.mlp.up_proj']")):
+            with self.subTest(text=text), \
+                    mock.patch.object(MA, "lora_modules", side_effect=lambda m, c=change: c(real(m))):
+                self.assertRefused(lambda: self.merge(run), text)
+        self.assertRefused(lambda: MA.module_set_check({"a", "b"}, {"a"}), "in the adapter but not wrapped ['b']")
+        MA.module_set_check({"a"}, {"a"})
+
+    def test_adapter_factors_for_a_module_the_base_lacks(self):
+        import torch
+        self.assertRefused(lambda: MA.base_snapshot(self.base()[0], {"model.layers.7.mlp.up_proj": None}),
+                           "no Linear weight for: ['model.layers.7.mlp.up_proj.weight']")
+        from safetensors.torch import save_file
+        d = self.root / "ad"
+        d.mkdir()
+        save_file({"base_model.model.x.lora_A.weight": torch.zeros(2, 3)}, str(d / "adapter_model.safetensors"))
+        self.assertRefused(lambda: MA.adapter_factors(d), "module x does not have a lora_A (r x in) and lora_B")
+        save_file({"base_model.model.x.lora_embedding_A": torch.zeros(2, 3)}, str(d / "adapter_model.safetensors"))
+        self.assertRefused(lambda: MA.adapter_factors(d), "is not a base_model.model.<module>.lora_A/B.weight factor")
+
+    def test_lora_scale_refuses_rslora_and_a_layer_scale_off_the_config(self):
+        import peft
+        cfg = dict(r=4, lora_alpha=8, lora_dropout=0.0, target_modules="all-linear", task_type="CAUSAL_LM")
+        self.assertEqual(MA.lora_scale(peft.get_peft_model(self.base()[0], peft.LoraConfig(**cfg))), 2.0)
+        rs = peft.get_peft_model(self.base()[0], peft.LoraConfig(**cfg, use_rslora=True))
+        self.assertRefused(lambda: MA.lora_scale(rs), "the adapter config sets ['use_rslora']")
+        pm = peft.get_peft_model(self.base()[0], peft.LoraConfig(**cfg))
+        layer = pm.base_model.model.model.layers[1].mlp.down_proj
+        layer.scaling["default"] *= 2
+        self.assertRefused(lambda: MA.lora_scale(pm), "mlp.down_proj has scale 4.0 and r 4, the config says 2.0")
 
     def test_saved_checkpoint_must_reload_equal(self):
         run = self.run_dir()
@@ -313,6 +420,98 @@ class TestMerge(Tier1Fixture):
             rc = MA.main(["--run", str(run), "--out", str(self.root / "m")], model=self.base()[0])
         self.assertEqual(rc, 2)
         self.assertIn("merge_adapter:", err.getvalue())
+
+
+def real_student():
+    """The STUDY.lock pin of the 0.6B student when its snapshot is in the local Hub cache, else None."""
+    if not TRAIN_STACK or os.environ.get("MERGE_SKIP_REAL_MODEL") == "1":
+        return None
+    import config as C
+    from huggingface_hub import try_to_load_from_cache
+    s = C.resolve_student("student_0_6b")
+    try:
+        p = try_to_load_from_cache(s.repo, "model.safetensors", revision=s.revision)
+    except Exception:  # noqa: BLE001
+        return None
+    return s if isinstance(p, str) else None
+
+
+REAL = real_student()
+REAL_SKIP = ("needs the train stack and the cached Qwen3-0.6B snapshot at its STUDY.lock pin "
+             "(and MERGE_SKIP_REAL_MODEL unset)")
+
+
+@unittest.skipUnless(REAL, REAL_SKIP)
+class RealModelMerge(unittest.TestCase):
+    """The P-03d measurement as a test: the study's LoRA (all-linear, dropout 0) on the real 0.6B, B ~ N(0, 0.02)."""
+    LAYER14 = "model.layers.14.mlp.down_proj"
+
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory(prefix="merge-real-")
+        cls.root = Path(cls._td.name)
+        cls.adapters = {r: cls.make_adapter(r, 2 * r, 0.02) for r in (16, 64)}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    @staticmethod
+    def base():
+        import torch
+        from transformers import AutoModelForCausalLM
+        m = AutoModelForCausalLM.from_pretrained(REAL.repo, revision=REAL.revision, dtype=torch.float32)
+        return m.eval()
+
+    @classmethod
+    def make_adapter(cls, r, alpha, b_std):
+        import torch
+        pm = L.add_lora(cls.base(), types.SimpleNamespace(lora_r=r, lora_alpha=alpha))
+        torch.manual_seed(1)
+        with torch.no_grad():
+            for n, p in pm.named_parameters():
+                if "lora_B" in n:
+                    p.normal_(0, b_std)
+        d = cls.root / f"adapter-r{r}"
+        pm.save_pretrained(str(d))
+        return d
+
+    def check(self, r):
+        base = self.base()
+        ids = MA.synthetic_ids(base.config.vocab_size)
+        effect_ref = MA.logits(base, ids)
+        _, ref, diff, w = MA.merge_and_check(base, self.adapters[r], ids)
+        return diff, w, float((ref - effect_ref).abs().max())
+
+    def assert_honest(self, r):
+        diff, w, effect = self.check(r)
+        self.assertLessEqual(diff, MA.MERGE_ATOL)
+        self.assertGreater(effect, 1.0)  # the adapter moves the logits: the check is not vacuous
+        self.assertEqual((w["modules_checked"], w["scale"]), (28 * 7, 2.0))
+        self.assertLessEqual(w["max_bound_fraction"], 1.0)
+        self.assertGreater(w["max_abs_update"], 1000 * w["max_abs_deviation"])
+
+    def test_honest_merge_r16(self):
+        self.assert_honest(16)
+
+    def test_honest_merge_r64(self):
+        self.assert_honest(64)
+
+    def test_module_left_out_is_refused(self):
+        base = self.base()
+        ids = MA.synthetic_ids(base.config.vocab_size)
+        with tampered_merge("left_out", self.LAYER14, ids) as seen, self.assertRaises(PR.Refused) as cm:
+            MA.merge_and_check(base, self.adapters[16], ids)
+        self.assertIn(f"weight check: {self.LAYER14}.weight deviates", str(cm.exception))
+        with self.assertRaises(PR.Refused):  # the logits check alone refuses it too (0.55 measured)
+            MA.logits_check(seen["got"], seen["ref"])
+
+    def test_wrong_scale_is_refused(self):
+        base = self.base()
+        ids = MA.synthetic_ids(base.config.vocab_size)
+        with tampered_merge("double_scale", self.LAYER14), self.assertRaises(PR.Refused) as cm:
+            MA.merge_and_check(base, self.adapters[16], ids)
+        self.assertIn(f"weight check: {self.LAYER14}.weight deviates", str(cm.exception))
 
 
 if __name__ == "__main__":
