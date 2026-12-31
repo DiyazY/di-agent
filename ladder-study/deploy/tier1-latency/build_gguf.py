@@ -16,13 +16,28 @@ Steps:
    except the tokenizer files (``TOKENIZER_FILES``), plus copies of the tokenizer files of ``<dir>``; weights and config
    are untouched. For a fine-tuned or merged student saved by the train venv (whose tokenizer_config.json the
    converter venv's transformers cannot read), ``<dir>`` is the base student's pinned Hub snapshot. ``tokenizer_pinned``
-   is true only when the tokenizer files come from ``models--<org>--<name>/snapshots/<revision>`` with
-   ``<org>/<name>@<revision>`` a STUDY.lock student pin (with or without ``--tokenizer-from``); ``latency.py``
-   treats a build with ``tokenizer_pinned: false`` as not confirmatory.
+   (``tokenizer_pin``) is true only when the tokenizer files come from ``models--<org>--<name>/snapshots/<revision>``
+   with ``<org>/<name>@<revision>`` a STUDY.lock student pin (with or without ``--tokenizer-from``), that pin is the
+   checkpoint's own base (merge.json's base, or the base snapshot itself), and every tokenizer file built hashes to
+   ``PINNED_SNAPSHOTS.json``'s entry for the pin; otherwise false with ``tokenizer_not_pinned_because``.
+   ``latency.py`` treats a build with ``tokenizer_pinned: false`` as not confirmatory.
+3b. Provenance (``provenance``, recorded as ``provenance``): a checkpoint holding ``merge.json``
+   (``train/merge_adapter.py``) must have it in canonical form (``merge_canonical``) with the training run_id,
+   training manifest sha256, adapter sha256 and base repo/revision, every file going into the build other than
+   ``merge.json`` and the tokenizer files must hash exactly to its ``files`` (no file missing or extra), and its base
+   must be a STUDY.lock student pin (refused otherwise); recorded as ``kind: "merged"`` with ``merge_json_sha256``
+   and the whole record, confirmatory only when ``merge.json`` says so. A checkpoint that is a pinned Hub snapshot
+   (``snapshot_pin``) is ``kind: "base"`` with its repo and revision; the files a load reads (``model_files``: not
+   tokenizer, not documentation, ``DOC_WHY``) must hash exactly to ``PINNED_SNAPSHOTS.json``'s entry for the pin (refused otherwise: a directory shaped like the Hub cache is not the
+   pinned weights), and without an entry it is ``confirmatory: false`` (bound by its path only). Anything else builds as ``kind: "unverified"``,
+   ``confirmatory: false`` with the reason (``UNVERIFIED_WHY``); ``latency.py`` lists a non-confirmatory provenance
+   among its reasons and ``latency.py ratios`` refuses it.
 4. ``<checkout>/convert_hf_to_gguf.py <checkpoint> --outtype f16`` (it finds ``gguf-py`` in the checkout;
-   ``NO_LOCAL_GGUF`` is removed from its environment).
+   ``NO_LOCAL_GGUF`` is removed from its environment). Every checkpoint file is re-hashed afterwards; a change since
+   it was hashed and its provenance decided is refused.
 5. ``<checkout>/build/bin/llama-quantize <f16> <q8> Q8_0``; refused unless the version line its log prints names the
-   lock commit (the binary has no ``--version``). ``--outtype f16`` stops after step 4 (``quant_type: F16``; tests
+   lock commit (the binary has no ``--version``). Its sha256 is recorded; when ``LLAMA_CPP.lock`` carries
+   ``llama_quantize_sha256`` (one platform's build) another binary is refused. ``--outtype f16`` stops after step 4 (``quant_type: F16``; tests
    only: latency.py refuses it).
 
 Recorded in ``<out>/build.json``: the lock, the checkout HEAD, ``quant_type``, the sha256 of every checkpoint file
@@ -54,6 +69,7 @@ CONVERTER_DEPS = ("sentencepiece", "torch", "numpy", "transformers")
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "special_tokens_map.json",
                    "added_tokens.json", "chat_template.jinja", "chat_template.json", "tokenizer.model")
 OUTTYPES = ("q8_0", "f16")
+PINNED_SNAPSHOTS = HERE / "PINNED_SNAPSHOTS.json"
 
 
 class Refused(RuntimeError):
@@ -79,13 +95,119 @@ def student_revisions(path=STUDY_LOCK) -> dict[str, set[str]]:
     return pins
 
 
-def is_pinned_snapshot(d: Path, pins: dict[str, set[str]]) -> bool:
-    """``d`` is the Hub cache directory ``models--<org>--<name>/snapshots/<revision>`` of a STUDY.lock student pin
-    ``<org>/<name>@<revision>`` (repository and revision both match)."""
+def snapshot_pin(d: Path, pins: dict[str, set[str]]) -> tuple[str, str] | None:
+    """``(repo, revision)`` when ``d`` is the Hub cache directory ``models--<org>--<name>/snapshots/<revision>`` of a
+    STUDY.lock student pin ``<org>/<name>@<revision>`` (repository and revision both match); else None."""
     d = Path(os.path.abspath(d))
     if d.parent.name != "snapshots":
-        return False
-    return any(d.parent.parent.name == "models--" + repo.replace("/", "--") for repo in pins.get(d.name, ()))
+        return None
+    for repo in sorted(pins.get(d.name, ())):
+        if d.parent.parent.name == "models--" + repo.replace("/", "--"):
+            return repo, d.name
+    return None
+
+
+def is_pinned_snapshot(d: Path, pins: dict[str, set[str]]) -> bool:
+    return snapshot_pin(d, pins) is not None
+
+
+MERGE_NAME = "merge.json"  # train/merge_adapter.MERGE_NAME
+MERGE_FIELDS = (("training", "run_id"), ("training", "manifest_sha256"), ("training", "adapter_sha256"),
+                ("base", "repo"), ("base", "revision"))
+UNVERIFIED_WHY = ("the checkpoint is neither a merged checkpoint with merge.json (train/merge_adapter.py) nor a "
+                  "STUDY.lock-pinned Hub snapshot: nothing ties its weights to a training run or a base pin")
+
+
+DOC_WHY = ("documentation files (LICENSE*, *.md) are not read by from_pretrained or the converter, and a cache filled by "
+           "from_pretrained does not hold them, so a base snapshot is compared on the files a load reads: every pinned "
+           "non-tokenizer, non-documentation file present with its pinned sha256, and no other such file present")
+
+
+def is_documentation(name: str) -> bool:
+    return name.startswith("LICENSE") or name.endswith(".md")
+
+
+def model_files(files: dict) -> dict:
+    """``{name: sha256}`` of the files a base load reads (``DOC_WHY``): no tokenizer, documentation or merge.json."""
+    return {n: h for n, h in files.items()
+            if n not in TOKENIZER_FILES and not is_documentation(n) and n != "merge.json"}
+
+
+def pinned_files(repo: str, revision: str, path=None) -> dict | None:
+    """``{file: sha256}`` of the student snapshot ``repo@revision`` in ``PINNED_SNAPSHOTS.json``, or None."""
+    data = json.loads(Path(path or PINNED_SNAPSHOTS).read_text(encoding="utf-8"))
+    e = data.get(f"{repo}@{revision}")
+    return dict(e["files"]) if isinstance(e, dict) and isinstance(e.get("files"), dict) else None
+
+
+def tokenizer_pin(tok_src: Path, tok: dict, base: tuple[str, str] | None, pins: dict[str, set[str]]) -> tuple:
+    """(tokenizer_pinned, why not): the tokenizer files come from a STUDY.lock student snapshot (path rule), that
+    snapshot is the checkpoint's own base when the provenance names one (``base``: (repo, revision)), and every
+    tokenizer file that went into the build hashes to ``PINNED_SNAPSHOTS.json``'s entry for it."""
+    pin = snapshot_pin(tok_src, pins)
+    if pin is None:
+        return False, "the tokenizer files are not from a STUDY.lock student's Hub snapshot"
+    if base is not None and pin != base:
+        return False, f"the tokenizer snapshot {pin[0]}@{pin[1]} is not the checkpoint's base {base[0]}@{base[1]}"
+    want = pinned_files(*pin)
+    if want is None:
+        return False, f"PINNED_SNAPSHOTS.json has no file hashes for {pin[0]}@{pin[1]}"
+    bad = sorted(n for n in tok if want.get(n) != tok[n])
+    if bad or not tok:
+        return False, f"tokenizer files {bad or 'none'} do not hash to the pinned snapshot's files"
+    return True, None
+
+
+def merge_canonical(record: dict) -> bytes:
+    """``train/merge_adapter.canonical_bytes``: the bytes merge.json is written as."""
+    return json.dumps(record, indent=1, sort_keys=True).encode("utf-8")
+
+
+def provenance(ckpt: Path, staged_hashes: dict, pins: dict[str, set[str]]) -> dict:
+    """Where the checkpoint's weights come from (module docstring, step 3b). ``staged_hashes``: the sha256 of every
+    file that goes into the build (``checkpoint_hashes`` of the staged or given directory)."""
+    mj = ckpt / MERGE_NAME
+    if mj.is_file():
+        raw = mj.read_bytes()
+        try:
+            rec = json.loads(raw)
+        except ValueError as e:
+            raise Refused(f"{mj} is not JSON ({e})") from e
+        if not isinstance(rec, dict) or raw != merge_canonical(rec):
+            raise Refused(f"{mj} is not the canonical JSON train/merge_adapter.py writes; its digest could not be "
+                          "reproduced from the build record")
+        missing = [".".join(f) for f in MERGE_FIELDS
+                   if not isinstance(rec.get(f[0]), dict) or not isinstance(rec[f[0]].get(f[1]), str)]
+        if missing or not isinstance(rec.get("files"), dict) or not rec["files"]:
+            raise Refused(f"{mj} lacks {missing or ['files']}; not a merge record")
+        have = {n: h for n, h in staged_hashes.items() if n != MERGE_NAME and n not in TOKENIZER_FILES}
+        want = rec["files"]
+        if have != want:
+            diff = sorted(n for n in set(have) | set(want) if have.get(n) != want.get(n))
+            raise Refused(f"merged checkpoint {ckpt}: its files do not hash to {MERGE_NAME}'s record: {diff}")
+        base = rec["base"]
+        if base["repo"] not in pins.get(base["revision"], ()):
+            raise Refused(f"{mj}: base {base['repo']}@{base['revision']} is not a STUDY.lock student pin")
+        why = list(rec.get("not_confirmatory_because") or [])
+        if rec.get("confirmatory") is not True:
+            why = [f"the merge is not confirmatory: {r}" for r in why] or ["merge.json does not say confirmatory"]
+        return {"kind": "merged", "merge_json_sha256": hashlib.sha256(raw).hexdigest(), "merge": rec,
+                "confirmatory": not why, "not_confirmatory_because": why}
+    pin = snapshot_pin(ckpt, pins)
+    if pin:
+        want = pinned_files(*pin)
+        if want is None:
+            return {"kind": "base", "repo": pin[0], "revision": pin[1], "confirmatory": False,
+                    "not_confirmatory_because": [f"PINNED_SNAPSHOTS.json has no file hashes for {pin[0]}@{pin[1]}: "
+                                                 "the snapshot's weights are bound to the pin by its path only"]}
+        have, want = model_files(staged_hashes), model_files(want)
+        if have != want:
+            diff = sorted(n for n in set(have) | set(want) if have.get(n) != want.get(n))
+            raise Refused(f"checkpoint {ckpt} is shaped like the pinned snapshot {pin[0]}@{pin[1]} but its files do "
+                          f"not hash to PINNED_SNAPSHOTS.json's: {diff}")
+        return {"kind": "base", "repo": pin[0], "revision": pin[1], "confirmatory": True,
+                "not_confirmatory_because": [], "pinned_files_checked": sorted(want), "compare_rule": DOC_WHY}
+    return {"kind": "unverified", "confirmatory": False, "not_confirmatory_because": [UNVERIFIED_WHY]}
 
 
 def sha256(path) -> str:
@@ -204,7 +326,12 @@ def build(checkpoint: str, llama_cpp: str, python: str, out: str, quantize: str 
         tok_src = Path(tokenizer_from) if tokenizer_from else ckpt
         src = stage_checkpoint(ckpt, tok_src, stage) if tokenizer_from else ckpt
         hashes = checkpoint_hashes(src)
+        pins = student_revisions()
+        prov = provenance(ckpt, hashes, pins)
         tok = tokenizer_files(src)
+        base = ((prov["merge"]["base"]["repo"], prov["merge"]["base"]["revision"]) if prov["kind"] == "merged"
+                else (prov["repo"], prov["revision"]) if prov["kind"] == "base" else None)
+        tok_pinned, tok_why = tokenizer_pin(tok_src, tok, base, pins)
         f16, q8 = tmp / "model-f16.gguf", tmp / "model-Q8_0.gguf"
         conv = [py["path"], str(lc / "convert_hf_to_gguf.py"), str(src.resolve()), "--outtype", "f16",
                 "--outfile", str(f16)]
@@ -213,6 +340,11 @@ def build(checkpoint: str, llama_cpp: str, python: str, out: str, quantize: str 
         if rc != 0 or not f16.is_file():
             raise Refused(f"convert_hf_to_gguf.py exited {rc}: "
                           f"{(tmp / 'convert.log').read_bytes()[-1500:].decode('utf-8', 'replace')}")
+        again = checkpoint_hashes(src)
+        if again != hashes:
+            changed = sorted(n for n in set(again) | set(hashes) if again.get(n) != hashes.get(n))
+            raise Refused(f"checkpoint files changed while they were converted: {changed}; the GGUF is not the "
+                          "recorded checkpoint")
         outputs = {"f16": {"file": f16.name, "sha256": sha256(f16)}}
         commands = {"convert": {"argv": conv, "exit": rc, "log": "convert.log"}}
         quant = None
@@ -222,7 +354,12 @@ def build(checkpoint: str, llama_cpp: str, python: str, out: str, quantize: str 
             if rq != 0 or not q8.is_file():
                 raise Refused(f"llama-quantize exited {rq}: "
                               f"{(tmp / 'quantize.log').read_bytes()[-1500:].decode('utf-8', 'replace')}")
-            quant = {"path": str(qbin.resolve()), "sha256": sha256(qbin),
+            qsha = sha256(qbin)
+            if lock.get("llama_quantize_sha256") and qsha != lock["llama_quantize_sha256"]:
+                raise Refused(f"llama-quantize {qbin} has sha256 {qsha}, not LLAMA_CPP.lock's llama_quantize_sha256 "
+                              f"{lock['llama_quantize_sha256']}")
+            quant = {"path": str(qbin.resolve()), "sha256": qsha,
+                     "sha256_pinned": bool(lock.get("llama_quantize_sha256")),
                      "version": quantize_version((tmp / "quantize.log").read_bytes().decode("utf-8", "replace"),
                                                  lock)}
             outputs["q8_0"] = {"file": q8.name, "sha256": sha256(q8)}
@@ -233,7 +370,8 @@ def build(checkpoint: str, llama_cpp: str, python: str, out: str, quantize: str 
                   "checkpoint": str(ckpt.resolve()), "checkpoint_sha256": hashes,
                   "tokenizer_files": tok,
                   "tokenizer_from": str(Path(tokenizer_from).absolute()) if tokenizer_from else None,
-                  "tokenizer_pinned": is_pinned_snapshot(tok_src, student_revisions()),
+                  "tokenizer_pinned": tok_pinned, "tokenizer_not_pinned_because": tok_why,
+                  "provenance": prov,
                   "converter_python": py, "llama_quantize": quant, "commands": commands, "outputs": outputs}
         (tmp / "build.json").write_text(json.dumps(record, indent=1, sort_keys=True), encoding="utf-8")
         if out_p.exists():
@@ -264,6 +402,9 @@ def main(argv=None) -> int:
         rec = build(a.checkpoint, a.llama_cpp, a.python, a.out, a.quantize, a.tokenizer_from, a.outtype)
     except Refused as e:
         print(f"build_gguf: {e}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+        print(f"build_gguf: {type(e).__name__}: {e}", file=sys.stderr)  # a refusal, not a traceback
         return 2
     print(json.dumps(rec["outputs"], sort_keys=True))
     return 0

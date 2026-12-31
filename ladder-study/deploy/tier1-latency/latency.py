@@ -10,8 +10,10 @@ of one tier-1 arm on one machine.
         --tokenizer <tokenizer dir the build used> --llama-server <llama.cpp>/build/bin/llama-server \
         --items <split>/tier1/val.jsonl --warmup-file <split>/tier1/train.jsonl --out <dir> \
         [--shots 0|4 --shots-train <split>/tier1/train.jsonl] [--cache-prompt on|off] [--threads N] \
-        [--ngl 0|99 --tegrastats /usr/bin/tegrastats] [--ctx 4096] [--warmup 3] [--allow-unpinned]
-    # Task 2.2 results file (eval/analysis_run.py's h1_latency_results) from four saved result directories
+        [--ngl 0|99 --tegrastats /usr/bin/tegrastats] [--ctx 4096] [--warmup 3] [--allow-unpinned] \
+        [--reading first-token|after-reasoning [--reasoning-cap 2048]]
+    # Task 2.2 results file (eval/analysis_run.py's h1_latency_results) from the saved result directories
+    # (an after-reasoning arm: one --llm per selected seed and machine; SEED_RULE)
     python ladder-study/deploy/tier1-latency/latency.py ratios --analysis-manifest results/stage1/manifest.json \
         --inputs results/stage1/inputs.json \
         --gbt rpi4=<dir> --gbt jetson_8gb=<dir> --llm rpi4=<config id>=<dir> --llm jetson_8gb=<config id>=<dir> \
@@ -57,6 +59,12 @@ symmetric step: turning the record into the model's input).
   ``post_sampling_probs`` defaults to false; a probability 0 is sent as the lowest float, not null),
   ``content``, ``tokens_evaluated`` (prompt tokens; must equal the HF count), ``tokens_predicted``, ``tokens_cached``
   and ``timings`` (``cache_n``, ``prompt_n``, ``prompt_ms``, ``predicted_n``, ``predicted_ms``), secondary.
+* **after-reasoning** (``--reading after-reasoning``, ``ReasoningServerPost``, ``AFTER_REASONING_RULE``): a tier-1
+  distill-reasoning arm is scored after its own reasoning (D-19(ii), ``train/score_checkpoint.AfterReasoningBackend``),
+  so its decision is measured the same way: thinking on, greedy generation until ``</think>`` (``--reasoning-cap``,
+  default 2048 as scoring), then the letter at the position after ``</think>`` and the template's separator. Two
+  ``/completion`` requests per call, both inside the span; a reasoning that hits the cap counts its full time and is
+  counted (``reasoning``). ``ratios`` binds each arm's reading to its selected runs' ``config.reading``.
 * **Prompt identity** (pre-pass, outside the span, server running): every prompt the run will send is rendered with the
   HF tokenizer, must survive decode -> encode, and must tokenise to the same ids on the server (``POST /tokenize`` with
   ``add_special`` and ``parse_special`` true, as ``/completion`` tokenises); a mismatch is refused.
@@ -95,7 +103,9 @@ Confirmatory
 ------------
 ``confirmatory: true`` needs all of: a llama-server reporting ``LLAMA_CPP.lock``'s commit; a verified build record
 (``--build-record``: GGUF sha256 = its Q8_0 output, quant type Q8_0, its llama.cpp commit = the lock, the
-``--tokenizer`` files' sha256s = the tokenizer files the build used, and ``tokenizer_pinned`` true); ``--cache-prompt
+``--tokenizer`` files' sha256s = the tokenizer files the build used, ``tokenizer_pinned`` true, and a build
+``provenance`` that is confirmatory: a merged checkpoint whose merge.json says so, or the pinned base snapshot);
+``--cache-prompt
 on``; ``--warmup >= 1``; the default context (``--ctx`` 4096; a prompt that does not fit is refused); ``--ngl 0``, or
 ``--ngl > 0`` with ``--tegrastats``. A failed pin or build-record check is refused unless ``--allow-unpinned``; every
 reason a run is not confirmatory is listed in ``confirmatory_reasons``.
@@ -105,7 +115,8 @@ Server settings: ``--threads`` (default the CPUs this process may use), ``--ngl`
 process group, killed on exit, SIGTERM or SIGINT, and on Linux with ``PR_SET_PDEATHSIG=SIGKILL`` so that even a
 SIGKILLed harness cannot orphan them (macOS has no equivalent). A measured child gets its payload on stdin and returns
 its JSON result on a dedicated pipe (``--result-fd``); its stdout (fd 1) is redirected to stderr. Recorded: the argv, the binary's sha256, ``--version``, ``/props``
-(``build_info``, ``total_slots``, ``default_generation_settings``), the GGUF sha256 and build record, host facts.
+(``build_info``, ``total_slots``, ``default_generation_settings``), the GGUF sha256 and the build record (path, sha256
+and the whole record, so ``ratios`` can follow the chain to the training run, ``CHAIN_RULE``), host facts.
 
 Guards (house style of ``train/classical.py`` / ``train/prompting.py``)
 ---------------------------------------------------------------------
@@ -171,6 +182,25 @@ TIER = 1
 # the tokenizer and chat-template files of an HF checkpoint (build_gguf.TOKENIZER_FILES is the same tuple)
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "special_tokens_map.json",
                    "added_tokens.json", "chat_template.jinja", "chat_template.json", "tokenizer.model")
+
+
+READINGS = ("first-token", "after-reasoning")  # the selected runs' config.reading (prompting / score_checkpoint)
+READING_FIRST, READING_AFTER = READINGS
+REASONING_CAP = 2048  # train/score_checkpoint.REASONING_CAP (test_latency checks they agree)
+THINK_END = "</think>"
+AFTER_REASONING_RULE = (
+    "D-19(ii) as train/score_checkpoint.AFTER_REASONING_RULE scores it, on llama-server: the messages rendered with "
+    "the chat template, enable_thinking=True and the generation prompt (token ids sent as the prompt); request 1 "
+    "/completion greedy (temperature 0) with n_predict = the reasoning cap, stop [\"</think>\"] with </think> a "
+    "preserved token (so it is rendered and matched) and return_tokens; a stop on the characters </think> written as "
+    "ordinary tokens is not the end of the reasoning (scoring stops on the </think> token id only), so generation "
+    "continues from the prompt + the generated ids with the rest of the cap until the </think> token, the cap or end "
+    "of turn; request 2, only when the reasoning ended with "
+    "</think>, /completion on the prompt + the generated ids + the chat template's separator ids with n_predict 1 and "
+    "n_probs 10 -- tier1_llm.letter_probs on its top 10, as the first-token rule. No </think> within the cap, or end "
+    "of turn first: no letter mass (the harness's low-mass rule scores 0.5), counted. Both requests take the run's "
+    "cache_prompt, so request 2 reuses the slot's cache of request 1 and prefills only the separator. The span "
+    "covers both requests of every call (and both calls of an undirected item)")
 
 
 class Refused(RuntimeError):
@@ -633,7 +663,7 @@ def child_main(kind: str, payload: dict) -> dict:
         if kind == "llm":
             tok = load_tokenizer(payload["tokenizer"])
             conn = ServerConn(payload["port"])
-            post = ServerPost(tok, conn, payload["cache_prompt"])
+            post = make_post(tok, conn, payload["cache_prompt"], payload["reading"], payload["reasoning_cap"])
             shots = [tuple(s) for s in payload["shots"]] if payload["shots"] else None
             be = llm_backend(post.post, payload["model_id"], shots)
             res["rows"], res["predictions"] = timed_loop(
@@ -829,6 +859,150 @@ class ServerPost:
                           "completion_tokens": resp.get("tokens_predicted")}}
 
 
+def reader_setup(tokenizer) -> tuple[int, list, str]:
+    """``train/score_checkpoint.reader_setup`` without its torch-side imports (test_latency checks they agree): the
+    ``</think>`` id, the separator ids and text the chat template renders between ``</think>`` and a final
+    assistant turn's content."""
+    import prompting as PR  # noqa: PLC0415
+    import prompts as P  # noqa: PLC0415
+    ids = list(tokenizer(THINK_END, add_special_tokens=False)["input_ids"])
+    if len(ids) != 1 or tokenizer.decode(ids, skip_special_tokens=False) != THINK_END:
+        raise Refused(f"{THINK_END!r} is not one token of this tokenizer ({ids}); the after-reasoning reading needs it")
+    sentinel = "LETTERSENTINEL"
+    text = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "u"}, {"role": "assistant", "content": sentinel, "reasoning_content": "r"}],
+        tokenize=False, add_generation_prompt=False, enable_thinking=True)
+    i = text.rfind(THINK_END)
+    j = text.find(sentinel, i + len(THINK_END)) if i >= 0 else -1
+    if j < 0:
+        raise Refused(f"the chat template does not render a final assistant turn with reasoning as {THINK_END!r} "
+                      "followed by its content; the after-reasoning position is undefined")
+    sep = text[i + len(THINK_END):j]
+    enc = (lambda t: list(tokenizer(t, add_special_tokens=False)["input_ids"]) if t else [])
+    sep_ids = enc(sep)
+    for letter in P.LETTERS[:PR.N_LETTERS]:
+        if enc(sep + letter) != sep_ids + enc(letter):
+            raise Refused(f"the separator {sep!r} after {THINK_END!r} merges with option letter {letter!r}")
+    return ids[0], sep_ids, sep
+
+
+class ReasoningServerPost(ServerPost):
+    """``ServerPost`` for an after-reasoning arm (``AFTER_REASONING_RULE``): the backend's thinking-off letter request
+    is answered after the model's own greedy reasoning, as the arm was scored. Two requests, not one: llama-server
+    cannot switch from generating to reading the next-token distribution after injected tokens (the separator) inside
+    one request; the second request reuses the first's slot cache (cache_prompt as the run's), so it prefills only
+    the separator."""
+
+    def __init__(self, tokenizer, conn, cache_prompt: bool, cap: int, n_probs: int = N_PROBS):
+        super().__init__(tokenizer, conn, cache_prompt, n_probs)
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+            raise Refused(f"--reasoning-cap must be an integer >= 1, got {cap!r}")
+        self.cap = cap
+        self.end_id, self.sep_ids, self.sep = reader_setup(tokenizer)
+
+    def prompt(self, messages) -> tuple[str, list[int]]:
+        text = self.tok.apply_chat_template(list(messages), tokenize=False, add_generation_prompt=True,
+                                            enable_thinking=True)
+        return text, list(self.tok(text, add_special_tokens=False)["input_ids"])
+
+    def generation_body(self, ids: list[int], n: int) -> dict:
+        return {"prompt": ids, "n_predict": n, "temperature": 0, "cache_prompt": self.cache, "stream": False,
+                "return_tokens": True, "stop": [THINK_END], "preserved_tokens": [THINK_END]}
+
+    def read_body(self, ids: list[int]) -> dict:
+        return {"prompt": ids, "n_predict": 1, "n_probs": self.n_probs, "temperature": 0, "cache_prompt": self.cache,
+                "stream": False}
+
+    def step(self, resp: dict, gen: list[int]) -> str:
+        """One generation response, its tokens already appended to ``gen``: ``"ended"`` (the ``</think>`` token
+        closed the reasoning), ``"done"`` (the cap or an end of turn: no letter), or ``"more"`` (the server stopped
+        on the characters ``</think>`` written as ordinary tokens: scoring stops on the ``</think>`` token id only,
+        so generation continues). Anything else is refused (its time would not be the scored decision's)."""
+        new = resp.get("tokens")
+        stop = resp.get("stop_type")
+        if self.end_id in gen:
+            if gen[-1] == self.end_id and gen.count(self.end_id) == 1 and stop == "word" \
+                    and resp.get("stopping_word") == THINK_END:
+                return "ended"
+        elif stop == "word" and resp.get("stopping_word") == THINK_END and new:
+            return "done" if len(gen) >= self.cap else "more"
+        elif (stop == "limit" and len(gen) == self.cap) or stop == "eos":
+            return "done"
+        raise Refused(f"llama-server's reasoning stopped as {stop!r} (word {resp.get('stopping_word')!r}) after "
+                      f"{len(gen)} tokens, {'with' if self.end_id in gen else 'without'} the </think> token: not a "
+                      f"reasoning ended at </think>, at the cap {self.cap} or at end of turn")
+
+    def generate(self, ids: list[int]) -> tuple[list[int], bool, list]:
+        """(the generated ids, whether the ``</think>`` token ended them, each request's timings): greedy reasoning
+        until the ``</think>`` token, the cap or end of turn, over as many requests as plain-text ``</think>`` stops
+        take (each continues from the prompt + what was generated; the slot cache makes that a short prefill)."""
+        gen, timings = [], []
+        while True:
+            prompt = ids + gen
+            g = self.conn.completion(self.generation_body(prompt, self.cap - len(gen)))
+            if g.get("tokens_evaluated") != len(prompt):
+                raise Refused(f"llama-server evaluated {g.get('tokens_evaluated')} prompt tokens, the HF tokenizer "
+                              f"rendered {len(prompt)}")
+            new = g.get("tokens")
+            if not isinstance(new, list) or not all(isinstance(t, int) for t in new):
+                raise Refused("llama-server returned no generated token ids (return_tokens ignored?)")
+            gen += new
+            timings.append({"timings": g.get("timings"), "stop_type": g.get("stop_type"), "n_tokens": len(new),
+                            "tokens_cached": g.get("tokens_cached")})
+            state = self.step(g, gen)
+            if state != "more":
+                return gen, state == "ended", timings
+
+    def post(self, path: str, body: dict) -> dict:
+        if path != "/v1/chat/completions" or body.get("max_tokens") != 1 or body.get("temperature") != 0:
+            raise Refused(f"server post: unexpected request {path} {sorted(body)}")
+        if body.get("top_logprobs") != self.n_probs:
+            raise Refused(f"server post: top_logprobs {body.get('top_logprobs')} != {self.n_probs}")
+        r0 = time.perf_counter_ns()
+        _, ids = self.prompt(body["messages"])
+        render_ns = time.perf_counter_ns() - r0
+        gen, ended, steps = self.generate(ids)
+        top, rd, first = [], None, {"token": "", "logprob": None}
+        if ended:
+            full = ids + gen + self.sep_ids
+            rd = self.conn.completion(self.read_body(full))
+            if rd.get("tokens_evaluated") != len(full):
+                raise Refused(f"llama-server evaluated {rd.get('tokens_evaluated')} tokens at the decision position, "
+                              f"expected {len(full)}")
+            cp = rd.get("completion_probabilities") or []
+            if not cp:
+                raise Refused("llama-server returned no completion_probabilities (n_probs ignored?)")
+            top = [{"token": t["token"], "logprob": float(t["logprob"])} for t in cp[0].get("top_logprobs") or []]
+            first = {"token": cp[0].get("token"), "logprob": cp[0].get("logprob")}
+        # "timings" is the first generation request's (the server_timings_secondary medians use it); the
+        # continuations after a plain-text </think> are in generation_requests, the decision read in timings_read
+        self.calls.append({"timings": steps[0]["timings"], "generation_requests": steps,
+                           "timings_read": rd.get("timings") if rd else None,
+                           "tokens_cached": steps[0]["tokens_cached"], "tokens_evaluated": len(ids),
+                           "reasoning_tokens": len(gen), "reasoning_ended": ended, "stop_type": steps[-1]["stop_type"],
+                           "client_render_ns": render_ns})
+        return {"choices": [{"message": {"role": "assistant", "content": (rd or {}).get("content", "")},
+                             "logprobs": {"content": [{**first, "top_logprobs": top}]}}],
+                "usage": {"prompt_tokens": len(ids), "completion_tokens": len(gen)}}
+
+
+def reasoning_counts(rows: list[dict], cap: int) -> dict:
+    """What the after-reasoning reading saw over the measured rows' calls."""
+    calls = [c for r in rows for c in r.get("server") or []]
+    return {"n_calls": len(calls), "n_calls_no_end": sum(not c["reasoning_ended"] for c in calls),
+            "n_calls_at_cap": sum(c["reasoning_tokens"] >= cap for c in calls),
+            "n_items_no_letter": sum(any(not c["reasoning_ended"] for c in r.get("server") or []) for r in rows),
+            "max_tokens": max((c["reasoning_tokens"] for c in calls), default=0), "cap": cap}
+
+
+def make_post(tok, conn, cache: bool, reading: str, cap: int):
+    if reading == READING_AFTER:
+        return ReasoningServerPost(tok, conn, cache, cap)
+    if reading != READING_FIRST:
+        raise Refused(f"--reading must be one of {READINGS}, got {reading!r}")
+    return ServerPost(tok, conn, cache)
+
+
 class ServerConn:
     """One kept-alive HTTP connection to the local llama-server; transport errors are ``Refused``."""
 
@@ -1012,6 +1186,12 @@ def llm_reasons(a, pinned: bool, problems: list[str], record: dict) -> list[str]
     reasons += problems
     if record.get("tokenizer_pinned") is not True:
         reasons.append("the build's tokenizer files are not a pinned Hub snapshot (tokenizer_pinned false)")
+    prov = record.get("provenance")
+    if not isinstance(prov, dict):
+        reasons.append("the build record has no checkpoint provenance (built before build_gguf.py recorded it)")
+    elif prov.get("confirmatory") is not True:
+        reasons.append(f"the build's checkpoint provenance ({prov.get('kind')!r}) is not confirmatory: "
+                       + ("; ".join(prov.get("not_confirmatory_because") or []) or "no reason recorded"))
     if a.cache_prompt != "on":
         reasons.append("--cache-prompt off")
     ctx = DEFAULT_CTX if a.ctx is None else a.ctx
@@ -1052,16 +1232,20 @@ def measure_llm(a, items: dict, warm: dict, tmp: Path | None) -> dict:
     tok = load_tokenizer(a.tokenizer)
     model_id = f"gguf:{Path(a.gguf).name}"
     technique = f"gguf-{'4shot' if a.shots == 4 else 'zeroshot'}"
-    probe = ServerPost(tok, None, cache)
+    reading, cap = a.reading, a.reasoning_cap
+    probe = make_post(tok, None, cache, reading, cap)
     probe_be = llm_backend(probe.post, model_id, shots)
     prompts = llm_prompts(probe_be, probe, warm["records"] + items["records"])
-    longest = check_ctx([len(ids) for _, ids in prompts], ctx)
+    extra = cap + len(probe.sep_ids) + 1 if reading == READING_AFTER else 0  # the reasoning and the decision fit too
+    longest = check_ctx([len(ids) + extra for _, ids in prompts], ctx) - extra
     threads = a.threads or nproc()
     pl = payload_for(items, warm, a.real_set_run, tokenizer=str(Path(a.tokenizer).resolve()), cache_prompt=cache,
-                     shots=[list(s) for s in shots] if shots else None, model_id=model_id, technique=technique)
+                     shots=[list(s) for s in shots] if shots else None, model_id=model_id, technique=technique,
+                     reading=reading, reasoning_cap=cap)
     _, base_mem = run_child("llm-baseline", pl)
     port = free_port()
-    argv = server_argv(a.llama_server, a.gguf, port, ctx, threads, a.ngl)
+    gguf_path = str(Path(a.gguf).resolve())  # the file hashed is the file served: no symlink retargeting in between
+    argv = server_argv(a.llama_server, gguf_path, port, ctx, threads, a.ngl)
     sampler = TegraSampler(a.tegrastats) if a.tegrastats else None
     srv = conn = None
     tegra = None
@@ -1076,6 +1260,8 @@ def measure_llm(a, items: dict, warm: dict, tmp: Path | None) -> dict:
         conn = None
         res, client_mem = run_child("llm", {**pl, "port": port})
         srv_mem = srv.stop()
+        if file_sha256(gguf_path) != gguf_sha:
+            raise Refused(f"{gguf_path} changed while it was served; the measured model is not the hashed GGUF")
     finally:
         if conn is not None:
             conn.close()
@@ -1097,10 +1283,15 @@ def measure_llm(a, items: dict, warm: dict, tmp: Path | None) -> dict:
     import transformers  # noqa: PLC0415
     return {"rows": res["rows"], "predictions": res["predictions"], "memory": memory, "model_id": model_id,
             "technique": technique, "seed": 0, "reasons": reasons,
-            "arm_config": {"gguf": str(Path(a.gguf).resolve()), "gguf_sha256": gguf_sha,
+            "arm_config": {"gguf": gguf_path, "gguf_sha256": gguf_sha, "reading": reading,
+                           "reasoning_cap": cap if reading == READING_AFTER else None,
+                           "after_reasoning_rule": AFTER_REASONING_RULE if reading == READING_AFTER else None,
+                           "separator": ({"text": probe.sep, "token_ids": probe.sep_ids, "think_end_id": probe.end_id}
+                                         if reading == READING_AFTER else None),
                            "build_record": {"path": str(Path(a.build_record).resolve()),
                                             "sha256": file_sha256(a.build_record), "problems": problems,
-                                            "tokenizer_pinned": record.get("tokenizer_pinned")},
+                                            "tokenizer_pinned": record.get("tokenizer_pinned"),
+                                            "record": record},
                            "tokenizer": str(Path(a.tokenizer).resolve()),
                            "tokenizer_files": tokenizer_files(a.tokenizer),
                            "chat_template": PR.template_record(tok, False), "shots": a.shots, "shot_ids": shot_ids,
@@ -1162,6 +1353,8 @@ def run(a) -> dict:
                 "median_predicted_ms": float(np.median([x["predicted_ms"] for x in t])) if t else None,
                 "median_client_render_ms": float(np.median([c["client_render_ns"] for r in timed
                                                             for c in r["server"]])) / 1e6}
+            if res["arm_config"]["reading"] == READING_AFTER:
+                summary["reasoning"] = reasoning_counts(timed, res["arm_config"]["reasoning_cap"])
         preds = None
         if not a.real_set_run:
             preds = res["predictions"]
@@ -1232,6 +1425,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tokenizer", help="llm: the local directory of the tokenizer files the build used")
     ap.add_argument("--llama-server", help="llm: the llama-server binary built at LLAMA_CPP.lock")
     ap.add_argument("--shots", type=int, choices=[0, 4], default=0)
+    ap.add_argument("--reading", choices=READINGS, default=READING_FIRST,
+                    help="llm: first-token (thinking off, one token), or after-reasoning (D-19(ii): thinking on, "
+                         "greedy reasoning until </think>, then the letter); must be the selected runs' reading")
+    ap.add_argument("--reasoning-cap", type=int, default=REASONING_CAP,
+                    help=f"llm --reading after-reasoning: most reasoning tokens (default {REASONING_CAP}, "
+                         "score_checkpoint's)")
     ap.add_argument("--shots-train", help="llm --shots 4: <split>/tier1/train.jsonl")
     ap.add_argument("--cache-prompt", choices=["on", "off"], default="on")
     ap.add_argument("--threads", type=int, default=None, help="default: the CPUs this process may use")
@@ -1334,7 +1533,7 @@ def _selection(analysis_manifest: str, inputs: str, best_llms: str | None) -> di
     try:
         spec = json.loads(Path(inputs).read_bytes())
         configs, gbt_config = spec["configs"], spec["gbt_config"]
-        tiers = {}
+        tiers, run_manifests = {}, {}
         for cid, c in configs.items():
             if cid not in sel:
                 raise Refused(f"ratios: --inputs configuration {cid!r} is not a selected configuration")
@@ -1344,6 +1543,7 @@ def _selection(analysis_manifest: str, inputs: str, best_llms: str | None) -> di
                         or str(json.loads(mb).get("tier")) != str(c["tier"]):
                     raise Refused(f"ratios: --inputs configuration {cid!r} seed {r['seed']}: its run {r['run_dir']} is "
                                   "not the selected run, or not of the configuration's tier")
+                run_manifests.setdefault(cid, {})[str(r["seed"])] = json.loads(mb)
             tiers[cid] = (int(c["tier"]), c["model_class"])
     except Refused:
         raise
@@ -1355,7 +1555,8 @@ def _selection(analysis_manifest: str, inputs: str, best_llms: str | None) -> di
         raise Refused(f"ratios: --inputs gbt_config {gbt_config!r} is not a tier-1 classical configuration")
     out = {"analysis_manifest": {"path": str(Path(analysis_manifest).resolve()), "sha256": msha},
            "inputs": {"path": str(Path(inputs).resolve()), "sha256": file_sha256(inputs)}, "selected": sel,
-           "tier1_llm": tier1_llm, "gbt_config": gbt_config, "arms": tier1_llm, "best_llms_file": None}
+           "tier1_llm": tier1_llm, "gbt_config": gbt_config, "arms": tier1_llm, "best_llms_file": None,
+           "run_manifests": run_manifests}
     if best_llms:
         try:
             data = Path(best_llms).read_bytes()
@@ -1387,6 +1588,21 @@ def _bind_gbt(sel: dict, summary: dict, where: str) -> tuple:
     return cid, sel["selected"][cid]["technique"]
 
 
+PROMPTING_TIER1 = ("prompting-zeroshot", "prompting-4shot")  # train/prompting.TECHNIQUE's text variants measured here
+TRAINED_TIER1 = ("sft", "distill-answer", "distill-reasoning", "dpo", "grpo")  # eval/analysis_run.TRAINED_TECHNIQUES
+ARM_RULE = ("a configuration is a trained arm when its technique is one of TRAINED_TIER1 and every selected run is a "
+            "scored checkpoint (config.lineage, train/score_checkpoint.py); a prompting arm when its technique is one "
+            "of PROMPTING_TIER1 and no selected run has a lineage; every selected run's manifest technique is the "
+            "configuration's; anything else (an unknown technique, a mix) is refused. Its reading is the selected "
+            "runs' config.reading (one value, first-token or after-reasoning), and an after-reasoning arm's cap is "
+            "their config.decoding.reasoning_cap")
+SEED_RULE = ("first-token arms: one result per machine, built from any selected seed (one forward pass of a fixed "
+             "shape: latency does not depend on the weights' values), the seed recorded; after-reasoning arms: one "
+             "result per selected seed and machine (the reasoning length depends on the weights), every selected seed "
+             "required, and the arm's ratio on a machine is the minimum over its seeds (the reading hardest for H1 "
+             "to hold)")
+
+
 def _bind_llm(sel: dict, cid: str, summary: dict, where: str) -> dict:
     """The configuration ``cid`` an LLM result is bound to: a tier-1 LLM configuration of the analysis run, its
     prompt variant the result's shots."""
@@ -1404,12 +1620,199 @@ def _bind_llm(sel: dict, cid: str, summary: dict, where: str) -> dict:
     return entry
 
 
+def _arm(sel: dict, cid: str) -> dict:
+    """{kind: trained|prompting, reading, cap, seeds} of configuration ``cid`` from its selected runs (``ARM_RULE``)."""
+    entry, runs = sel["selected"][cid], sel["run_manifests"].get(cid) or {}
+    tech = entry["technique"]
+    if not runs:
+        raise Refused(f"ratios: configuration {cid!r}: no selected run in --inputs; its arm cannot be classified")
+    techs = {str(m.get("technique")) for m in runs.values()}
+    if techs != {tech}:
+        raise Refused(f"ratios: configuration {cid!r}: its selected runs' techniques {sorted(techs)} are not the "
+                      f"configuration's {tech!r}")
+    lineage = [isinstance((m.get("config") or {}).get("lineage"), dict) for m in runs.values()]
+    if tech in TRAINED_TIER1 and all(lineage):
+        kind = "trained"
+    elif tech in PROMPTING_TIER1 and not any(lineage):
+        kind = "prompting"
+    else:
+        raise Refused(f"ratios: configuration {cid!r}: technique {tech!r} with {sum(lineage)} of {len(lineage)} "
+                      f"selected runs a scored checkpoint is neither a trained nor a prompting arm ({ARM_RULE})")
+    readings = {(m.get("config") or {}).get("reading") for m in runs.values()}
+    caps = {((m.get("config") or {}).get("decoding") or {}).get("reasoning_cap") for m in runs.values()}
+    if len(readings) != 1 or next(iter(readings)) not in READINGS:
+        raise Refused(f"ratios: configuration {cid!r}: its selected runs' readings {sorted(map(str, readings))} are "
+                      f"not one of {READINGS}")
+    reading = next(iter(readings))
+    cap = next(iter(caps)) if reading == READING_AFTER else None
+    if reading == READING_AFTER and (len(caps) != 1 or not isinstance(cap, int) or isinstance(cap, bool)):
+        raise Refused(f"ratios: configuration {cid!r}: its after-reasoning runs record reasoning caps {sorted(map(str, caps))}")
+    out = {"kind": kind, "reading": reading, "cap": cap, "seeds": sorted(int(k) for k in runs)}
+    if reading == READING_AFTER:  # what the measurement must reproduce: the decision position and the template
+        seps = {json.dumps((m.get("config") or {}).get("separator"), sort_keys=True) for m in runs.values()}
+        tpls = {((m.get("config") or {}).get("chat_template") or {}).get("chat_template_sha256") for m in runs.values()}
+        if len(seps) != 1 or len(tpls) != 1 or None in tpls or json.loads(next(iter(seps))) is None:
+            raise Refused(f"ratios: configuration {cid!r}: its after-reasoning runs do not record one separator and one "
+                          "chat template sha256 (config.separator, config.chat_template)")
+        out.update(separator=json.loads(next(iter(seps))), chat_template_sha256=next(iter(tpls)))
+    return out
+
+
+CHAIN_RULE = ("each LLM result's build record is embedded in its summary and reproduces the recorded build record "
+              "sha256 (canonical JSON, as build_gguf.py writes it); its Q8_0 output is the measured GGUF; its "
+              "build.json, the GGUF and merge.json are re-hashed from their recorded paths when those exist on this "
+              "machine (none is required: the result directories may be read elsewhere; the results file says which "
+              "were); for a trained configuration its provenance is a merged checkpoint whose merge.json (embedded, "
+              "reproducing its sha256) names the training run_id, training manifest sha256 and adapter sha256 of one "
+              "of the configuration's selected validation runs (config.lineage, train/score_checkpoint.py) and that "
+              "run's base, and whose files are the build's checkpoint files (checkpoint_sha256 without the tokenizer "
+              "files and merge.json); for a prompting configuration its provenance is the pinned base snapshot of the "
+              "configuration's base, the base of every selected run; the result's reading (and cap) are the "
+              "configuration's")
+
+
+def _canon_sha(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, indent=1, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _disk(path, want: str, what: str, where: str) -> bool:
+    """True when ``path`` exists here and hashes to ``want`` (refused when it exists and does not); False when it is
+    not on this machine."""
+    if not isinstance(path, str) or not Path(path).is_file():
+        return False
+    if file_sha256(path) != want:
+        raise Refused(f"ratios: {where}: {what} {path} on this machine does not hash to the recorded {str(want)[:12]}")
+    return True
+
+
+def _disk_record(disk: dict) -> dict:
+    return {"verified_from_disk": disk, "rehashed_from_disk": sorted(k for k, v in disk.items() if v),
+            "embedded_copies_only": sorted(k for k, v in disk.items() if not v)}
+
+
+def _bind_chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[dict, list]:
+    """(the chain record, reasons the result is not confirmatory re-derived from its embedded build record): GGUF ->
+    build record -> merge.json -> the selected validation run (``CHAIN_RULE``). Anything broken is ``Refused``."""
+    try:
+        return _chain(sel, cid, arm, summary, where)
+    except Refused:
+        raise
+    except (TypeError, AttributeError, KeyError, ValueError) as e:
+        raise Refused(f"ratios: {where}: malformed build record or provenance ({type(e).__name__}: {e})") from e
+
+
+def _chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[dict, list]:
+    import build_gguf as BG  # noqa: PLC0415  (same directory; standard library only)
+    ac = summary.get("arm_config") or {}
+    br = ac.get("build_record") or {}
+    rec = br.get("record")
+    if not isinstance(rec, dict) or not isinstance(br.get("sha256"), str) or _canon_sha(rec) != br["sha256"]:
+        raise Refused(f"ratios: {where}: the result carries no build record reproducing its build record sha256 "
+                      f"{str(br.get('sha256'))[:12]}; the GGUF cannot be traced to its checkpoint ({CHAIN_RULE})")
+    q8 = ((rec.get("outputs") or {}).get("q8_0") or {}).get("sha256")
+    if rec.get("quant_type") != "Q8_0" or q8 != ac.get("gguf_sha256"):
+        raise Refused(f"ratios: {where}: the measured GGUF {str(ac.get('gguf_sha256'))[:12]} is not the build record's "
+                      f"Q8_0 output {str(q8)[:12]}")
+    if ac.get("reading") != arm["reading"]:
+        raise Refused(f"ratios: {where}: measured with reading {ac.get('reading')!r}; configuration {cid!r} was scored "
+                      f"{arm['reading']!r} (latency.py --reading)")
+    if arm["reading"] == READING_AFTER and ac.get("reasoning_cap") != arm["cap"]:
+        raise Refused(f"ratios: {where}: reasoning cap {ac.get('reasoning_cap')!r}, the configuration's runs were "
+                      f"scored with {arm['cap']!r}")
+    if arm["reading"] == READING_AFTER:
+        if ac.get("separator") != arm["separator"]:
+            raise Refused(f"ratios: {where}: separator {ac.get('separator')!r} at the decision position, the "
+                          f"configuration's runs were scored with {arm['separator']!r}")
+        if (ac.get("chat_template") or {}).get("chat_template_sha256") != arm["chat_template_sha256"]:
+            raise Refused(f"ratios: {where}: chat template sha256 "
+                          f"{(ac.get('chat_template') or {}).get('chat_template_sha256')!r} is not the scored runs' "
+                          f"{arm['chat_template_sha256']!r}")
+    prov = rec.get("provenance")
+    if not isinstance(prov, dict):
+        raise Refused(f"ratios: {where}: the build record has no provenance object")
+    disk = {"build_record": _disk(br.get("path"), br["sha256"], "build.json", where),
+            "gguf": _disk(ac.get("gguf"), ac.get("gguf_sha256"), "the GGUF", where)}
+    why = []
+    if prov.get("confirmatory") is not True:
+        why.append(f"build provenance {prov.get('kind')!r} not confirmatory: "
+                   + ("; ".join(prov.get("not_confirmatory_because") or []) or "no reason recorded"))
+    if rec.get("tokenizer_pinned") is not True:
+        why.append(f"the build's tokenizer is not pinned ({rec.get('tokenizer_not_pinned_because')})")
+    if br.get("problems"):
+        why.append("the GGUF/tokenizer were not the build record's: " + "; ".join(map(str, br["problems"])))
+    if ac.get("pinned") is not True:
+        why.append("llama-server was not at LLAMA_CPP.lock's commit")
+    entry = sel["selected"][cid]
+    runs = sel["run_manifests"].get(cid) or {}
+    built = {n: h for n, h in (rec.get("checkpoint_sha256") or {}).items()
+             if n not in TOKENIZER_FILES and n != BG.MERGE_NAME}
+    if arm["kind"] == "trained":
+        merge = prov.get("merge")
+        if prov.get("kind") != "merged" or not isinstance(merge, dict):
+            raise Refused(f"ratios: {where}: configuration {cid!r} is a trained arm ({entry['technique']}) but its GGUF "
+                          f"was built from a {prov.get('kind')!r} checkpoint, not a merged one (merge.json)")
+        if _canon_sha(merge) != prov.get("merge_json_sha256"):
+            raise Refused(f"ratios: {where}: the build record's merge.json copy does not reproduce its "
+                          "merge_json_sha256")
+        if built != merge.get("files"):
+            raise Refused(f"ratios: {where}: the build's checkpoint files are not merge.json's files; the merge record "
+                          "is not the checkpoint that was converted")
+        disk["merge_json"] = _disk(str(Path(rec.get("checkpoint") or "") / BG.MERGE_NAME) if rec.get("checkpoint")
+                                   else None, prov["merge_json_sha256"], "merge.json", where)
+        if merge.get("confirmatory") is not True:
+            why.append("the merge is not confirmatory: " + ("; ".join(merge.get("not_confirmatory_because") or [])
+                                                             or "no reason recorded"))
+        if (merge.get("base") or {}).get("injected") is not False:
+            why.append(f"the merge's base was injected ({(merge.get('base') or {}).get('injected')!r}), not the pin")
+        if ((merge.get("base") or {}).get("files_check") or {}).get("pinned") is not True:
+            why.append("the merge's base snapshot was not checked against PINNED_SNAPSHOTS.json (base.files_check "
+                       f"{(merge.get('base') or {}).get('files_check')!r})")
+        t, b = merge.get("training") or {}, merge.get("base") or {}
+        mine = (t.get("run_id"), t.get("manifest_sha256"), t.get("adapter_sha256"))
+        base = f"{b.get('repo')}@{b.get('revision')}"
+        for seed, m in sorted(runs.items()):
+            lin = (m.get("config") or {}).get("lineage") or {}
+            if (lin.get("run_id"), lin.get("manifest_sha256"), lin.get("adapter_sha256")) == mine:
+                if base != entry.get("base"):
+                    raise Refused(f"ratios: {where}: the merge's base {base} is not configuration {cid!r}'s base "
+                                  f"{entry.get('base')}")
+                if f"{lin.get('student_checkpoint_id')}@{lin.get('student_checkpoint_revision')}" != base:
+                    raise Refused(f"ratios: {where}: the merge's base {base} is not its validation run's base "
+                                  f"{lin.get('student_checkpoint_id')}@{lin.get('student_checkpoint_revision')}")
+                return ({"kind": "merged", "seed": int(seed), "training_run_id": mine[0],
+                         "training_manifest_sha256": mine[1], "adapter_sha256": mine[2],
+                         "merge_json_sha256": prov["merge_json_sha256"], "base": base, **_disk_record(disk)}, why)
+        raise Refused(f"ratios: {where}: the GGUF's merged checkpoint (training run {mine[0]!r}, adapter "
+                      f"{str(mine[2])[:12]}) is not the checkpoint of any selected validation run of configuration "
+                      f"{cid!r}")
+    base = f"{prov.get('repo')}@{prov.get('revision')}"
+    if prov.get("kind") != "base":
+        raise Refused(f"ratios: {where}: configuration {cid!r} is a prompting arm ({entry['technique']}) but its GGUF "
+                      f"was built from a {prov.get('kind')!r} checkpoint, not the pinned base snapshot")
+    if base != entry.get("base"):
+        raise Refused(f"ratios: {where}: the GGUF's base snapshot {base} is not configuration {cid!r}'s base "
+                      f"{entry.get('base')}")
+    bad = sorted(s for s, m in runs.items()
+                 if f"{m.get('student_checkpoint_id')}@{m.get('student_checkpoint_revision')}" != base)
+    if bad:
+        raise Refused(f"ratios: {where}: configuration {cid!r}'s selected run(s) of seed {bad} are not on the GGUF's "
+                      f"base {base}")
+    pinned = BG.pinned_files(prov.get("repo"), prov.get("revision"))
+    if pinned is not None and BG.model_files(built) != BG.model_files(pinned):
+        raise Refused(f"ratios: {where}: the build's checkpoint files are not the pinned snapshot's "
+                      "(PINNED_SNAPSHOTS.json)")
+    return {"kind": "base", "base": base, **_disk_record(disk)}, why
+
+
 def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms: str | None = None) -> dict:
-    """``gbt`` = {machine: dir}, ``llms`` = {machine: {config_id: dir}} for both ``TASK22_MACHINES`` → the Task 2.2
-    file: per-arm ratios (LLM median / GBT median, same machine), ``ratios[machine]`` = their minimum."""
+    """``gbt`` = {machine: dir}, ``llms`` = {machine: {config_id: [dir, ...]}} for both ``TASK22_MACHINES`` → the
+    Task 2.2 file: per-arm ratios (LLM median / GBT median, same machine; an after-reasoning arm's is the minimum over
+    its seeds, ``SEED_RULE``), ``ratios[machine]`` = their minimum."""
     if set(gbt) != set(TASK22_MACHINES) or set(llms) != set(TASK22_MACHINES):
         raise Refused(f"ratios: give GBT and LLM results for exactly {list(TASK22_MACHINES)}, got GBT {sorted(gbt)}, "
                       f"LLM {sorted(llms)}")
+    llms = {m: {c: ([d] if isinstance(d, (str, os.PathLike)) else list(d)) for c, d in v.items()}
+            for m, v in llms.items()}
     arms = {m: sorted(llms[m]) for m in TASK22_MACHINES}
     if not arms["rpi4"] or arms["rpi4"] != arms["jetson_8gb"]:
         raise Refused(f"ratios: the same LLM configurations must be measured on both machines, got {arms}")
@@ -1417,6 +1820,7 @@ def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms
     if arms["rpi4"] != sel["arms"]:
         raise Refused(f"ratios: measured LLM arms {arms['rpi4']}, required {sel['arms']} (every tier-1 LLM arm of the "
                       "analysis run, H1 row \"for every X\"; or exactly --best-llm-list)")
+    kinds = {cid: _arm(sel, cid) for cid in arms["rpi4"]}
     by_arm, ratios, machines, why, items, gguf = {}, {}, {}, [], set(), {}
     gbt_cfg = set()
     for mach in TASK22_MACHINES:
@@ -1430,20 +1834,49 @@ def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms
             why.append(f"{mach} gbt: technique {tech_g!r} is not the confirmatory classical-temperature run")
         by_arm[mach] = {}
         for cid in arms[mach]:
-            ll = load_result(llms[mach][cid], f"{mach} llm {cid}")
-            _bind_llm(sel, cid, ll["summary"], f"{mach} llm {cid}")
-            sha = (ll["summary"].get("arm_config") or {}).get("gguf_sha256")
-            if gguf.setdefault(cid, sha) != sha or not sha:
-                raise Refused(f"ratios: configuration {cid!r}: the two machines measured different GGUFs "
-                              f"({gguf[cid]} vs {sha}); one build per configuration")
-            if _host(g["summary"]) != _host(ll["summary"]):
-                raise Refused(f"ratios: {mach}: the GBT and {cid} results come from different hosts "
-                              f"({_host(g['summary'])} vs {_host(ll['summary'])}); the ratio is taken on one machine")
-            by_arm[mach][cid] = ll["median_ms"] / g["median_ms"]
-            rows["llm"][cid] = {"dir": ll["dir"], "model_id": ll["summary"].get("model_id"), "gguf_sha256": sha,
-                                "build_record": (ll["summary"].get("arm_config") or {}).get("build_record"),
-                                "median_ms": ll["median_ms"], "ratio": by_arm[mach][cid], "sha256": ll["sha256"]}
-            results.append((f"llm {cid}", ll))
+            arm = kinds[cid]
+            dirs = llms[mach][cid]
+            if len(set(map(str, dirs))) != len(dirs):
+                raise Refused(f"ratios: {mach} llm {cid}: one result directory given twice")
+            if arm["reading"] == READING_FIRST and len(dirs) != 1:
+                raise Refused(f"ratios: {mach} llm {cid}: a first-token arm takes one result per machine, got "
+                              f"{len(dirs)} ({SEED_RULE})")
+            per_seed = {}
+            for d in dirs:
+                w = f"{mach} llm {cid}" + (f" ({Path(d).name})" if len(dirs) > 1 else "")
+                ll = load_result(d, w)
+                _bind_llm(sel, cid, ll["summary"], w)
+                chain, cwhy = _bind_chain(sel, cid, arm, ll["summary"], w)
+                why += [f"{w}: {r}" for r in cwhy]
+                seed = chain.get("seed")
+                if arm["reading"] == READING_AFTER and seed in per_seed:
+                    raise Refused(f"ratios: {w}: two results of seed {seed}; one per selected seed ({SEED_RULE})")
+                key = (cid, seed if arm["reading"] == READING_AFTER else None)
+                sha = (ll["summary"].get("arm_config") or {}).get("gguf_sha256")
+                if gguf.setdefault(key, sha) != sha or not sha:
+                    raise Refused(f"ratios: configuration {cid!r}: the two machines measured different GGUFs "
+                                  f"({gguf[key]} vs {sha}); one build per configuration (and seed)")
+                if _host(g["summary"]) != _host(ll["summary"]):
+                    raise Refused(f"ratios: {mach}: the GBT and {cid} results come from different hosts "
+                                  f"({_host(g['summary'])} vs {_host(ll['summary'])}); the ratio is taken on one machine")
+                per_seed[seed] = {"dir": ll["dir"], "model_id": ll["summary"].get("model_id"), "gguf_sha256": sha,
+                                  "build_record": {k: v for k, v in ((ll["summary"].get("arm_config") or {})
+                                                                     .get("build_record") or {}).items() if k != "record"},
+                                  "chain": chain, "median_ms": ll["median_ms"],
+                                  "ratio": ll["median_ms"] / g["median_ms"], "sha256": ll["sha256"]}
+                results.append((f"llm {cid}" + (f" seed {seed}" if arm["reading"] == READING_AFTER else ""), ll))
+            if arm["reading"] == READING_AFTER:
+                if sorted(per_seed) != arm["seeds"]:
+                    raise Refused(f"ratios: {mach} llm {cid}: an after-reasoning arm is measured at every selected seed "
+                                  f"{arm['seeds']}, got {sorted(per_seed, key=str)} ({SEED_RULE})")
+                by_arm[mach][cid] = min(r["ratio"] for r in per_seed.values())
+                rows["llm"][cid] = {"reading": arm["reading"], "ratio": by_arm[mach][cid],
+                                    "min_seed": min(per_seed, key=lambda s: (per_seed[s]["ratio"], s)),
+                                    "seeds": {str(s): r for s, r in sorted(per_seed.items())}}
+            else:
+                (r,) = per_seed.values()
+                by_arm[mach][cid] = r["ratio"]
+                rows["llm"][cid] = {"reading": arm["reading"], **r}
         bad = machine_problem(mach, g["summary"])
         if bad:
             raise Refused(f"ratios: {mach}: the results' own host record is not this machine ({bad}; "
@@ -1461,7 +1894,7 @@ def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms
         rows["min_arm"] = min(by_arm[mach], key=lambda c: (by_arm[mach][c], c))
         machines[mach] = rows
     if len(set(gguf.values())) != len(gguf):
-        raise Refused("ratios: two configurations name one GGUF; each configuration is its own build")
+        raise Refused("ratios: two configurations (or seeds) name one GGUF; each is its own build")
     if len(gbt_cfg) != 1:
         raise Refused(f"ratios: the GBT results measured different configurations {sorted(gbt_cfg)}")
     if machines["rpi4"]["host"] == machines["jetson_8gb"]["host"]:
@@ -1471,7 +1904,9 @@ def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms
                       "set (the real set) on both machines")
     return {"task": "2.2", "ratios": ratios, "ratios_by_arm": by_arm, "ratio_definition": TASK22_RATIO,
             "plan": TASK22_PLAN, "confirmatory": not why, "not_confirmatory_because": why,
-            "confirmatory_rule": TASK22_CONFIRMATORY, "machine_rule": TASK22_MACHINE_RULE,
+            "confirmatory_rule": TASK22_CONFIRMATORY, "machine_rule": TASK22_MACHINE_RULE, "chain_rule": CHAIN_RULE,
+            "arm_rule": ARM_RULE, "seed_rule": SEED_RULE,
+            "arms": {c: {k: v for k, v in kinds[c].items()} for c in sorted(kinds)},
             "analysis_manifest": sel["analysis_manifest"], "inputs": sel["inputs"],
             "best_llm_list": sel["best_llms_file"], "arms_complete": sel["arms"] == sel["tier1_llm"],
             "gbt_config": next(iter(gbt_cfg)), "items_sha256": next(iter(items)), "machines": machines,
@@ -1496,7 +1931,9 @@ def ratios_main(argv) -> int:
     ap.add_argument("--best-llm-list", help="JSON list of config ids: a subset of the analysis run's tier-1 LLM "
                                             "configurations (the analysis run itself needs every one)")
     ap.add_argument("--gbt", action="append", default=[], help="MACHINE=DIR, once per machine")
-    ap.add_argument("--llm", action="append", default=[], help="MACHINE=CONFIG_ID=DIR, per LLM arm and machine")
+    ap.add_argument("--llm", action="append", default=[],
+                    help="MACHINE=CONFIG_ID=DIR, per LLM arm and machine (an after-reasoning arm: once per selected "
+                         "seed)")
     ap.add_argument("--out", required=True, help="the results file (results/stage2/tier1_latency.json); must not exist")
     a = ap.parse_args(argv)
     try:
@@ -1508,9 +1945,9 @@ def ratios_main(argv) -> int:
             gbt[m] = d
         for v in a.llm:
             m, cid, d = _machine_arg(v, True)
-            if cid in llms[m]:
-                raise Refused(f"ratios: --llm {m}={cid} given twice")
-            llms[m][cid] = d
+            if d in llms[m].get(cid, []):
+                raise Refused(f"ratios: --llm {m}={cid}={d} given twice")
+            llms[m].setdefault(cid, []).append(d)
         rec = task22(gbt, llms, a.analysis_manifest, a.inputs, a.best_llm_list)
         try:
             fd = os.open(a.out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)

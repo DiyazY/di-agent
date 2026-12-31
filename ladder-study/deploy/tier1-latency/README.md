@@ -54,8 +54,54 @@ student's pinned Hub snapshot (`.../snapshots/<revision>` with the revision from
 `tokenizer_pinned: true`; any other source gives `tokenizer_pinned: false`, and a latency run on that build is not
 confirmatory. Pass the same snapshot directory as `latency.py --tokenizer`.
 
+**After-reasoning arms.** A tier-1 distill-reasoning arm is measured as it is scored (D-19(ii)): `latency.py llm
+--reading after-reasoning [--reasoning-cap 2048]` renders thinking on, asks llama-server to generate greedily until
+`</think>` (a preserved stop token; `return_tokens`), then reads the letter at the next position after the template's
+separator with a second request that reuses the slot cache. The reasoning ends on the `</think>` token id, as scoring
+(`GreedyPolicy`) ends it: when the model writes the characters `</think>` as ordinary tokens, the server's stop string
+fires but generation continues from what was generated, with the rest of the cap, until the token, the cap or end of
+turn. All requests are inside the timed span; a reasoning that hits the cap counts its full time and is counted in
+`summary.reasoning`. Each plain-text `</think>` costs one extra HTTP round trip and a short cached prefill that scoring
+does not pay (llama-server cannot stop on a token id); it is small and recorded per call in `generation_requests`, so a
+model that often writes the literal is not misread as slower decoding. A call's `timings` (and the
+`server_timings_secondary` medians) are its first generation request's; continuations are in `generation_requests`,
+the decision read in `timings_read`. `ratios` also requires the measurement's separator and chat template sha256 to be the scored
+runs' (`config.separator`, `config.chat_template`).
+
+**Provenance.** A trained arm is built from its merged checkpoint (`train/merge_adapter.py`, which writes
+`merge.json`); a prompting arm from the base student's pinned Hub snapshot itself. `build.json` records
+`provenance`: `kind: "merged"` (merge.json must be canonical JSON naming the training run_id, training manifest
+sha256, adapter sha256 and a STUDY.lock base pin, and every built file other than merge.json and the tokenizer files
+must hash exactly to its `files`, else refused; its sha256 and full record are carried, confirmatory only when it says
+so), `kind: "base"` (the checkpoint is a pinned snapshot whose files hash to `PINNED_SNAPSHOTS.json`'s entry for the
+pin; refused if they do not, `confirmatory: false` without an entry), or `kind: "unverified"` (anything else: built,
+but `confirmatory: false` with the reason). `tokenizer_pinned` also needs the tokenizer snapshot to be the
+checkpoint's base and its files to hash to the pinned entry. Every checkpoint file is re-hashed after conversion
+(a change is refused). A base snapshot is compared on the files a load reads (`build_gguf.model_files`, `DOC_WHY`): every
+pinned non-tokenizer, non-documentation file present with its pinned sha256 and no other such file present, so a
+cache filled by `from_pretrained` (no LICENSE or README.md) passes and an extra weight shard is refused;
+`merge_adapter.py` checks the merge's base the same way, and `ratios` lists a merge whose base was not checked as a
+reason. `PINNED_SNAPSHOTS.json` holds Qwen3-0.6B only (hashed from the local cache; its LFS blob names
+agree). **Qwen3-1.7B, 4B and 8B are not in it yet and fail closed:** their base builds, the tokenizer pin of every
+build of those sizes and their merges (`merge_adapter.py` checks the base snapshot against the same file) are not
+confirmatory until an entry is added, from the snapshot the scored runs loaded (check each blob name against its
+sha256 or git blob sha1) or the Hub's file listing at the pin, with the method recorded.
+
+**Before the Stage-2 merges:** `merge_adapter.MERGE_ATOL` (1e-4 absolute on logits) is calibrated on the tiny test
+models only; measure the fp32 merged-vs-adapter difference on a real student (0.6B) first. A too-tight bound refuses a
+merge; it cannot pass a wrong one.
+When `LLAMA_CPP.lock` carries `llama_quantize_sha256`, another llama-quantize binary is refused. A latency run lists a non-confirmatory or missing provenance
+among its `confirmatory_reasons`.
+
+```sh
+HF_HUB_OFFLINE=1 ladder-study/.venv-train/bin/python ladder-study/train/merge_adapter.py --run <training run dir> \
+    --out <merged dir> --require-confirmatory
+python ladder-study/deploy/tier1-latency/build_gguf.py --checkpoint <merged dir> ... \
+    --tokenizer-from <the base student's pinned snapshot>
+```
+
 `<dir>` then holds `model-f16.gguf`, `model-Q8_0.gguf`, `build.json` (lock, HEAD, `quant_type`, sha256 of every
-checkpoint file, `tokenizer_files`, `tokenizer_from`, `tokenizer_pinned`, both outputs, `llama-quantize`'s version
+checkpoint file, `tokenizer_files`, `tokenizer_from`, `tokenizer_pinned`, `provenance`, both outputs, `llama-quantize`'s version
 line, which must name the lock commit, the converter interpreter and its `pip freeze` sha256, both commands) and the
 two command logs. `--outtype f16` (tests only) stops before quantising; `latency.py` refuses it.
 
@@ -127,6 +173,30 @@ in `ratios` is descriptive only). Checks here:
   GBT other than `classical-temperature` is not confirmatory;
 - every LLM result is the llm arm of its configuration, of the configuration's prompt variant; one GGUF per
   configuration, the same on both machines, never shared; the same arms on both machines;
+- each LLM configuration's kind and reading come from its selected runs (`ARM_RULE`): trained when its technique is
+  one of `TRAINED_TIER1` and every selected run is a scored checkpoint (`config.lineage`), prompting when it is
+  `prompting-zeroshot`/`prompting-4shot` and none is; every run's technique is the configuration's; an unknown
+  technique or a mix is refused; the reading is the runs' one `config.reading`, and a result measured with another
+  `--reading` (or another `--reasoning-cap`) is refused;
+- seeds (`SEED_RULE`, lead decision 2026-12-31): a first-token arm takes one result per machine built from any selected
+  seed (one forward pass of a fixed shape: latency does not depend on the weights' values), the seed recorded; an
+  after-reasoning arm (D-19(ii)) takes one result per selected seed and machine (`--llm MACHINE=CONFIG=DIR` once per
+  seed), every seed required, and its ratio is the minimum over seeds (the reading hardest for H1 to hold);
+- the provenance chain of every LLM result (`CHAIN_RULE`): its summary embeds the build record (`latency.py llm`
+  records it under `arm_config.build_record.record`), which must reproduce the recorded build-record sha256 and whose
+  Q8_0 output is the measured GGUF; a trained configuration's build must be `kind: "merged"`, its merge.json copy
+  reproducing `merge_json_sha256`, and its training run_id, training manifest sha256 and adapter sha256 equal to
+  `config.lineage` of one of the configuration's selected validation runs (`score_checkpoint.py`), with that run's
+  and the configuration's base; a prompting configuration's build must be `kind: "base"` with the configuration's
+  base, which every selected run has (with `PINNED_SNAPSHOTS.json`'s files when it has the pin). The build's
+  checkpoint files must be merge.json's files. build.json, the GGUF and merge.json are re-hashed from their recorded
+  paths when those exist on the machine running `ratios` (none is required; each chain lists `rehashed_from_disk` and
+  `embedded_copies_only`: when the edge directories are not mounted, the chain rests on the embedded copies, which are
+  cross-checked against each other and the analysis run's selected runs).
+  Anything else is refused; the file records each chain (and the seed matched);
+- `confirmatory` is re-derived from the embedded build, not taken from the result's flag alone: a non-confirmatory
+  provenance or merge, an injected merge base, an unpinned tokenizer, build-record problems or an unpinned server each
+  add a reason;
 - machine identity from the results' own host record (`TASK22_MACHINE_RULE`): rpi4 = aarch64 with a device-tree (or
   CPU) model "Raspberry Pi 4..."; jetson_8gb = aarch64, device-tree model containing "Jetson", 6-9 GiB memory (an x86
   host or swapped machines are refused); GBT and LLMs of one machine share a host, the two machines do not;
@@ -135,8 +205,8 @@ in `ratios` is descriptive only). Checks here:
 `confirmatory` is true only when every result is confirmatory under the rules above, each is a `--real-set-run`
 (Task 2.2: "over the real set"), and GBT is `classical-temperature`. Every input's sha256 is recorded; an existing
 `--out` is never overwritten. `host_facts` records `/proc/device-tree/model` for the machine check (results measured
-before it lack the field and must be re-measured). The GGUF build record does not yet name its source checkpoint, so
-the GGUF-to-configuration binding is by configuration id, prompt variant and one digest per configuration.
+before it lack the field and must be re-measured). Results measured before the build record was embedded (or built
+before `provenance` was recorded) are refused by the chain check and must be rebuilt/re-measured.
 
 ## Tests
 

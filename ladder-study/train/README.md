@@ -470,6 +470,37 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python train/score_checkpoint.py --run <tier-2 
   predicates); training data that no longer hash to the training manifest or share a scenario with val; an existing
   run directory or index.
 
+## Merging a trained adapter for the GGUF build (P-03b)
+
+`merge_adapter.py` (`.venv-train`) merges one finished torch training run's adapter into its pinned base and writes
+the merged checkpoint plus `merge.json`, which `deploy/tier1-latency/build_gguf.py` and `latency.py ratios` follow
+back to the training run (Task 2.2 builds "the best tier-1 LLM at each size (GGUF Q8_0)"). The module docstring is
+the specification.
+
+```bash
+cd ladder-study
+HF_HUB_OFFLINE=1 .venv-train/bin/python train/merge_adapter.py --run <training run dir> --out <merged dir> \
+    [--require-confirmatory]
+HF_HUB_OFFLINE=1 .venv-train/bin/python -m unittest discover -s train -p 'test_merge_adapter.py' -v
+```
+
+- The run is verified by `score_checkpoint.verify_training_run` (whatever scoring refuses, merging refuses).
+- Pinned base at its revision in float32 on the CPU; the adapter is copied, the copy must hash to the training record,
+  and peft loads the copy non-trainable (what is merged is what was hashed); `merge_and_unload`
+  in float32; saved as safetensors in **bfloat16** (the Qwen3 students' published dtype, so the merged checkpoint
+  goes through `convert_hf_to_gguf.py --outtype f16` and `Q8_0` exactly as a base build; float16 would add an overflow
+  range the base arms do not have). No tokenizer is written: build with `--tokenizer-from` the base's pinned snapshot.
+- Before loading, the base snapshot's loaded files (not tokenizer, not LICENSE/README) are checked against
+  `deploy/tier1-latency/PINNED_SNAPSHOTS.json` (missing, other sha256 or an unpinned extra file refuses; a size with
+  no entry is recorded unpinned and the merge is not confirmatory).
+- Checks (each refuses): merged float32 logits vs adapter-on-base on 4 synthetic token sequences within 1e-4
+  absolute; the saved checkpoint reloaded equals the merged model cast to bfloat16 tensor by tensor; the adapter
+  re-hashed after merging. The bfloat16 cast's logit deviation is recorded, not checked.
+- `merge.json` (canonical JSON): training run_id, run_dir, manifest sha256, adapter sha256 (before and after), base
+  repo/revision and whether it was injected, dtypes, sha256 of every merged file, the check, torch/transformers/peft
+  versions, git commit/dirty, and `confirmatory` (`score_checkpoint.confirmatory_status` plus an injected base or a
+  dirty tree here).
+
 ## Device (torch path; T-03 follow-up)
 
 The config key `device` picks where `loop.run` (SFT, distillation, DPO, GRPO) and `sample.py` put the model:
