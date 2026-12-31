@@ -518,8 +518,10 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python -m unittest discover -s train -p 'test_m
   | honest, r=64, s = 0.02 / 0.2 | 4.4e-4 / 6.2e-3 (lead's run: 1.1e-3 at s=0.02) | passes, at most 0.31 of the bound |
   | layer 14 `mlp.down_proj` left out, r=16 | 0.43 at s=0.02 (lead's run: 3.3e-2 / 0.55 / 18.3 at s = 0.002 / 0.02 / 0.2) | refused, about 1e6x the bound |
   | layer 14 `mlp.down_proj` at 2x scale, r=16, s=0.02 | 0.43 | refused, about 1e6x the bound |
+  | layer 14 `mlp.down_proj` rounded through float16 (a reduced-precision merge), r=16, s=0.02 | 1.1e-3 (passes the logits check) | refused, 5.6e3x the bound |
+  | its update added after rounding through float16, r=16, s = 0.002 / 0.02 | 1.6e-4 / 1.9e-4 (as small as honest noise) | refused, 380x / 431x the bound |
 
-  The old 1e-4 logits tolerance refused every honest merge. 1e-2 passes the largest honest value with a 1.6x margin
+  Only the weight check sees the reduced-precision cases. The old 1e-4 logits tolerance refused every honest merge. 1e-2 passes the largest honest value with a 1.6x margin
   and sits 3.3x below the smallest wrong one.
 - `merge.json` (canonical JSON): training run_id, run_dir, manifest sha256, adapter sha256 (before and after), base
   repo/revision and whether it was injected, dtypes, sha256 of every merged file, the check, torch/transformers/peft

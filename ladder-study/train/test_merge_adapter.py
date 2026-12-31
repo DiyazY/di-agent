@@ -8,7 +8,7 @@ then merged with the same random base re-created and injected (no download).
 ``RealModelMerge`` runs the weight and logits checks on the real Qwen3-0.6B at its STUDY.lock pin from the local Hub
 cache (never downloaded): honest merges at r=16 and r=64 pass, a module left out of the fold and a module folded at
 twice its scale are refused. It is skipped without the train stack or the cached snapshot, or with
-``MERGE_SKIP_REAL_MODEL=1`` (it loads the 0.6B six times, about 15 s on an M-series CPU).
+``MERGE_SKIP_REAL_MODEL=1`` (it loads the 0.6B eight times, about 20 s on an M-series CPU).
 """
 
 from __future__ import annotations
@@ -38,7 +38,9 @@ import prompting as PR  # noqa: E402
 def tampered_merge(how, module=None, ids=None):
     """Patch ``LoraModel.merge_and_unload`` (what ``PeftModel.merge_and_unload`` delegates to) to merge for real, then break the result: ``left_out`` restores one
     LoRA module's base weight (that module not folded in), ``double_scale`` folds its update in a second time (a
-    2x scale), ``non_target`` moves ``model.norm.weight`` by one float32 ulp. ``module`` defaults to the module with
+    2x scale), ``float16`` rounds its merged weight through float16 (a merge done in reduced precision),
+    ``float16_update`` adds the update rounded through float16 (on the real 0.6B about 400x the bound and 1.5e-4 in
+    the logits, as small as honest float32 noise: only a tight weight bound sees it), ``non_target`` moves ``model.norm.weight`` by one float32 ulp. ``module`` defaults to the module with
     the largest update. Yields a dict that receives the module, and, with ``ids``, the adapter-on-base and broken
     merged logits."""
     import torch
@@ -58,6 +60,11 @@ def tampered_merge(how, module=None, ids=None):
                 merged.get_submodule(name).weight.copy_(base_w)
             elif how == "double_scale":
                 merged.get_submodule(name).weight.add_(deltas[name])
+            elif how == "float16":
+                w = merged.get_submodule(name).weight
+                w.copy_(w.half().float())
+            elif how == "float16_update":
+                merged.get_submodule(name).weight.copy_(base_w + deltas[name].half().float())
             elif how == "non_target":
                 w = merged.get_submodule("model.norm").weight
                 w.copy_(torch.nextafter(w, w + 1))
@@ -173,6 +180,14 @@ class TestMerge(Tier1Fixture):
         msg, module = self.merge_refusal("double_scale")
         self.assertIn(f"weight check: {module}.weight deviates", msg)
         self.assertIn("x the float32 rounding bound", msg)
+
+    def test_weight_check_refuses_a_reduced_precision_merge(self):
+        msg, module = self.merge_refusal("float16")
+        self.assertIn(f"weight check: {module}.weight deviates", msg)
+
+    def test_weight_check_refuses_an_update_added_in_float16(self):
+        msg, module = self.merge_refusal("float16_update")
+        self.assertIn(f"weight check: {module}.weight deviates", msg)
 
     def test_weight_check_refuses_a_changed_non_target(self):
         msg, _ = self.merge_refusal("non_target")
@@ -507,9 +522,16 @@ class RealModelMerge(unittest.TestCase):
             MA.logits_check(seen["got"], seen["ref"])
 
     def test_wrong_scale_is_refused(self):
+        self.assert_weight_refusal("double_scale")
+
+    def test_reduced_precision_merge_is_refused(self):  # the logits check passes both (1.1e-3 and 1.9e-4 measured)
+        self.assert_weight_refusal("float16")
+        self.assert_weight_refusal("float16_update")
+
+    def assert_weight_refusal(self, how):
         base = self.base()
         ids = MA.synthetic_ids(base.config.vocab_size)
-        with tampered_merge("double_scale", self.LAYER14), self.assertRaises(PR.Refused) as cm:
+        with tampered_merge(how, self.LAYER14), self.assertRaises(PR.Refused) as cm:
             MA.merge_and_check(base, self.adapters[16], ids)
         self.assertIn(f"weight check: {self.LAYER14}.weight deviates", str(cm.exception))
 

@@ -34,8 +34,7 @@ LoRA (no rsLoRA, DoRA, rank/alpha patterns, fan_in_fan_out, LoRA bias or modules
 set of modules in the adapter file (none missing, none extra). After ``merge_and_unload()`` every targeted weight is
 recomputed in float64, ``e = W + s*(B@A)``, and the merged float32 weight must satisfy, entry by entry,
 ``|merged - e| <= 1.01 * u * (|e| + (r+1) * s * (|B|@|A|)) + 2**-149`` with ``u = 2**-24``
-(``WEIGHT_BOUND_WHY``); every
-other tensor must be bit-identical to the base and the state-dict keys unchanged. ``merge.json`` records the modules
+(``WEIGHT_BOUND_WHY``); every other tensor must be bit-identical to the base and the state-dict keys unchanged. ``merge.json`` records the modules
 checked, the worst deviation (absolute, in float32 ulps of ``|W| + s*(|B|@|A|)``, and as a fraction of the bound)
 and the largest update ``|s*(B@A)|`` (the check is not vacuous when the update is many bounds wide).
 
