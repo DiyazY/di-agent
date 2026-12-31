@@ -1271,6 +1271,13 @@ class BuildGuards(Tmp):
         self.assertFalse(p["confirmatory"])
         self.assertEqual(p["not_confirmatory_because"], ["the merge is not confirmatory: the base model was injected"])
 
+    def pins_without(self, repo):
+        """A copy of PINNED_SNAPSHOTS.json without ``repo``'s entry (the fail-closed path of a size with no entry)."""
+        data = json.loads(BG.PINNED_SNAPSHOTS.read_text(encoding="utf-8"))
+        out = self.root / f"pins-without-{repo.replace('/', '--')}.json"
+        out.write_text(json.dumps({k: v for k, v in data.items() if not k.startswith(repo + "@")}), encoding="utf-8")
+        return out
+
     def fake_snapshot(self, repo=QWEN_REPO, rev=QWEN_REV, weights=b"arbitrary weights"):
         snap = self.root / ("models--" + repo.replace("/", "--")) / "snapshots" / rev
         snap.mkdir(parents=True)
@@ -1286,10 +1293,12 @@ class BuildGuards(Tmp):
             BG.provenance(snap, BG.checkpoint_hashes(snap), pins)
         rev17 = next(r for r, repos in pins.items() if "Qwen/Qwen3-1.7B" in repos)
         snap17 = self.fake_snapshot("Qwen/Qwen3-1.7B", rev17)
-        if BG.pinned_files("Qwen/Qwen3-1.7B", rev17) is None:  # no entry: bound by its path only
+        with self.assertRaisesRegex(BG.Refused, "Qwen/Qwen3-1.7B@.* do not hash to PINNED_SNAPSHOTS.json's"):
+            BG.provenance(snap17, BG.checkpoint_hashes(snap17), pins)  # pinned since P-03c
+        with mock.patch.object(BG, "PINNED_SNAPSHOTS", self.pins_without("Qwen/Qwen3-1.7B")):  # no entry: path only
             p = BG.provenance(snap17, BG.checkpoint_hashes(snap17), pins)
-            self.assertEqual((p["kind"], p["confirmatory"]), ("base", False))
-            self.assertIn("has no file hashes for Qwen/Qwen3-1.7B", p["not_confirmatory_because"][0])
+        self.assertEqual((p["kind"], p["confirmatory"]), ("base", False))
+        self.assertIn("has no file hashes for Qwen/Qwen3-1.7B", p["not_confirmatory_because"][0])
         d = self.ckpt()
         p = BG.provenance(d, BG.checkpoint_hashes(d), pins)
         self.assertEqual((p["kind"], p["confirmatory"], p["not_confirmatory_because"]),
@@ -1352,10 +1361,14 @@ class BuildGuards(Tmp):
         self.assertEqual(BG.tokenizer_pin(snap, good, (QWEN_REPO, QWEN_REV), pins), (True, None))
         self.assertEqual(BG.tokenizer_pin(snap, good, None, pins), (True, None))
         rev17 = next(r for r, repos in pins.items() if "Qwen/Qwen3-1.7B" in repos)
-        if BG.pinned_files("Qwen/Qwen3-1.7B", rev17) is None:
-            ok, why = BG.tokenizer_pin(Path("/c/models--Qwen--Qwen3-1.7B/snapshots") / rev17, good, None, pins)
-            self.assertFalse(ok)
-            self.assertIn("has no file hashes", why)
+        snap17 = Path("/c/models--Qwen--Qwen3-1.7B/snapshots") / rev17
+        ok, why = BG.tokenizer_pin(snap17, tok, None, pins)  # pinned since P-03c: wrong hashes refuse
+        self.assertFalse(ok)
+        self.assertIn("do not hash to the pinned snapshot's files", why)
+        with mock.patch.object(BG, "PINNED_SNAPSHOTS", self.pins_without("Qwen/Qwen3-1.7B")):
+            ok, why = BG.tokenizer_pin(snap17, good, None, pins)
+        self.assertFalse(ok)
+        self.assertIn("has no file hashes", why)
 
     def mocked_build(self, ck, swap=None, lock_extra=None, tokenizer_from=None):
         """build() with the checkout, interpreter and both commands mocked: the 'converter' copies
@@ -2435,6 +2448,32 @@ class Task22Ratios(Tmp):
     def test_machines_exactly_two(self):
         g, ll = self.inputs()
         self.refused("give GBT and LLM results for exactly", ({"rpi4": g["rpi4"]}, ll))
+
+class PinnedSnapshotsFile(unittest.TestCase):
+    """PINNED_SNAPSHOTS.json covers exactly STUDY.lock's student pins, each with a complete set of model files."""
+
+    def test_every_student_pin_has_an_entry_and_no_other_entry_exists(self):
+        pins = {f"{repo}@{rev}" for rev, repos in BG.student_revisions().items() for repo in repos}
+        data = json.loads(BG.PINNED_SNAPSHOTS.read_text(encoding="utf-8"))
+        self.assertEqual(set(data) - {"_comment"}, pins)
+        for pin in sorted(pins):
+            repo, rev = pin.split("@")
+            files = BG.pinned_files(repo, rev)
+            self.assertIsNotNone(files, pin)
+            for name, sha in files.items():
+                self.assertRegex(sha, r"^[0-9a-f]{64}$", f"{pin} {name}")
+            model = BG.model_files(files)
+            self.assertIn("config.json", model, pin)
+            shards = sorted(n for n in model if n.endswith(".safetensors"))
+            if shards != ["model.safetensors"]:
+                self.assertIn("model.safetensors.index.json", model, pin)
+                total = {n.rsplit("-of-", 1)[1].split(".")[0] for n in shards}
+                self.assertEqual(len(total), 1, f"{pin}: shards of different counts {shards}")
+                n = int(total.pop())
+                self.assertEqual(shards, [f"model-{i:05d}-of-{n:05d}.safetensors" for i in range(1, n + 1)], pin)
+            for tok in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
+                self.assertIn(tok, files, f"{pin}: tokenizer_pinned needs {tok}")
+
 
 if __name__ == "__main__":
     unittest.main()
