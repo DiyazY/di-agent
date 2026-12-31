@@ -731,6 +731,128 @@ class ServerPostUnit(Tmp):
         self.assertEqual(pc, H._prob(pred, bool(self.recs[0]["undirected"])))
 
 
+class ReasoningConn:
+    """A fake llama-server for the after-reasoning reading: request 1 (``return_tokens``) answers ``gen`` with
+    ``stop`` (and ``word``), request 2 the canned top 10; each request sleeps ``delay`` seconds."""
+
+    def __init__(self, gen, stop="word", word="</think>", delay=0.0, read_evaluated=None):
+        self.gen, self.stop, self.word, self.delay, self.read_evaluated = gen, stop, word, delay, read_evaluated
+        self.bodies = []
+
+    def completion(self, body):
+        self.bodies.append(body)
+        time.sleep(self.delay)
+        if body.get("return_tokens"):
+            gen = self.gen(body) if callable(self.gen) else list(self.gen)
+            return {"tokens": gen, "stop_type": self.stop, "stopping_word": self.word if self.stop == "word" else "",
+                    "tokens_evaluated": len(body["prompt"]), "tokens_predicted": len(gen or []), "tokens_cached": 0,
+                    "content": "reasoning", "timings": {"prompt_ms": 2.0, "predicted_ms": 3.0}}
+        r = copy.deepcopy(CANNED)
+        r["tokens_evaluated"] = self.read_evaluated if self.read_evaluated is not None else len(body["prompt"])
+        return r
+
+
+@unittest.skipUnless(TRAIN_STACK, tiny_lm.SKIP_REASON)
+class ReasoningPostUnit(Tmp):
+    """``ReasoningServerPost``: the after-reasoning reading (D-19(ii)) against a fake server."""
+
+    def setUp(self):
+        super().setUp()
+        import prompts as P
+        import tier1_llm as T1
+        self.P, self.T1 = P, T1
+        self.recs = rendered_records(4, ["toy-a"], seed=3)
+        self.tok = tiny_lm.tokenizer_for([r["rendering"] for r in self.recs] + [P.LOGPROBS_SYSTEM] +
+                                         [P.letter_prompt("x", P.ACTION_QUESTION, P.ACTION_OPTIONS)])
+
+    def rpost(self, conn, cap=8, cache=True):
+        return LT.ReasoningServerPost(self.tok, conn, cache, cap)
+
+    def think_end(self):
+        return self.tok.convert_tokens_to_ids("</think>")
+
+    def ask(self, sp):
+        be = LT.llm_backend(sp.post, "gguf:x", None)
+        return be.ask(self.recs[0]["rendering"], self.P.ACTION_QUESTION, self.P.ACTION_OPTIONS)
+
+    def test_ended_reasoning_reads_the_letter_after_the_separator(self):
+        e = self.think_end()
+        conn = ReasoningConn([20, 21, e])
+        sp = self.rpost(conn)
+        a = self.ask(sp)
+        gen_body, read_body = conn.bodies
+        msgs = LT.llm_backend(None, "m", None)._messages(
+            self.P.letter_prompt(self.recs[0]["rendering"], self.P.ACTION_QUESTION, self.P.ACTION_OPTIONS))
+        text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+        ids = list(self.tok(text, add_special_tokens=False)["input_ids"])
+        self.assertEqual(gen_body["prompt"], ids)  # thinking on, generation prompt, ids sent as the prompt
+        self.assertEqual({k: gen_body[k] for k in ("n_predict", "temperature", "stop", "preserved_tokens",
+                                                    "return_tokens", "cache_prompt")},
+                         {"n_predict": 8, "temperature": 0, "stop": ["</think>"], "preserved_tokens": ["</think>"],
+                          "return_tokens": True, "cache_prompt": True})
+        self.assertEqual(read_body["prompt"], ids + [20, 21, e] + sp.sep_ids)
+        self.assertEqual({k: read_body[k] for k in ("n_predict", "n_probs", "temperature", "cache_prompt")},
+                         {"n_predict": 1, "n_probs": 10, "temperature": 0, "cache_prompt": True})
+        top = [{"token": t["token"], "logprob": t["logprob"]} for t in CANNED["completion_probabilities"][0]["top_logprobs"]]
+        raw, mass = self.T1.letter_probs(top, 3)
+        self.assertAlmostEqual(a["mass"], mass, places=15)
+        self.assertEqual(a["completion_tokens"], 3)
+        self.assertEqual(sp.calls[0]["reasoning_tokens"], 3)
+        self.assertTrue(sp.calls[0]["reasoning_ended"])
+
+    def test_reader_setup_matches_score_checkpoint(self):
+        import score_checkpoint as SC
+        self.assertEqual(LT.reader_setup(self.tok), SC.reader_setup(self.tok))
+        self.assertEqual(LT.REASONING_CAP, SC.REASONING_CAP)
+        self.assertEqual(LT.THINK_END, SC.THINK_END)
+
+    def test_cap_or_end_of_turn_gives_no_letter_mass_and_no_read(self):
+        for gen, stop in (([20] * 8, "limit"), ([20, 21], "eos")):
+            conn = ReasoningConn(gen, stop=stop)
+            sp = self.rpost(conn)
+            a = self.ask(sp)
+            self.assertEqual(len(conn.bodies), 1)  # no decision request
+            self.assertEqual(a["mass"], 0.0)
+            self.assertFalse(sp.calls[0]["reasoning_ended"])
+            rows = [{"server": sp.calls}]
+            self.assertEqual(LT.reasoning_counts(rows, 8)["n_calls_no_end"], 1)
+        self.assertEqual(LT.reasoning_counts([{"server": [{"reasoning_ended": False, "reasoning_tokens": 8}]}],
+                                             8)["n_calls_at_cap"], 1)
+
+    def test_inconsistent_generation_refused(self):
+        e = self.think_end()
+        cases = [(lambda b: [20, e, 21], "word"),  # </think> not last
+                 (lambda b: [20, 21], "word"),  # stopped on the word without the token
+                 (lambda b: [20] * 3, "limit"),  # "limit" before the cap
+                 (lambda b: [20, e], "eos"),  # </think> generated but not stopped on
+                 ]
+        for gen, stop in cases:
+            with self.assertRaisesRegex(LT.Refused, "not a reasoning ended at </think>"):
+                self.ask(self.rpost(ReasoningConn(gen, stop=stop)))
+        with self.assertRaisesRegex(LT.Refused, "no generated token ids"):
+            self.ask(self.rpost(ReasoningConn(lambda b: None)))
+        with self.assertRaisesRegex(LT.Refused, "at the decision position"):
+            self.ask(self.rpost(ReasoningConn([e], read_evaluated=1)))
+
+    def test_cap_validated(self):
+        with self.assertRaisesRegex(LT.Refused, "--reasoning-cap must be an integer >= 1"):
+            LT.ReasoningServerPost(self.tok, None, True, 0)
+        with self.assertRaisesRegex(LT.Refused, "--reading must be one of"):
+            LT.make_post(self.tok, None, True, "sampled", 8)
+
+    def test_the_span_covers_reasoning_and_decision(self):
+        e = self.think_end()
+        conn = ReasoningConn([20, e], delay=0.05)
+        sp = self.rpost(conn)
+        be = LT.llm_backend(sp.post, "gguf:x", None)
+        rec = dict(self.recs[0], undirected=True, label_reverse="spurious")
+        rows, _ = LT.timed_loop(lambda r: LT.llm_decide(be, r, "gguf:x", "gguf-zeroshot"), [], [rec], False,
+                                calls=sp.calls)
+        self.assertEqual(len(conn.bodies), 4)  # two calls (action, orientation), each reasoning + decision
+        self.assertGreaterEqual(rows[0]["latency_ns"], 4 * 0.05e9)
+        self.assertEqual(rows[0]["n_calls"], 2)
+
+
 class ClassicalDecideUnit(unittest.TestCase):
     def test_classical_decide_returns_p_causal(self):
         class M_:
@@ -1009,17 +1131,121 @@ class BuildGuards(Tmp):
         self.assertFalse(p["confirmatory"])
         self.assertEqual(p["not_confirmatory_because"], ["the merge is not confirmatory: the base model was injected"])
 
-    def test_provenance_base_and_unverified(self):
-        pins = BG.student_revisions()
-        snap = self.root / "models--Qwen--Qwen3-0.6B" / "snapshots" / QWEN_REV
+    def fake_snapshot(self, repo=QWEN_REPO, rev=QWEN_REV, weights=b"arbitrary weights"):
+        snap = self.root / ("models--" + repo.replace("/", "--")) / "snapshots" / rev
         snap.mkdir(parents=True)
         (snap / "config.json").write_text("{}")
-        p = BG.provenance(snap, BG.checkpoint_hashes(snap), pins)
-        self.assertEqual((p["kind"], p["repo"], p["revision"], p["confirmatory"]), ("base", QWEN_REPO, QWEN_REV, True))
+        (snap / "model.safetensors").write_bytes(weights)
+        return snap
+
+    def test_provenance_base_needs_the_pinned_files(self):  # review 68 M6 / probe P5
+        pins = BG.student_revisions()
+        snap = self.fake_snapshot()
+        with self.assertRaisesRegex(BG.Refused, "is shaped like the pinned snapshot Qwen/Qwen3-0.6B@c1899de2.* do not "
+                                                "hash to PINNED_SNAPSHOTS.json's"):
+            BG.provenance(snap, BG.checkpoint_hashes(snap), pins)
+        rev17 = next(r for r, repos in pins.items() if "Qwen/Qwen3-1.7B" in repos)
+        snap17 = self.fake_snapshot("Qwen/Qwen3-1.7B", rev17)
+        if BG.pinned_files("Qwen/Qwen3-1.7B", rev17) is None:  # no entry: bound by its path only
+            p = BG.provenance(snap17, BG.checkpoint_hashes(snap17), pins)
+            self.assertEqual((p["kind"], p["confirmatory"]), ("base", False))
+            self.assertIn("has no file hashes for Qwen/Qwen3-1.7B", p["not_confirmatory_because"][0])
         d = self.ckpt()
         p = BG.provenance(d, BG.checkpoint_hashes(d), pins)
         self.assertEqual((p["kind"], p["confirmatory"], p["not_confirmatory_because"]),
                          ("unverified", False, [BG.UNVERIFIED_WHY]))
+
+    def test_provenance_base_of_the_real_pinned_snapshot(self):
+        if SNAPSHOT is None:
+            self.skipTest("the cached Qwen3-0.6B snapshot (and transformers) are needed")
+        p = BG.provenance(SNAPSHOT, BG.checkpoint_hashes(SNAPSHOT), BG.student_revisions())
+        self.assertEqual((p["kind"], p["repo"], p["revision"], p["confirmatory"]), ("base", QWEN_REPO, QWEN_REV, True))
+        self.assertIn("model.safetensors", p["pinned_files_checked"])
+
+    def test_malformed_merge_json_refused_not_a_traceback(self):  # probe P8
+        d = self.ckpt()
+        rec = {"training": "x", "base": {"repo": "a/b", "revision": "0" * 40}, "files": {"config.json": "0"}}
+        (d / "merge.json").write_bytes(BG.merge_canonical(rec))
+        with self.assertRaisesRegex(BG.Refused, "lacks \\['training.run_id'"):
+            BG.provenance(d, BG.checkpoint_hashes(d), BG.student_revisions())
+        (d / "merge.json").write_text("[]")
+        with self.assertRaisesRegex(BG.Refused, "not the canonical JSON"):
+            BG.provenance(d, BG.checkpoint_hashes(d), BG.student_revisions())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(BG, "build", side_effect=OSError("gone")):
+            self.assertEqual(BG.main(["--checkpoint", "c", "--llama-cpp", "l", "--python", "p", "--out", "o"]), 2)
+        self.assertIn("build_gguf: OSError: gone", err.getvalue())
+
+    def test_tokenizer_pin_rule(self):  # review 68 L4 and M6 (content, not path)
+        pins = BG.student_revisions()
+        tok = {"tokenizer.json": "0" * 64}
+        self.assertEqual(BG.tokenizer_pin(self.root, tok, None, pins),
+                         (False, "the tokenizer files are not from a STUDY.lock student's Hub snapshot"))
+        snap = Path("/c/models--Qwen--Qwen3-0.6B/snapshots") / QWEN_REV
+        ok, why = BG.tokenizer_pin(snap, tok, ("Qwen/Qwen3-1.7B", "1" * 40), pins)
+        self.assertFalse(ok)
+        self.assertIn("is not the checkpoint's base Qwen/Qwen3-1.7B", why)
+        ok, why = BG.tokenizer_pin(snap, tok, (QWEN_REPO, QWEN_REV), pins)
+        self.assertFalse(ok)
+        self.assertIn("do not hash to the pinned snapshot's files", why)
+        good = {n: h for n, h in BG.pinned_files(QWEN_REPO, QWEN_REV).items() if n in BG.TOKENIZER_FILES}
+        self.assertEqual(BG.tokenizer_pin(snap, good, (QWEN_REPO, QWEN_REV), pins), (True, None))
+        self.assertEqual(BG.tokenizer_pin(snap, good, None, pins), (True, None))
+        rev17 = next(r for r, repos in pins.items() if "Qwen/Qwen3-1.7B" in repos)
+        if BG.pinned_files("Qwen/Qwen3-1.7B", rev17) is None:
+            ok, why = BG.tokenizer_pin(Path("/c/models--Qwen--Qwen3-1.7B/snapshots") / rev17, good, None, pins)
+            self.assertFalse(ok)
+            self.assertIn("has no file hashes", why)
+
+    def mocked_build(self, ck, swap=None, lock_extra=None, tokenizer_from=None):
+        """build() with the checkout, interpreter and both commands mocked: the 'converter' copies
+        model.safetensors into the f16 file (after ``swap`` ran), the 'quantizer' copies f16 to Q8_0."""
+        def fake_run(argv, log, env=None):
+            log.write_text("version: 1 (commit %s)\n" % BG.read_lock()["commit"][:9])
+            if "--outtype" in argv:
+                if swap:
+                    swap()
+                Path(argv[argv.index("--outfile") + 1]).write_bytes((ck / "model.safetensors").read_bytes())
+            else:
+                Path(argv[2]).write_bytes(Path(argv[1]).read_bytes())
+            return 0
+        q = self.root / "quantize-bin"
+        q.write_text("x")
+        lock = {**BG.read_lock(), **(lock_extra or {})}
+        real_lock = BG.read_lock
+        with mock.patch.object(BG, "check_checkout", return_value=lock["commit"]), \
+                mock.patch.object(BG, "check_python", return_value={"path": sys.executable}), \
+                mock.patch.object(BG, "run_cmd", side_effect=fake_run), \
+                mock.patch.object(BG, "read_lock", side_effect=lambda path=BG.LOCK: lock if path == BG.LOCK
+                                  else real_lock(path)):
+            return BG.build(str(ck), str(self.root), sys.executable, str(self.root / "out"), quantize=str(q),
+                            tokenizer_from=tokenizer_from)
+
+    def test_mocked_build_records_provenance_and_tokenizer_pin(self):
+        d, rec = self.merged_ckpt()
+        r = self.mocked_build(d)
+        self.assertEqual((r["provenance"]["kind"], r["provenance"]["merge"]), ("merged", rec))
+        self.assertFalse(r["tokenizer_pinned"])
+        self.assertIn("not from a STUDY.lock student's Hub snapshot", r["tokenizer_not_pinned_because"])
+        self.assertFalse(r["llama_quantize"]["sha256_pinned"])
+        self.assertEqual(json.loads((self.root / "out" / "build.json").read_text()), r)
+
+    def test_checkpoint_changed_during_conversion_refused(self):  # review 68 M5 (TOCTOU probe)
+        d, _ = self.merged_ckpt()
+        with self.assertRaisesRegex(BG.Refused, "checkpoint files changed while they were converted: "
+                                                "\\['model.safetensors'\\]"):
+            self.mocked_build(d, swap=lambda: (d / "model.safetensors").write_bytes(b"OTHER weights"))
+        self.assertFalse((self.root / "out").exists())
+
+    def test_quantize_binary_pinned_by_the_lock_when_it_carries_a_hash(self):  # review 68 L9
+        d, _ = self.merged_ckpt()
+        with self.assertRaisesRegex(BG.Refused, "not LLAMA_CPP.lock's llama_quantize_sha256"):
+            self.mocked_build(d, lock_extra={"llama_quantize_sha256": "0" * 64})
+        shutil.rmtree(self.root / "out", ignore_errors=True)
+        q = self.root / "quantize-bin"
+        q.write_text("x")
+        r = self.mocked_build(d, lock_extra={"llama_quantize_sha256": LT.file_sha256(q)})
+        self.assertTrue(r["llama_quantize"]["sha256_pinned"])
 
     @unittest.skipUnless(LLAMA_CPP_DIR, "LLAMA_CPP_DIR not set")
     def test_pinned_checkout_accepted(self):
@@ -1329,7 +1555,7 @@ class Task22Ratios(Tmp):
         self.hosts = {m: dict(h) for m, h in HOSTS.items()}
         self.analysis = self.analysis_manifest()
 
-    def analysis_manifest(self, edit=None, name="a", spec_edit=None):
+    def analysis_manifest(self, edit=None, name="a", spec_edit=None, run_edit=None):
         """(analysis manifest, inputs spec): the selected configurations bound to run manifests on disk (tier-1 GBT,
         SFT and zero-shot, a tier-2 GRPO), the spec naming their tiers, model classes and runs."""
         d = self.root / name
@@ -1347,12 +1573,15 @@ class Task22Ratios(Tmp):
                 rid = GBT_RUN["run_id"] if cid == "t1-gbt" else f"{cid}-s{sd}-val"
                 rm = {"run_id": rid, "tier": tier, "technique": tech}
                 if mc == "llm":
-                    rm.update(student_checkpoint_id="Qwen/Qwen3-1.7B", student_checkpoint_revision="b" * 40)
+                    rm.update(student_checkpoint_id="Qwen/Qwen3-1.7B", student_checkpoint_revision="b" * 40,
+                              config={"reading": "first-token" if tier == 1 else None})
                 if tech == "sft":  # a scored checkpoint run (train/score_checkpoint.py): its lineage
-                    rm["config"] = {"lineage": {"run_id": f"{cid}-s{sd}", "manifest_sha256": f"{sd}" * 64,
+                    rm["config"]["lineage"] = {"run_id": f"{cid}-s{sd}", "manifest_sha256": f"{sd}" * 64,
                                                 "adapter_sha256": f"{sd + 5}" * 64,
                                                 "student_checkpoint_id": "Qwen/Qwen3-1.7B",
-                                                "student_checkpoint_revision": "b" * 40}}
+                                                "student_checkpoint_revision": "b" * 40}
+                if run_edit:
+                    run_edit(cid, sd, rm)
                 (rd / "manifest.json").write_text(json.dumps(rm))
                 runs[str(sd)] = {"run_id": rid, "manifest_sha256": LT.file_sha256(rd / "manifest.json")}
                 sruns.append({"seed": sd, "run_dir": str(rd)})
@@ -1379,7 +1608,8 @@ class Task22Ratios(Tmp):
         return str(d / "manifest.json"), str(d / "inputs.json")
 
     def result(self, name, arm, medians_ms, host, confirmatory=True, real=True, items=None, edit=None, gguf="f" * 64,
-               shots=0, model="lgbm", technique="classical-temperature", chain=None):
+               shots=0, model="lgbm", technique="classical-temperature", chain=None, reading="first-token", cap=None,
+               record_edit=None):
         self.n = getattr(self, "n", 0) + 1
         rd = self.root / f"{name}-{self.n}"
         rd.mkdir()
@@ -1396,7 +1626,8 @@ class Task22Ratios(Tmp):
                    {"median_ms": 1.0},
                    "items": {"path": str(items), "sha256": LT.file_sha256(items)},
                    "arm_config": ({"model": model, "run_id": GBT_RUN["run_id"], "run_manifest_sha256": self.gbt_sha}
-                                  if arm == "classical" else self.llm_config(gguf, shots, chain)),
+                                  if arm == "classical" else self.llm_config(gguf, shots, chain, reading, cap,
+                                                                             record_edit)),
                    "host": {"uname": {"node": h["node"], "machine": h["machine"]}, "cpu_model": h["cpu"],
                             "device_tree_model": h["dt"], "total_memory_bytes": h["mem"]}}
         if edit:
@@ -1414,20 +1645,27 @@ class Task22Ratios(Tmp):
         LT.T.write_manifest(rd / "manifest.json", man)
         return str(rd)
 
-    def llm_config(self, gguf, shots, chain=None):
+    def llm_config(self, gguf, shots, chain=None, reading="first-token", cap=None, record_edit=None):
         """An LLM result's arm_config with its build record embedded: ``chain`` is the build record's provenance
         (default: the merge of t1-sft seed 0 for the t1-sft GGUF, the pinned base otherwise)."""
         if chain is None:
             chain = self.merged_prov(0) if gguf == self.GGUF["t1-sft"] else self.base_prov()
-        rec = {"quant_type": "Q8_0", "outputs": {"q8_0": {"sha256": gguf}}, "provenance": chain}
-        return {"gguf_sha256": gguf, "shots": shots,
-                "build_record": {"path": "/b/build.json", "sha256": LT._canon_sha(rec), "record": rec}}
+        files = dict((chain.get("merge") or {}).get("files") or {"model.safetensors": "e" * 64})
+        rec = {"quant_type": "Q8_0", "outputs": {"q8_0": {"sha256": gguf}}, "provenance": chain,
+               "tokenizer_pinned": True, "checkpoint_sha256": {**files, "tokenizer.json": "f" * 64,
+                                                               "merge.json": "0" * 64}}
+        if record_edit:
+            record_edit(rec)
+        return {"gguf_sha256": gguf, "shots": shots, "reading": reading, "reasoning_cap": cap, "pinned": True,
+                "build_record": {"path": "/b/build.json", "sha256": LT._canon_sha(rec), "record": rec,
+                                 "problems": []}}
 
     @staticmethod
     def merged_prov(seed, **over):
         merge = {"training": {"run_id": f"t1-sft-s{seed}", "manifest_sha256": f"{seed}" * 64,
                               "adapter_sha256": f"{seed + 5}" * 64},
-                 "base": {"repo": "Qwen/Qwen3-1.7B", "revision": "b" * 40}, "files": {"model.safetensors": "c" * 64}}
+                 "base": {"repo": "Qwen/Qwen3-1.7B", "revision": "b" * 40, "injected": False},
+                 "files": {"model.safetensors": "c" * 64}, "confirmatory": True, "not_confirmatory_because": []}
         for k, v in over.items():
             merge[k] = {**merge[k], **v}
         return {"kind": "merged", "merge": merge, "merge_json_sha256": LT._canon_sha(merge), "confirmatory": True}
@@ -1574,7 +1812,8 @@ class Task22Ratios(Tmp):
         self.assertEqual((c["kind"], c["seed"], c["training_run_id"], c["adapter_sha256"]),
                          ("merged", 0, "t1-sft-s0", "5" * 64))
         self.assertEqual(rec["machines"]["rpi4"]["llm"]["t1-zeroshot"]["chain"],
-                         {"kind": "base", "base": "Qwen/Qwen3-1.7B@" + "b" * 40})
+                         {"kind": "base", "base": "Qwen/Qwen3-1.7B@" + "b" * 40,
+                          "verified_from_disk": {"build_record": False, "gguf": False}})
         self.assertNotIn("record", rec["machines"]["rpi4"]["llm"]["t1-sft"]["build_record"])
         g, ll = self.inputs(**{f"{m}_t1-sft": self.result(f"{m}-s3", "llm", [50.0], m, gguf=self.GGUF["t1-sft"],
                                                           chain=self.merged_prov(3)) for m in ("rpi4", "jetson_8gb")})
@@ -1635,7 +1874,7 @@ class Task22Ratios(Tmp):
                             **{f"{m}_t1-zeroshot": self.result(f"{m}-z", "llm", [80.0], m, gguf=self.GGUF["t1-sft"],
                                                                  chain=self.base_prov())
                                for m in ("rpi4", "jetson_8gb")})
-        self.refused("two configurations name one GGUF", (g, ll))
+        self.refused("two configurations (or seeds) name one GGUF", (g, ll))
 
     def test_same_arms_on_both_machines(self):
         g, ll = self.inputs(arms=("t1-sft", "t1-zeroshot"))
