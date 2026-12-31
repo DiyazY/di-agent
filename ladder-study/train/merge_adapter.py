@@ -20,12 +20,18 @@ loads the copy (non-trainable, eval mode), so what is merged is what was hashed;
 safetensors in ``SAVE_DTYPE`` (``SAVE_DTYPE_WHY``); the copy and the run's adapter are re-hashed after merging and
 the run's adapter again before ``merge.json`` is written (a change is refused).
 
+Base files: before loading, the base's local Hub snapshot is hashed (``base_files_check``) against
+``deploy/tier1-latency/PINNED_SNAPSHOTS.json``: a pin with an entry whose files differ is refused; a pin without one is
+recorded ``pinned: false`` and the merge is not confirmatory (as a base build of that size is not).
+
 Numerical check (``MERGE_CHECK_RULE``): on ``N_PROMPTS`` synthetic token sequences (fixed seed, ids drawn from the
 vocabulary; no data file is read) the merged float32 model's logits must equal the adapter-on-base model's within
 ``MERGE_ATOL`` (absolute, max over every position and vocabulary entry), else refused. The saved checkpoint is then
 reloaded and its tensors must equal the merged model's cast to ``SAVE_DTYPE`` exactly (else refused); the logit
 deviation the cast costs is recorded (``check.saved_max_abs_logit_diff``), not a guard: llama.cpp converts the saved
-weights to f16 and then Q8_0 exactly as it converts a base checkpoint.
+weights to f16 and then Q8_0 exactly as it converts a base checkpoint. ``MERGE_ATOL`` is calibrated on the tiny test
+models only; check it on a real student (0.6B) before the Stage-2 merges (fp32 differences grow with depth and logit
+scale; a too-tight bound refuses, it does not pass a wrong merge).
 
 ``merge.json`` (written last, canonical JSON: ``json.dumps(..., indent=1, sort_keys=True)``, so a copy embedded in
 a build record reproduces its sha256): the training run's run_id, run_dir, manifest sha256, technique and arm, tier,
@@ -80,6 +86,37 @@ MERGE_CHECK_RULE = (f"{N_PROMPTS} synthetic sequences of {PROMPT_LEN} token ids 
                     "uniform over the vocabulary); logits of the merged float32 model vs the float32 base with the "
                     f"adapter loaded: max |difference| <= {MERGE_ATOL}; the saved {SAVE_DTYPE} checkpoint reloaded "
                     f"equals the merged model cast to {SAVE_DTYPE} tensor by tensor")
+
+
+PINNED_SNAPSHOTS = Path(__file__).resolve().parent.parent / "deploy" / "tier1-latency" / "PINNED_SNAPSHOTS.json"
+TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "special_tokens_map.json",
+                   "added_tokens.json", "chat_template.jinja", "chat_template.json", "tokenizer.model")  # build_gguf's
+
+
+def base_snapshot_dir(run: SC.TrainedRun) -> Path:
+    """The local Hub snapshot ``from_pretrained(repo, revision=...)`` loads the base from (offline)."""
+    from huggingface_hub import snapshot_download
+    return Path(snapshot_download(run.pin.repo, revision=run.pin.revision, local_files_only=True))
+
+
+def base_files_check(repo: str, revision: str, snapshot: Path, pinned=None) -> dict:
+    """The base snapshot's non-tokenizer files against ``PINNED_SNAPSHOTS.json`` (the file build_gguf.py binds base
+    builds to): refused when the pin has an entry and the files differ; ``pinned: false`` with the reason when it has
+    none (the merge is then not confirmatory, as a base build of that size is not)."""
+    have = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(Path(snapshot).iterdir())
+            if p.is_file() and not p.name.startswith(".") and p.name not in TOKENIZER_FILES}
+    data = json.loads(Path(pinned or PINNED_SNAPSHOTS).read_text(encoding="utf-8"))
+    e = data.get(f"{repo}@{revision}")
+    if not isinstance(e, dict) or not isinstance(e.get("files"), dict):
+        return {"pinned": False, "files": have,
+                "why": f"PINNED_SNAPSHOTS.json has no file hashes for {repo}@{revision}: the base's weights are bound "
+                       "to the pin by the Hub cache only"}
+    want = {n: h for n, h in e["files"].items() if n not in TOKENIZER_FILES}
+    if have != want:
+        diff = sorted(n for n in set(have) | set(want) if have.get(n) != want.get(n))
+        raise Refused(f"the base snapshot {snapshot} for {repo}@{revision} does not hash to PINNED_SNAPSHOTS.json's "
+                      f"files: {diff}")
+    return {"pinned": True, "files": have}
 
 
 def file_hashes(d: Path) -> dict:
@@ -154,6 +191,12 @@ def merge(run_dir: str, out_dir: str, *, require_confirmatory: bool = False, mod
     injected = model is not None
     commit, dirty = T._git_info(Path(repo_dir))
     confirmatory, why = merge_status(run, injected, dirty)
+    files_check = None
+    if not injected:
+        files_check = base_files_check(run.pin.repo, run.pin.revision, base_snapshot_dir(run))
+        if not files_check["pinned"]:
+            why.append(files_check["why"])
+            confirmatory = False
     if require_confirmatory and not confirmatory:
         raise Refused("--require-confirmatory: this merge would not be confirmatory: " + "; ".join(why))
     L.require_torch()
@@ -191,7 +234,8 @@ def merge(run_dir: str, out_dir: str, *, require_confirmatory: bool = False, mod
                              k: run.parent[k] for k in ("run_id", "manifest_sha256", "adapter_sha256")}},
             "base": {"student": run.student, "repo": run.pin.repo, "revision": run.pin.revision,
                      "injected": injected,
-                     "name_or_path": getattr(base.config, "_name_or_path", None) if injected else None},
+                     "name_or_path": getattr(base.config, "_name_or_path", None) if injected else None,
+                     "files_check": files_check},
             "merge_dtype": MERGE_DTYPE, "dtype": SAVE_DTYPE, "dtype_why": SAVE_DTYPE_WHY,
             "files": file_hashes(tmp),
             "check": {"rule": MERGE_CHECK_RULE, "atol": MERGE_ATOL, "max_abs_logit_diff": diff,

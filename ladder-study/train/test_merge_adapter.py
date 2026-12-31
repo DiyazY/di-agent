@@ -206,6 +206,59 @@ class TestMerge(Tier1Fixture):
         self.assertEqual(rc, 2)
         self.assertIn("merge_adapter: OSError: disk gone", err.getvalue())
 
+    def pinned_file(self, entry):
+        p = self.root / "pinned.json"
+        p.write_text(json.dumps({} if entry is None else {"o/m@" + "a" * 40: {"files": entry}}))
+        return p
+
+    def snapshot(self):
+        d = self.root / "snap"
+        d.mkdir(exist_ok=True)
+        (d / "config.json").write_text("{}")
+        (d / "model.safetensors").write_bytes(b"w")
+        (d / "tokenizer.json").write_text("{}")  # tokenizer files are build_gguf's tokenizer pin, not compared here
+        return d
+
+    def test_base_files_check(self):  # review 70 Low: the merge's base against PINNED_SNAPSHOTS.json
+        d = self.snapshot()
+        want = {n: L.hashlib.sha256((d / n).read_bytes()).hexdigest() for n in ("config.json", "model.safetensors")}
+        ok = MA.base_files_check("o/m", "a" * 40, d, self.pinned_file({**want, "tokenizer.json": "0" * 64}))
+        self.assertEqual(ok, {"pinned": True, "files": want})
+        self.assertRefused(lambda: MA.base_files_check("o/m", "a" * 40, d, self.pinned_file(
+            {**want, "model.safetensors": "0" * 64})), "does not hash to PINNED_SNAPSHOTS.json's files: "
+                                                        "['model.safetensors']")
+        self.assertRefused(lambda: MA.base_files_check("o/m", "a" * 40, d, self.pinned_file(
+            {**want, "generation_config.json": "0" * 64})), "['generation_config.json']")
+        un = MA.base_files_check("o/m", "a" * 40, d, self.pinned_file(None))
+        self.assertFalse(un["pinned"])
+        self.assertIn("has no file hashes for o/m@", un["why"])
+        self.assertTrue(MA.PINNED_SNAPSHOTS.is_file())
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("bg_for_test", MA.PINNED_SNAPSHOTS.parent / "build_gguf.py")
+        bg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bg)
+        self.assertEqual(MA.TOKENIZER_FILES, bg.TOKENIZER_FILES)  # one rule for both sides
+
+    def test_a_loaded_base_is_checked_and_an_unpinned_one_is_not_confirmatory(self):
+        run = self.run_dir()
+        d = self.snapshot()
+        with mock.patch.object(MA, "load_base", return_value=self.base()[0]), \
+                mock.patch.object(MA, "base_snapshot_dir", return_value=d):
+            # the toy run's base (Qwen3-0.6B) has a PINNED_SNAPSHOTS.json entry: a snapshot that differs is refused
+            self.assertRefused(lambda: self.merge(run, out="m0", model=None),
+                               "does not hash to PINNED_SNAPSHOTS.json's files")
+            with mock.patch.object(MA, "PINNED_SNAPSHOTS", self.pinned_file(None)):  # a size with no entry
+                rec = self.merge(run, model=None)
+        self.assertFalse(rec["base"]["injected"])
+        self.assertFalse(rec["base"]["files_check"]["pinned"])
+        self.assertFalse(rec["confirmatory"])
+        self.assertTrue(any("PINNED_SNAPSHOTS.json has no file hashes" in r for r in rec["not_confirmatory_because"]))
+        with mock.patch.object(MA, "load_base", return_value=self.base()[0]), \
+                mock.patch.object(MA, "base_snapshot_dir", return_value=d), \
+                mock.patch.object(MA, "base_files_check", side_effect=PR.Refused("files differ")):
+            self.assertRefused(lambda: self.merge(run, out="m2", model=None), "files differ")
+        self.assertFalse((self.root / "m0").exists() or (self.root / "m2").exists())
+
     def test_cli_refusal_exit_2(self):
         run = self.run_dir()
         edit_manifest(run, status="failed")
