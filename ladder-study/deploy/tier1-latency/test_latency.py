@@ -1228,7 +1228,7 @@ class BuildGuards(Tmp):
         rec = {"training": {"run_id": "sft-t1-s0", "manifest_sha256": "1" * 64, "adapter_sha256": "2" * 64},
                "base": {"repo": QWEN_REPO, "revision": QWEN_REV},
                "files": {n: h for n, h in BG.checkpoint_hashes(d).items() if n != "tokenizer.json"},
-               "confirmatory": True, "not_confirmatory_because": []}
+               "check": WEIGHT_CHECK_RECORD, "confirmatory": True, "not_confirmatory_because": []}
         rec.update(over)
         (d / "merge.json").write_bytes(BG.merge_canonical(rec))
         return d, rec
@@ -1238,6 +1238,24 @@ class BuildGuards(Tmp):
         p = BG.provenance(d, BG.checkpoint_hashes(d), BG.student_revisions())
         self.assertEqual((p["kind"], p["confirmatory"], p["merge"]), ("merged", True, rec))
         self.assertEqual(p["merge_json_sha256"], LT.file_sha256(d / "merge.json"))
+
+    def test_provenance_merged_needs_the_weight_check_record(self):  # P-03d review r2 L9
+        pins = BG.student_revisions()
+        bad = [None, {}, {"weights": None}, {"weights": {"rule": WEIGHT_CHECK_RECORD["weights"]["rule"]}},
+               {"weights": {**WEIGHT_CHECK_RECORD["weights"], "modules_checked": 0}},
+               {"weights": {**WEIGHT_CHECK_RECORD["weights"], "modules_checked": True}},
+               {"weights": {**WEIGHT_CHECK_RECORD["weights"], "rule": "logits only"}}]
+        for check in bad:
+            with self.subTest(check=check):
+                d, rec = self.merged_ckpt(check=check)
+                if check is None:
+                    rec.pop("check")
+                    (d / "merge.json").write_bytes(BG.merge_canonical(rec))
+                p = BG.provenance(d, BG.checkpoint_hashes(d), pins)
+                self.assertEqual((p["kind"], p["confirmatory"], p["not_confirmatory_because"]),
+                                 ("unverified", False, [BG.NO_WEIGHT_CHECK_WHY]))
+                self.assertEqual(p["merge_json_sha256"], LT.file_sha256(d / "merge.json"))
+                shutil.rmtree(d)
 
     def test_provenance_merged_files_must_match(self):
         d, _ = self.merged_ckpt()
@@ -1473,13 +1491,17 @@ def tiny_qwen3_checkpoint(path: Path, peaked: bool = False) -> None:
     tok.save_pretrained(path)
 
 
+WEIGHT_CHECK_RECORD = {"weights": {"rule": BG.WEIGHT_RULE_PREFIX + ", merged one layer at a time: ...",
+                                  "modules_checked": 196}}
+
+
 def write_merge_record(ckpt: Path, **over) -> dict:
     """A merge.json for ``ckpt`` in train/merge_adapter.py's shape (the checkpoint is random, not a real merge: the
     record is what build_gguf.py and latency.py check), confirmatory, base the pinned Qwen3-0.6B."""
     rec = {"training": {"run_id": "sft-t1-s0", "manifest_sha256": "1" * 64, "adapter_sha256": "2" * 64},
            "base": {"repo": QWEN_REPO, "revision": QWEN_REV},
            "files": {n: h for n, h in BG.checkpoint_hashes(ckpt).items() if n not in BG.TOKENIZER_FILES},
-           "confirmatory": True, "not_confirmatory_because": []}
+           "check": WEIGHT_CHECK_RECORD, "confirmatory": True, "not_confirmatory_because": []}
     rec.update(over)
     (ckpt / BG.MERGE_NAME).write_bytes(BG.merge_canonical(rec))
     return rec
