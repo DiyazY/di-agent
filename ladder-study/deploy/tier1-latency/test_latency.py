@@ -1598,6 +1598,9 @@ class Task22Ratios(Tmp):
                            chain=self.base_prov())
         self.chain_refused("is a trained arm (sft) but its GGUF was built from a 'unverified' checkpoint",
                            chain={"kind": "unverified", "confirmatory": False})
+        # a valid merge record does not make an unverified build merged: the kind is checked, not only the record
+        self.chain_refused("is a trained arm (sft) but its GGUF was built from a 'unverified' checkpoint",
+                           chain={**self.merged_prov(0), "kind": "unverified"})
 
     def test_chain_merge_copy_reproduces_its_digest(self):
         prov = self.merged_prov(0)
