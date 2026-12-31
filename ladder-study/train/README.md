@@ -507,6 +507,9 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python -m unittest discover -s train -p 'test_m
       `|merged - e| <= 1.01 * 2^-24 * (|e| + (r+2)*s*(|B|@|A|)) + 2^-149`. This is the float32 rounding bound of
       peft's `W += (B@A)*s`; the `r+2` covers torch rounding a non-dyadic `s` to float32 before it multiplies. It is
       about one ulp of the weight when the update is small. The clone is then dropped.
+    - Each targeted weight is hashed before peft loads the adapter (no clone). The clone taken at merge time must
+      hash to that record, so a base weight changed after the load is refused. The merged weight is hashed right
+      after its check and must still hash to that after `unload()`.
     - The modules checked must be the modules in the adapter.
     - `unload()` gives the model `merge_and_unload()` would (a test compares their state dicts). Its state-dict keys
       must equal the base's, and every other tensor must be bit-identical to the base.

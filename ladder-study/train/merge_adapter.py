@@ -28,18 +28,21 @@ recorded ``pinned: false`` and the merge is not confirmatory (as a base build of
 
 Weight check (``WEIGHT_CHECK_RULE``, the primary guard): before peft loads the adapter, the LoRA factors are read
 from the hashed copy (``adapter_model.safetensors``: every tensor must be a ``lora_A``/``lora_B`` pair of one module)
-and every base tensor the adapter does not target is hashed (dtype, shape and bytes). The adapter config must be plain
+and every base tensor is hashed (dtype, shape and bytes; the targeted weights are not cloned here). The adapter
+config must be plain
 LoRA: none of ``UNSUPPORTED_CONFIG`` (rsLoRA, DoRA, rank/alpha patterns, fan_in_fan_out, LoRA bias, modules_to_save,
 layers_to_transform/pattern, aLoRA, QALoRA, BD-LoRA, Arrow, KaSA, MonteCLoRA, layer replication, target_parameters,
 trainable tokens, weight tying, Megatron) and ``init_lora_weights`` in ``PLAIN_INITS``, so the scale is
 ``lora_alpha / r``; every peft LoRA layer must report that scale, and the set of modules peft wrapped must equal the
 set of modules in the adapter file (none missing, none extra). The merge is peft's own, one layer at a time
-(``merge_checked``): each layer's base weight is cloned, the layer merged (``LoraLayer.merge``), its merged float32
+(``merge_checked``): each layer's base weight is cloned and must hash to the snapshot (a base weight changed after
+peft loaded is refused, naming the module), the layer merged (``LoraLayer.merge``), its merged float32
 weight compared entry by entry with ``e = W + s*(B@A)`` computed in float64,
 ``|merged - e| <= 1.01 * u * (|e| + (r+2) * s * (|B|@|A|)) + 2**-149`` with ``u = 2**-24`` (``WEIGHT_BOUND_WHY``),
-and the clone dropped, so the extra memory is one module, not the model. The modules checked must be the modules in
-the adapter. ``unload()`` then gives the model ``merge_and_unload()`` would (a test compares the two); its state-dict
-keys must equal the base's and every tensor the adapter does not target must be bit-identical to the base. A merge
+the merged weight hashed, and the clone dropped, so the extra memory is one module, not the model. The modules
+checked must be the modules in the adapter. ``unload()`` then gives the model ``merge_and_unload()`` would (a test
+compares the two); its state-dict keys must equal the base's, every targeted weight must still hash to what it was
+right after its check, and every tensor the adapter does not target must be bit-identical to the base. A merge
 peft refuses (``ValueError``) or cannot do (``NotImplementedError``) is a refusal. ``merge.json`` records the modules
 checked, the worst module by fraction of the bound (with its deviation in float32 ulps of ``|W| + s*(|B|@|A|)`` and
 absolute), the largest deviation and ulps over all modules, and the largest update ``|s*(B@A)|`` (the check is not
@@ -138,15 +141,18 @@ WEIGHT_BOUND_WHY = ("peft merges each layer in float32 as W += (B@A) * s, s a Py
                     "covers gamma's denominator and the float64 rounding of e (about 2**-29 of the bound), 2**-149 a "
                     "subnormal result. Not k*ulp(|e|) alone: where W and s*(B@A) cancel, |e| is small but the "
                     "update's rounding is not. When the update is small against W the bound is about one ulp of the "
-                    "weight and the u*|e| term is attained up to the slack (0.989 measured with every weight x1e4); "
+                    "weight and the u*|e| term is attained: with every weight x1e4 an honest merge reached 0.989 of "
+                    "the bound, 0.9986 of it without the 1.01 slack, so the slack stays; "
                     "honest merges of the real 0.6B (r=16/64, alpha=2r) reach 0.31-0.95 of it, at most 5.7 ulp of "
                     "|W| + s*(|B|@|A|); a module left out or folded at 2x scale exceeds it about 1e6 times, a module "
                     "rounded through float16 5.6e3 times, an update added in float16 380-446 times")
 WEIGHT_CHECK_RULE = ("every LoRA-targeted Linear, merged one layer at a time: the merged float32 weight vs e = W + "
                      "s*(B@A) in float64, W the layer's base weight cloned just before its merge, A and B from the "
-                     "hashed adapter copy, s = lora_alpha/r (plain LoRA only): "
+                     "hashed adapter copy, s = lora_alpha/r (plain LoRA only), the clone hashing to the base as it was "
+                     "before peft loaded the adapter: "
                      f"|merged - e| <= {WEIGHT_SLACK} * 2**-24 * (|e| + (r+2)*s*(|B|@|A|)) + 2**-149 entry by entry; "
-                     "the modules peft wrapped == the modules in the adapter file == the modules checked; every other "
+                     "the modules peft wrapped == the modules in the adapter file == the modules checked; each merged "
+                     "weight hashes after the unload to what it was right after its check; every other "
                      "tensor bit-identical to the base (sha256 of its dtype, shape and bytes), the state-dict keys "
                      "unchanged")
 UNSUPPORTED_CONFIG = ("use_rslora", "use_dora", "fan_in_fan_out", "lora_bias", "rank_pattern", "alpha_pattern",
@@ -280,14 +286,16 @@ def _tensor_sha256(t) -> str:
 
 
 def base_snapshot(base, modules) -> dict:
-    """Before peft touches the base: every state-dict tensor the adapter does not target, hashed, and the targeted
-    weights' shapes (they are cloned one at a time during the merge, not here)."""
+    """Before peft touches the base: every state-dict tensor the adapter does not target, hashed; the targeted
+    weights' shapes and sha256 (no clone: each is cloned during the merge, just before its layer merges, and that
+    clone must hash to this record)."""
     sd = base.state_dict()
     targets = {f"{m}.weight" for m in modules}
     missing = sorted(t for t in targets if t not in sd or sd[t].dim() != 2)
     if missing:
         raise Refused(f"the adapter has factors for modules the base has no Linear weight for: {missing[:5]}")
     return {"targets": {k: tuple(sd[k].shape) for k in sorted(targets)},
+            "target_hashes": {k: _tensor_sha256(sd[k]) for k in sorted(targets)},
             "hashes": {k: _tensor_sha256(v) for k, v in sd.items() if k not in targets}}
 
 
@@ -378,21 +386,29 @@ def _unload(peft_model):
     return peft_model.unload()
 
 
-def merge_checked(peft_model, factors: dict, scale: float) -> dict:
+def merge_checked(peft_model, factors: dict, scale: float, snap: dict) -> tuple[dict, dict]:
     """Merge layer by layer, each checked against its factors right after its merge; one base weight is cloned at a
-    time (peak extra memory: one module, not the model). Returns the per-module summary."""
+    time (peak extra memory: one module, not the model). The clone must hash to the base as snapshotted before peft
+    loaded the adapter (``base_snapshot``), so a base weight changed after the snapshot cannot become the W the
+    merge is checked against. Returns the per-module summary and the sha256 of each merged weight, taken right after
+    its check (``model_check`` compares the unloaded model with them)."""
     layers = lora_layers(peft_model)
     try:
         peft_model.base_model._check_merge_allowed()
     except ValueError as e:
         raise Refused(f"peft refuses to merge this adapter: {e}") from e
-    checked, worst, max_abs, max_ulps, max_update = [], None, 0.0, 0.0, 0.0
+    checked, worst, max_abs, max_ulps, max_update, merged_hashes = [], None, 0.0, 0.0, 0.0, {}
     for m in sorted(factors):
         layer = layers[m]
-        W = layer.get_base_layer().weight.detach().float().clone()
+        k = f"{m}.weight"
+        W = layer.get_base_layer().weight.detach().clone()
+        if _tensor_sha256(W) != snap["target_hashes"][k]:
+            raise Refused(f"weight check: {k} changed between the base snapshot (before peft loaded the adapter) and "
+                          f"its merge; not saved")
         _merge_layer(m, layer)
         st = check_module(m, layer.get_base_layer().weight, W, *factors[m], scale)
         del W
+        merged_hashes[k] = _tensor_sha256(layer.get_base_layer().weight)
         checked.append(m)
         if worst is None or st["bound_fraction"] > worst["bound_fraction"]:
             worst = {"module": m, **{k: st[k] for k in ("bound_fraction", "ulps", "abs_deviation")}}
@@ -406,17 +422,24 @@ def merge_checked(peft_model, factors: dict, scale: float) -> dict:
             "worst_module": worst and worst["module"],
             "worst_module_ulps": worst and worst["ulps"],
             "worst_module_abs_deviation": worst and worst["abs_deviation"],
-            "max_abs_deviation_any_module": max_abs, "max_ulps_any_module": max_ulps, "max_abs_update": max_update}
+            "max_abs_deviation_any_module": max_abs, "max_ulps_any_module": max_ulps,
+            "max_abs_update": max_update}, merged_hashes
 
 
-def model_check(merged, snap: dict) -> int:
-    """The merged model's state-dict keys equal the base's, and every tensor the adapter does not target is
-    bit-identical to the base; returns the number of such tensors."""
+def model_check(merged, snap: dict, merged_hashes: dict) -> int:
+    """The merged model's state-dict keys equal the base's, every targeted weight still hashes to what it was right
+    after its layer's check, and every tensor the adapter does not target is bit-identical to the base; returns the
+    number of such tensors."""
     sd = merged.state_dict()
     want_keys = set(snap["targets"]) | set(snap["hashes"])
     if set(sd) != want_keys:
         raise Refused(f"weight check: the merged state-dict keys differ from the base's: missing "
                       f"{sorted(want_keys - set(sd))[:5]}, extra {sorted(set(sd) - want_keys)[:5]}")
+    moved = sorted(k for k in snap["targets"]
+                   if merged_hashes.get(k) is None or _tensor_sha256(sd[k]) != merged_hashes[k])
+    if moved:
+        raise Refused(f"weight check: targeted weights changed after their check (in the unload): {moved[:5]}; "
+                      "not saved")
     changed = sorted(k for k, h in snap["hashes"].items() if _tensor_sha256(sd[k]) != h)
     if changed:
         raise Refused(f"weight check: tensors the adapter does not target changed in the merge: {changed[:5]} "
@@ -450,10 +473,10 @@ def merge_and_check(base, adapter_dir: Path, ids):
     scale = lora_scale(peft_model)
     module_set_check(set(factors), lora_modules(peft_model))
     ref = logits(peft_model, ids)
-    weights = merge_checked(peft_model, factors, scale)
+    weights, merged_hashes = merge_checked(peft_model, factors, scale, snap)
     merged = _unload(peft_model)
     merged.eval()
-    weights["non_target_tensors_identical"] = model_check(merged, snap)
+    weights["non_target_tensors_identical"] = model_check(merged, snap, merged_hashes)
     effect = float((ref - base_logits).abs().max())
     diff = logits_check(logits(merged, ids), ref, effect)
     return merged, ref, diff, effect, weights

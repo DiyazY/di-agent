@@ -8,7 +8,7 @@ then merged with the same random base re-created and injected (no download).
 ``RealModelMerge`` runs the weight and logits checks on the real Qwen3-0.6B at its STUDY.lock pin from the local Hub
 cache (never downloaded): honest merges at r=16 and r=64 pass, a module left out of the fold and a module folded at
 twice its scale are refused. It is skipped without the train stack or the cached snapshot, or with
-``MERGE_SKIP_REAL_MODEL=1`` (it loads the 0.6B 13 times, about 25 s on an M-series CPU).
+``MERGE_SKIP_REAL_MODEL=1`` (it loads the 0.6B 14 times, about 30 s on an M-series CPU).
 """
 
 from __future__ import annotations
@@ -46,7 +46,8 @@ def tampered_merge(how, module=None):
     about 400x the bound and 1.6e-4 in the logits), ``off64ulp`` moves every entry by 64 float32 ulps of
     ``|W| + (r+2)*s*(|B|@|A|)`` (always between about 30x and 150x the bound: past the true bound, inside a 1000x
     looser one), ``nan`` puts a NaN in entry [0, 0]. Whole model (``MA._unload``): ``non_target`` moves
-    ``model.norm.weight`` by one float32 ulp (``bfloat16_param`` per layer stores the merged weight as bfloat16), ``extra_key`` registers a persistent buffer. Yields a dict that receives
+    ``model.norm.weight`` by one float32 ulp (``bfloat16_param`` per layer stores the merged weight as bfloat16), ``extra_key`` registers a persistent buffer,
+    ``target_after_check`` moves layer 0's ``mlp.down_proj`` weight by one ulp. Yields a dict that receives
     the modules tampered with."""
     import torch
     real_merge, real_unload, seen = MA._merge_layer, MA._unload, {"modules": []}
@@ -86,10 +87,30 @@ def tampered_merge(how, module=None):
                 w.copy_(torch.nextafter(w, w + 1))
             elif how == "extra_key":
                 merged.register_buffer("leftover", torch.zeros(1))
+            elif how == "target_after_check":  # a targeted weight moved by one ulp after its check
+                w = merged.get_submodule("model.layers.0.mlp.down_proj").weight
+                w.copy_(torch.nextafter(w, w + 1))
         return merged
     with mock.patch.object(MA, "_merge_layer", side_effect=merge_layer), \
             mock.patch.object(MA, "_unload", side_effect=unload):
         yield seen
+
+
+@contextlib.contextmanager
+def tampered_load(module, factor=1.01):
+    """peft loads the adapter, then ``module``'s base weight is scaled by ``factor`` (a change to the base after the
+    snapshot ``merge_adapter`` takes before the load: review r2 N1)."""
+    import peft
+    import torch
+    real = peft.PeftModel.from_pretrained
+
+    def load(model, path, *a, **k):
+        pm = real(model, path, *a, **k)
+        with torch.no_grad():
+            pm.base_model.model.get_submodule(module).get_base_layer().weight.mul_(factor)
+        return pm
+    with mock.patch.object(peft.PeftModel, "from_pretrained", side_effect=load):
+        yield
 
 
 def adapter_on(base, adapter_dir, r, alpha, b_std, seed=1, **cfg):
@@ -282,6 +303,20 @@ class TestMerge(Tier1Fixture):
     def test_weight_check_refuses_a_changed_state_dict_key_set(self):  # review r2 L7
         msg, _ = self.merge_refusal("extra_key")
         self.assertIn("the merged state-dict keys differ from the base's: missing [], extra ['leftover']", msg)
+
+    def test_a_base_weight_changed_after_the_snapshot_is_refused(self):  # review r3 N1
+        run = self.run_dir()
+        victim = "model.layers.1.mlp.down_proj"
+        with tampered_load(victim):
+            self.assertRefused(lambda: self.merge(run),
+                               f"weight check: {victim}.weight changed between the base snapshot (before peft loaded "
+                               "the adapter) and its merge")
+        self.assertFalse((self.root / "merged").exists())
+
+    def test_a_merged_weight_changed_after_its_check_is_refused(self):  # review r3 N2
+        msg, _ = self.merge_refusal("target_after_check")
+        self.assertIn("targeted weights changed after their check (in the unload): "
+                      "['model.layers.0.mlp.down_proj.weight']", msg)
 
     def test_layer_by_layer_merge_equals_merge_and_unload(self):  # review r2 M2
         run = self.run_dir()
@@ -744,6 +779,12 @@ class RealModelMerge(unittest.TestCase):
 
     def test_wrong_scale_is_refused(self):
         self.assert_weight_refusal("double_scale")
+
+    def test_a_base_weight_changed_after_the_snapshot_is_refused(self):  # review r3 N1: x1.01 on one down_proj
+        base = self.base()
+        with tampered_load(self.LAYER14), self.assertRaises(PR.Refused) as cm:
+            MA.merge_and_check(base, self.adapters[(16, 0.02)], MA.synthetic_ids(base.config.vocab_size))
+        self.assertIn(f"weight check: {self.LAYER14}.weight changed between the base snapshot", str(cm.exception))
 
     def test_reduced_precision_merge_is_refused(self):  # the logits check passes both (1.1e-3 and 1.9e-4 measured)
         self.assert_weight_refusal("float16")
