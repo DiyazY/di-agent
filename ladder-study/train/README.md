@@ -567,7 +567,9 @@ name, the git blob id `sha1("blob <size>\0" + bytes)` for a 40-hex name; a copie
 `blobs/`, any other name or any mismatch refuses the run (`SnapshotError`, failed manifest). That catches a corrupt,
 truncated or edited file and files dropped into the revision's folder. **What is not verified**: that the commit's
 tree maps these file names to these blobs -- a cache assembled by hand with correctly named blobs of another model
-passes; that needs the Hub's tree listing or hashes pinned beside the revision (STUDY.lock is frozen and holds none).
+passes; that needs the Hub's tree listing or hashes pinned beside the revision (STUDY.lock is frozen and holds none;
+`deploy/tier1-latency/PINNED_SNAPSHOTS.json` holds them for every student, checked by `merge_adapter.py` and
+`build_gguf.py`, not by training).
 The torch path (`loop.load_student`, `from_pretrained(repo, revision=…)`) does no such check. The manifest records
 `student_snapshot` {repo, revision, snapshot path, sha256 of every file} (kept in a failed manifest when loading fails
 after the check), `backend: "mlx"`, `hardware` (chip, memory, macOS, Metal device info; `gpu_name` = the Metal device
