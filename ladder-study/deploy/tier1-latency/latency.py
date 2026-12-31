@@ -974,6 +974,8 @@ class ReasoningServerPost(ServerPost):
                 raise Refused("llama-server returned no completion_probabilities (n_probs ignored?)")
             top = [{"token": t["token"], "logprob": float(t["logprob"])} for t in cp[0].get("top_logprobs") or []]
             first = {"token": cp[0].get("token"), "logprob": cp[0].get("logprob")}
+        # "timings" is the first generation request's (the server_timings_secondary medians use it); the
+        # continuations after a plain-text </think> are in generation_requests, the decision read in timings_read
         self.calls.append({"timings": steps[0]["timings"], "generation_requests": steps,
                            "timings_read": rd.get("timings") if rd else None,
                            "tokens_cached": steps[0]["tokens_cached"], "tokens_evaluated": len(ids),
@@ -1762,6 +1764,9 @@ def _chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[d
                                                              or "no reason recorded"))
         if (merge.get("base") or {}).get("injected") is not False:
             why.append(f"the merge's base was injected ({(merge.get('base') or {}).get('injected')!r}), not the pin")
+        if ((merge.get("base") or {}).get("files_check") or {}).get("pinned") is not True:
+            why.append("the merge's base snapshot was not checked against PINNED_SNAPSHOTS.json (base.files_check "
+                       f"{(merge.get('base') or {}).get('files_check')!r})")
         t, b = merge.get("training") or {}, merge.get("base") or {}
         mine = (t.get("run_id"), t.get("manifest_sha256"), t.get("adapter_sha256"))
         base = f"{b.get('repo')}@{b.get('revision')}"
@@ -1793,7 +1798,7 @@ def _chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[d
         raise Refused(f"ratios: {where}: configuration {cid!r}'s selected run(s) of seed {bad} are not on the GGUF's "
                       f"base {base}")
     pinned = BG.pinned_files(prov.get("repo"), prov.get("revision"))
-    if pinned is not None and built != {n: h for n, h in pinned.items() if n not in TOKENIZER_FILES}:
+    if pinned is not None and BG.model_files(built) != BG.model_files(pinned):
         raise Refused(f"ratios: {where}: the build's checkpoint files are not the pinned snapshot's "
                       "(PINNED_SNAPSHOTS.json)")
     return {"kind": "base", "base": base, **_disk_record(disk)}, why

@@ -20,8 +20,10 @@ loads the copy (non-trainable, eval mode), so what is merged is what was hashed;
 safetensors in ``SAVE_DTYPE`` (``SAVE_DTYPE_WHY``); the copy and the run's adapter are re-hashed after merging and
 the run's adapter again before ``merge.json`` is written (a change is refused).
 
-Base files: before loading, the base's local Hub snapshot is hashed (``base_files_check``) against
-``deploy/tier1-latency/PINNED_SNAPSHOTS.json``: a pin with an entry whose files differ is refused; a pin without one is
+Base files: before loading, the files a load of the base's local Hub snapshot reads (not tokenizer files, not
+LICENSE*/*.md, which ``from_pretrained`` neither reads nor downloads) are hashed (``base_files_check``) against
+``deploy/tier1-latency/PINNED_SNAPSHOTS.json``: a pin with an entry is refused when one of its files is missing, has
+another sha256, or the snapshot holds an unpinned one (an extra weight shard); the compared names are recorded; a pin without one is
 recorded ``pinned: false`` and the merge is not confirmatory (as a base build of that size is not).
 
 Numerical check (``MERGE_CHECK_RULE``): on ``N_PROMPTS`` synthetic token sequences (fixed seed, ids drawn from the
@@ -99,24 +101,43 @@ def base_snapshot_dir(run: SC.TrainedRun) -> Path:
     return Path(snapshot_download(run.pin.repo, revision=run.pin.revision, local_files_only=True))
 
 
+def is_documentation(name: str) -> bool:
+    """build_gguf.is_documentation (one rule for both sides; test_merge_adapter checks they agree)."""
+    return name.startswith("LICENSE") or name.endswith(".md")
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def base_files_check(repo: str, revision: str, snapshot: Path, pinned=None) -> dict:
-    """The base snapshot's non-tokenizer files against ``PINNED_SNAPSHOTS.json`` (the file build_gguf.py binds base
-    builds to): refused when the pin has an entry and the files differ; ``pinned: false`` with the reason when it has
-    none (the merge is then not confirmatory, as a base build of that size is not)."""
-    have = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(Path(snapshot).iterdir())
-            if p.is_file() and not p.name.startswith(".") and p.name not in TOKENIZER_FILES}
+    """The files a load of the base snapshot reads against ``PINNED_SNAPSHOTS.json`` (the file build_gguf.py binds
+    base builds to): not tokenizer files, not documentation (LICENSE*, *.md: ``from_pretrained`` neither reads nor
+    downloads them, so a cache it filled lacks them). Every such pinned file must be present with its pinned sha256
+    and no other such file may be present (an extra weight shard is refused); the compared names are recorded.
+    ``pinned: false`` with the reason when the pin has no entry (the merge is then not confirmatory, as a base build
+    of that size is not)."""
+    have = {p.name: _sha256(p) for p in sorted(Path(snapshot).iterdir())
+            if p.is_file() and not p.name.startswith(".") and p.name not in TOKENIZER_FILES
+            and not is_documentation(p.name)}
     data = json.loads(Path(pinned or PINNED_SNAPSHOTS).read_text(encoding="utf-8"))
     e = data.get(f"{repo}@{revision}")
     if not isinstance(e, dict) or not isinstance(e.get("files"), dict):
         return {"pinned": False, "files": have,
                 "why": f"PINNED_SNAPSHOTS.json has no file hashes for {repo}@{revision}: the base's weights are bound "
                        "to the pin by the Hub cache only"}
-    want = {n: h for n, h in e["files"].items() if n not in TOKENIZER_FILES}
+    want = {n: h for n, h in e["files"].items() if n not in TOKENIZER_FILES and not is_documentation(n)}
     if have != want:
-        diff = sorted(n for n in set(have) | set(want) if have.get(n) != want.get(n))
-        raise Refused(f"the base snapshot {snapshot} for {repo}@{revision} does not hash to PINNED_SNAPSHOTS.json's "
-                      f"files: {diff}")
-    return {"pinned": True, "files": have}
+        missing = sorted(set(want) - set(have))
+        extra = sorted(set(have) - set(want))
+        wrong = sorted(n for n in set(have) & set(want) if have[n] != want[n])
+        raise Refused(f"the base snapshot {snapshot} for {repo}@{revision} does not match PINNED_SNAPSHOTS.json's "
+                      f"files: missing {missing}, not pinned {extra}, other sha256 {wrong}")
+    return {"pinned": True, "files": have, "compared": sorted(want)}
 
 
 def file_hashes(d: Path) -> dict:

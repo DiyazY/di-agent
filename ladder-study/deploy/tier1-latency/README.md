@@ -61,7 +61,11 @@ separator with a second request that reuses the slot cache. The reasoning ends o
 (`GreedyPolicy`) ends it: when the model writes the characters `</think>` as ordinary tokens, the server's stop string
 fires but generation continues from what was generated, with the rest of the cap, until the token, the cap or end of
 turn. All requests are inside the timed span; a reasoning that hits the cap counts its full time and is counted in
-`summary.reasoning`. `ratios` also requires the measurement's separator and chat template sha256 to be the scored
+`summary.reasoning`. Each plain-text `</think>` costs one extra HTTP round trip and a short cached prefill that scoring
+does not pay (llama-server cannot stop on a token id); it is small and recorded per call in `generation_requests`, so a
+model that often writes the literal is not misread as slower decoding. A call's `timings` (and the
+`server_timings_secondary` medians) are its first generation request's; continuations are in `generation_requests`,
+the decision read in `timings_read`. `ratios` also requires the measurement's separator and chat template sha256 to be the scored
 runs' (`config.separator`, `config.chat_template`).
 
 **Provenance.** A trained arm is built from its merged checkpoint (`train/merge_adapter.py`, which writes
@@ -73,7 +77,11 @@ so), `kind: "base"` (the checkpoint is a pinned snapshot whose files hash to `PI
 pin; refused if they do not, `confirmatory: false` without an entry), or `kind: "unverified"` (anything else: built,
 but `confirmatory: false` with the reason). `tokenizer_pinned` also needs the tokenizer snapshot to be the
 checkpoint's base and its files to hash to the pinned entry. Every checkpoint file is re-hashed after conversion
-(a change is refused). `PINNED_SNAPSHOTS.json` holds Qwen3-0.6B only (hashed from the local cache; its LFS blob names
+(a change is refused). A base snapshot is compared on the files a load reads (`build_gguf.model_files`, `DOC_WHY`): every
+pinned non-tokenizer, non-documentation file present with its pinned sha256 and no other such file present, so a
+cache filled by `from_pretrained` (no LICENSE or README.md) passes and an extra weight shard is refused;
+`merge_adapter.py` checks the merge's base the same way, and `ratios` lists a merge whose base was not checked as a
+reason. `PINNED_SNAPSHOTS.json` holds Qwen3-0.6B only (hashed from the local cache; its LFS blob names
 agree). **Qwen3-1.7B, 4B and 8B are not in it yet and fail closed:** their base builds, the tokenizer pin of every
 build of those sizes and their merges (`merge_adapter.py` checks the base snapshot against the same file) are not
 confirmatory until an entry is added, from the snapshot the scored runs loaded (check each blob name against its

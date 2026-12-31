@@ -27,8 +27,8 @@ Steps:
    ``merge.json`` and the tokenizer files must hash exactly to its ``files`` (no file missing or extra), and its base
    must be a STUDY.lock student pin (refused otherwise); recorded as ``kind: "merged"`` with ``merge_json_sha256``
    and the whole record, confirmatory only when ``merge.json`` says so. A checkpoint that is a pinned Hub snapshot
-   (``snapshot_pin``) is ``kind: "base"`` with its repo and revision; its non-tokenizer files must hash exactly to
-   ``PINNED_SNAPSHOTS.json``'s entry for the pin (refused otherwise: a directory shaped like the Hub cache is not the
+   (``snapshot_pin``) is ``kind: "base"`` with its repo and revision; the files a load reads (``model_files``: not
+   tokenizer, not documentation, ``DOC_WHY``) must hash exactly to ``PINNED_SNAPSHOTS.json``'s entry for the pin (refused otherwise: a directory shaped like the Hub cache is not the
    pinned weights), and without an entry it is ``confirmatory: false`` (bound by its path only). Anything else builds as ``kind: "unverified"``,
    ``confirmatory: false`` with the reason (``UNVERIFIED_WHY``); ``latency.py`` lists a non-confirmatory provenance
    among its reasons and ``latency.py ratios`` refuses it.
@@ -118,6 +118,21 @@ UNVERIFIED_WHY = ("the checkpoint is neither a merged checkpoint with merge.json
                   "STUDY.lock-pinned Hub snapshot: nothing ties its weights to a training run or a base pin")
 
 
+DOC_WHY = ("documentation files (LICENSE*, *.md) are not read by from_pretrained or the converter, and a cache filled by "
+           "from_pretrained does not hold them, so a base snapshot is compared on the files a load reads: every pinned "
+           "non-tokenizer, non-documentation file present with its pinned sha256, and no other such file present")
+
+
+def is_documentation(name: str) -> bool:
+    return name.startswith("LICENSE") or name.endswith(".md")
+
+
+def model_files(files: dict) -> dict:
+    """``{name: sha256}`` of the files a base load reads (``DOC_WHY``): no tokenizer, documentation or merge.json."""
+    return {n: h for n, h in files.items()
+            if n not in TOKENIZER_FILES and not is_documentation(n) and n != "merge.json"}
+
+
 def pinned_files(repo: str, revision: str, path=None) -> dict | None:
     """``{file: sha256}`` of the student snapshot ``repo@revision`` in ``PINNED_SNAPSHOTS.json``, or None."""
     data = json.loads(Path(path or PINNED_SNAPSHOTS).read_text(encoding="utf-8"))
@@ -185,14 +200,13 @@ def provenance(ckpt: Path, staged_hashes: dict, pins: dict[str, set[str]]) -> di
             return {"kind": "base", "repo": pin[0], "revision": pin[1], "confirmatory": False,
                     "not_confirmatory_because": [f"PINNED_SNAPSHOTS.json has no file hashes for {pin[0]}@{pin[1]}: "
                                                  "the snapshot's weights are bound to the pin by its path only"]}
-        have = {n: h for n, h in staged_hashes.items() if n not in TOKENIZER_FILES}
-        want = {n: h for n, h in want.items() if n not in TOKENIZER_FILES}
+        have, want = model_files(staged_hashes), model_files(want)
         if have != want:
             diff = sorted(n for n in set(have) | set(want) if have.get(n) != want.get(n))
             raise Refused(f"checkpoint {ckpt} is shaped like the pinned snapshot {pin[0]}@{pin[1]} but its files do "
                           f"not hash to PINNED_SNAPSHOTS.json's: {diff}")
         return {"kind": "base", "repo": pin[0], "revision": pin[1], "confirmatory": True,
-                "not_confirmatory_because": [], "pinned_files_checked": sorted(want)}
+                "not_confirmatory_because": [], "pinned_files_checked": sorted(want), "compare_rule": DOC_WHY}
     return {"kind": "unverified", "confirmatory": False, "not_confirmatory_because": [UNVERIFIED_WHY]}
 
 

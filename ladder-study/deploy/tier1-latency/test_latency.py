@@ -744,6 +744,8 @@ class ReasoningConn:
 
     def completion(self, body):
         self.bodies.append(body)
+        if len(self.bodies) > 50:  # a client that never stops re-requesting fails the test instead of hanging it
+            raise AssertionError("more than 50 requests to the fake server")
         time.sleep(self.delay)
         if body.get("return_tokens"):
             if self.script:
@@ -840,6 +842,8 @@ class ReasoningPostUnit(Tmp):
                 return self.text
         with self.assertRaisesRegex(LT.Refused, "is not one token of this tokenizer"):
             LT.reader_setup(FakeTok(think=(1, 2)))
+        with self.assertRaisesRegex(LT.Refused, "is not one token of this tokenizer"):  # one id, another text (X10b)
+            LT.reader_setup(FakeTok(think=(7,)))
         with self.assertRaisesRegex(LT.Refused, "merges with option letter 'A'"):
             LT.reader_setup(FakeTok())
         with self.assertRaisesRegex(LT.Refused, "does not render a final assistant turn with reasoning"):
@@ -871,6 +875,7 @@ class ReasoningPostUnit(Tmp):
                  (lambda b: [20] * 3, "limit"),  # "limit" before the cap
                  (lambda b: [20, e], "eos"),  # </think> generated but not stopped on
                  (lambda b: [], "word"),  # a word stop with nothing generated
+                 (lambda b: [e, 20, e], "word"),  # two </think> tokens in one response (review 72 L42b)
                  ]
         for gen, stop in cases:
             with self.assertRaisesRegex(LT.Refused, "not a reasoning ended at </think>"):
@@ -1045,6 +1050,22 @@ class LlmGuards(Tmp):
             rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), extra=("--ctx", "16"))
         self.assertEqual(rc, 2)
         self.assertIn("does not fit the longest prompt", err)
+
+    def test_ctx_margin_holds_the_separator_and_the_decision_token(self):  # review 72 L-3 (L49b): the boundary
+        tok = tiny_lm.tokenizer_for([r["rendering"] for r in TC.read_lines(self.val) + TC.read_lines(self.train)])
+        cap = 64
+        sp = LT.ReasoningServerPost(tok, None, True, cap)
+        recs = TC.read_lines(self.train)[:LT.WARMUP] + TC.read_lines(self.val)
+        n = max(len(ids) for _, ids in LT.llm_prompts(LT.llm_backend(sp.post, "m", None), sp, recs))
+        need = n + cap + len(sp.sep_ids) + 1  # prompt + reasoning + separator + the decision position
+        for ctx, fits in ((need, False), (need + 1, True)):  # check_ctx adds its own predicted token
+            with mock.patch.object(LT, "load_tokenizer", return_value=tok), \
+                    mock.patch.object(LT, "run_child", side_effect=LT.Refused("past the context check")):
+                rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), out=f"o{ctx}",
+                                   extra=("--reading", "after-reasoning", "--reasoning-cap", str(cap),
+                                          "--ctx", str(ctx)))
+            self.assertEqual(rc, 2)
+            self.assertIn("past the context check" if fits else "does not fit the longest prompt", err)
 
     def test_ctx_must_hold_the_reasoning_and_the_decision(self):  # review 70 L49: refused before the server starts
         tok = tiny_lm.tokenizer_for([r["rendering"] for r in TC.read_lines(self.val) + TC.read_lines(self.train)])
@@ -1280,6 +1301,26 @@ class BuildGuards(Tmp):
         p = BG.provenance(SNAPSHOT, BG.checkpoint_hashes(SNAPSHOT), BG.student_revisions())
         self.assertEqual((p["kind"], p["repo"], p["revision"], p["confirmatory"]), ("base", QWEN_REPO, QWEN_REV, True))
         self.assertIn("model.safetensors", p["pinned_files_checked"])
+
+    def test_provenance_base_of_a_from_pretrained_cache(self):  # review 72 M-1: no LICENSE/README.md
+        if SNAPSHOT is None:
+            self.skipTest("the cached Qwen3-0.6B snapshot (and transformers) are needed")
+        pins = BG.student_revisions()
+        snap = self.root / "models--Qwen--Qwen3-0.6B" / "snapshots" / QWEN_REV
+        snap.mkdir(parents=True)
+        for n in ("config.json", "generation_config.json", "model.safetensors", "tokenizer.json",
+                  "tokenizer_config.json", "vocab.json", "merges.txt"):
+            (snap / n).symlink_to((SNAPSHOT / n).resolve())
+        p = BG.provenance(snap, BG.checkpoint_hashes(snap), pins)
+        self.assertEqual((p["kind"], p["confirmatory"], p["pinned_files_checked"]),
+                         ("base", True, ["config.json", "generation_config.json", "model.safetensors"]))
+        (snap / "model-00002-of-00002.safetensors").write_bytes(b"extra shard")
+        with self.assertRaisesRegex(BG.Refused, "model-00002-of-00002.safetensors"):
+            BG.provenance(snap, BG.checkpoint_hashes(snap), pins)
+        (snap / "model-00002-of-00002.safetensors").unlink()
+        (snap / "generation_config.json").unlink()
+        with self.assertRaisesRegex(BG.Refused, "generation_config.json"):
+            BG.provenance(snap, BG.checkpoint_hashes(snap), pins)
 
     def test_malformed_merge_json_refused_not_a_traceback(self):  # probe P8
         d = self.ckpt()
@@ -1890,7 +1931,8 @@ class Task22Ratios(Tmp):
     def merged_prov(seed, **over):
         merge = {"training": {"run_id": f"t1-sft-s{seed}", "manifest_sha256": f"{seed}" * 64,
                               "adapter_sha256": f"{seed + 5}" * 64},
-                 "base": {"repo": "Qwen/Qwen3-1.7B", "revision": "b" * 40, "injected": False},
+                 "base": {"repo": "Qwen/Qwen3-1.7B", "revision": "b" * 40, "injected": False,
+                          "files_check": {"pinned": True}},
                  "files": {"model.safetensors": "c" * 64}, "confirmatory": True, "not_confirmatory_because": []}
         for k, v in over.items():
             merge[k] = {**merge[k], **v} if isinstance(merge.get(k), dict) and isinstance(v, dict) else v
@@ -2154,6 +2196,8 @@ class Task22Ratios(Tmp):
             "the merge is not confirmatory: x": dict(chain=self.merged_prov(
                 0, confirmatory=False, not_confirmatory_because=["x"])),
             "the merge's base was injected (True)": dict(chain=self.merged_prov(0, base={"injected": True})),
+            "the merge's base snapshot was not checked against PINNED_SNAPSHOTS.json": dict(
+                chain=self.merged_prov(0, base={"files_check": {"pinned": False}})),
             "the build's tokenizer is not pinned": dict(record_edit=lambda r: r.update(tokenizer_pinned=False)),
             "the GGUF/tokenizer were not the build record's: p": dict(
                 edit=lambda s: s["arm_config"]["build_record"].update(problems=["p"])),
@@ -2169,6 +2213,10 @@ class Task22Ratios(Tmp):
                            record_edit=lambda r: r["checkpoint_sha256"].update({"model.safetensors": "d" * 64}))
         with mock.patch.object(BG, "pinned_files", return_value={"model.safetensors": "9" * 64}):
             self.refused("the build's checkpoint files are not the pinned snapshot's", self.inputs())
+        # documentation in the pin but not built (a cache filled by from_pretrained): compared on the loaded files
+        with mock.patch.object(BG, "pinned_files", return_value={"model.safetensors": "e" * 64, "LICENSE": "1" * 64,
+                                                                 "README.md": "2" * 64, "tokenizer.json": "3" * 64}):
+            self.assertIn("t1-zeroshot", self.task22(self.inputs())["ratios_by_arm"]["rpi4"])
 
     def test_recorded_files_rehashed_from_disk_when_present(self):  # review 68 M4(b)
         bj, gg, ck = self.root / "build.json", self.root / "m.gguf", self.root / "merged"
@@ -2288,6 +2336,13 @@ class Task22Ratios(Tmp):
                          chat_template={"chat_template_sha256": "8" * 64})), analysis=a)
         b = self.reasoning_analysis("r6", run_edit=lambda c, sd, m: m["config"].pop("separator")
                                     if c == "t1-sft" and sd == 2 else None)
+        self.refused("do not record one separator and one chat template sha256", self.reasoning_inputs(), analysis=b)
+        # review 72 L-2 (A1/A2): runs that each record one, but not the same one (deterministic, no set order)
+        b = self.reasoning_analysis("r7", run_edit=lambda c, sd, m: m["config"].update(
+            separator={"text": "\n", "token_ids": [198], "think_end_id": 151668}) if c == "t1-sft" and sd == 2 else None)
+        self.refused("do not record one separator and one chat template sha256", self.reasoning_inputs(), analysis=b)
+        b = self.reasoning_analysis("r8", run_edit=lambda c, sd, m: m["config"].update(
+            chat_template={"chat_template_sha256": "8" * 64}) if c == "t1-sft" and sd == 2 else None)
         self.refused("do not record one separator and one chat template sha256", self.reasoning_inputs(), analysis=b)
 
     def test_first_token_arm_takes_one_result_per_machine(self):  # lead decision 2

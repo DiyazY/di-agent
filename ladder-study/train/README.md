@@ -490,6 +490,9 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python -m unittest discover -s train -p 'test_m
   in float32; saved as safetensors in **bfloat16** (the Qwen3 students' published dtype, so the merged checkpoint
   goes through `convert_hf_to_gguf.py --outtype f16` and `Q8_0` exactly as a base build; float16 would add an overflow
   range the base arms do not have). No tokenizer is written: build with `--tokenizer-from` the base's pinned snapshot.
+- Before loading, the base snapshot's loaded files (not tokenizer, not LICENSE/README) are checked against
+  `deploy/tier1-latency/PINNED_SNAPSHOTS.json` (missing, other sha256 or an unpinned extra file refuses; a size with
+  no entry is recorded unpinned and the merge is not confirmatory).
 - Checks (each refuses): merged float32 logits vs adapter-on-base on 4 synthetic token sequences within 1e-4
   absolute; the saved checkpoint reloaded equals the merged model cast to bfloat16 tensor by tensor; the adapter
   re-hashed after merging. The bfloat16 cast's logit deviation is recorded, not checked.
