@@ -84,7 +84,9 @@ def run_main(argv) -> tuple[int, str]:
 
 def make_record(gguf: Path, tokdir: Path, **over) -> dict:
     rec = {"quant_type": "Q8_0", "llama_cpp_head": LOCK_COMMIT, "tokenizer_pinned": True,
-           "outputs": {"q8_0": {"sha256": LT.file_sha256(gguf)}}, "tokenizer_files": LT.tokenizer_files(tokdir)}
+           "outputs": {"q8_0": {"sha256": LT.file_sha256(gguf)}}, "tokenizer_files": LT.tokenizer_files(tokdir),
+           "provenance": {"kind": "base", "repo": QWEN_REPO, "revision": QWEN_REV, "confirmatory": True,
+                          "not_confirmatory_because": []}}
     rec.update(over)
     return rec
 
@@ -239,7 +241,7 @@ class Helpers(Tmp):
     def test_llm_confirmatory_reasons(self):
         import argparse
         ok = argparse.Namespace(cache_prompt="on", ctx=None, ngl=0, tegrastats=None)
-        good = {"tokenizer_pinned": True}
+        good = {"tokenizer_pinned": True, "provenance": {"kind": "base", "confirmatory": True}}
         self.assertEqual(LT.llm_reasons(ok, True, [], good), [])
         self.assertEqual(LT.llm_reasons(argparse.Namespace(cache_prompt="on", ctx=4096, ngl=0, tegrastats=None),
                                         True, [], good), [])
@@ -248,7 +250,11 @@ class Helpers(Tmp):
         cases = [
             (ok, False, [], good, "not at LLAMA_CPP.lock's commit"),
             (ok, True, ["record problem"], good, "record problem"),
-            (ok, True, [], {"tokenizer_pinned": False}, "tokenizer_pinned false"),
+            (ok, True, [], {**good, "tokenizer_pinned": False}, "tokenizer_pinned false"),
+            (ok, True, [], {"tokenizer_pinned": True}, "has no checkpoint provenance"),
+            (ok, True, [], {"tokenizer_pinned": True, "provenance": {
+                "kind": "unverified", "confirmatory": False, "not_confirmatory_because": [BG.UNVERIFIED_WHY]}},
+             "provenance ('unverified') is not confirmatory: the checkpoint is neither"),
             (argparse.Namespace(cache_prompt="off", ctx=None, ngl=0, tegrastats=None), True, [], good,
              "--cache-prompt off"),
             (argparse.Namespace(cache_prompt="on", ctx=2048, ngl=0, tegrastats=None), True, [], good,
@@ -953,6 +959,68 @@ class BuildGuards(Tmp):
         self.assertFalse(BG.is_pinned_snapshot(Path("/c/models--Qwen--Qwen3-1.7B/snapshots") / QWEN_REV, revs))
         self.assertFalse(BG.is_pinned_snapshot(Path("/c/models--Other--Qwen3-0.6B/snapshots") / QWEN_REV, revs))
 
+    def merged_ckpt(self, **over):
+        d = self.ckpt()
+        (d / "model.safetensors").write_bytes(b"merged weights")
+        (d / "tokenizer.json").write_text("{}")  # tokenizer files are not part of the merge record
+        rec = {"training": {"run_id": "sft-t1-s0", "manifest_sha256": "1" * 64, "adapter_sha256": "2" * 64},
+               "base": {"repo": QWEN_REPO, "revision": QWEN_REV},
+               "files": {n: h for n, h in BG.checkpoint_hashes(d).items() if n != "tokenizer.json"},
+               "confirmatory": True, "not_confirmatory_because": []}
+        rec.update(over)
+        (d / "merge.json").write_bytes(BG.merge_canonical(rec))
+        return d, rec
+
+    def test_provenance_merged(self):
+        d, rec = self.merged_ckpt()
+        p = BG.provenance(d, BG.checkpoint_hashes(d), BG.student_revisions())
+        self.assertEqual((p["kind"], p["confirmatory"], p["merge"]), ("merged", True, rec))
+        self.assertEqual(p["merge_json_sha256"], LT.file_sha256(d / "merge.json"))
+
+    def test_provenance_merged_files_must_match(self):
+        d, _ = self.merged_ckpt()
+        pins = BG.student_revisions()
+        (d / "model.safetensors").write_bytes(b"other weights")
+        with self.assertRaisesRegex(BG.Refused, "its files do not hash to merge.json's record: \\['model.safetensors'\\]"):
+            BG.provenance(d, BG.checkpoint_hashes(d), pins)
+        shutil.rmtree(d)
+        d, _ = self.merged_ckpt()
+        (d / "extra.safetensors").write_bytes(b"x")
+        with self.assertRaisesRegex(BG.Refused, "extra.safetensors"):
+            BG.provenance(d, BG.checkpoint_hashes(d), pins)
+
+    def test_provenance_merge_record_guards(self):
+        pins = BG.student_revisions()
+        d, rec = self.merged_ckpt()
+        (d / "merge.json").write_text(json.dumps(rec))  # not canonical
+        with self.assertRaisesRegex(BG.Refused, "not the canonical JSON"):
+            BG.provenance(d, BG.checkpoint_hashes(d), pins)
+        shutil.rmtree(d)
+        d, _ = self.merged_ckpt(base={"repo": QWEN_REPO, "revision": "0" * 40})
+        with self.assertRaisesRegex(BG.Refused, "is not a STUDY.lock student pin"):
+            BG.provenance(d, BG.checkpoint_hashes(d), pins)
+        shutil.rmtree(d)
+        d, _ = self.merged_ckpt(training={"run_id": "x"})
+        with self.assertRaisesRegex(BG.Refused, "lacks \\['training.manifest_sha256', 'training.adapter_sha256'\\]"):
+            BG.provenance(d, BG.checkpoint_hashes(d), pins)
+        shutil.rmtree(d)
+        d, _ = self.merged_ckpt(confirmatory=False, not_confirmatory_because=["the base model was injected"])
+        p = BG.provenance(d, BG.checkpoint_hashes(d), pins)
+        self.assertFalse(p["confirmatory"])
+        self.assertEqual(p["not_confirmatory_because"], ["the merge is not confirmatory: the base model was injected"])
+
+    def test_provenance_base_and_unverified(self):
+        pins = BG.student_revisions()
+        snap = self.root / "models--Qwen--Qwen3-0.6B" / "snapshots" / QWEN_REV
+        snap.mkdir(parents=True)
+        (snap / "config.json").write_text("{}")
+        p = BG.provenance(snap, BG.checkpoint_hashes(snap), pins)
+        self.assertEqual((p["kind"], p["repo"], p["revision"], p["confirmatory"]), ("base", QWEN_REPO, QWEN_REV, True))
+        d = self.ckpt()
+        p = BG.provenance(d, BG.checkpoint_hashes(d), pins)
+        self.assertEqual((p["kind"], p["confirmatory"], p["not_confirmatory_because"]),
+                         ("unverified", False, [BG.UNVERIFIED_WHY]))
+
     @unittest.skipUnless(LLAMA_CPP_DIR, "LLAMA_CPP_DIR not set")
     def test_pinned_checkout_accepted(self):
         self.assertEqual(BG.check_checkout(Path(LLAMA_CPP_DIR), BG.read_lock()), BG.read_lock()["commit"])
@@ -1006,6 +1074,18 @@ def tiny_qwen3_checkpoint(path: Path, peaked: bool = False) -> None:
     tok.save_pretrained(path)
 
 
+def write_merge_record(ckpt: Path, **over) -> dict:
+    """A merge.json for ``ckpt`` in train/merge_adapter.py's shape (the checkpoint is random, not a real merge: the
+    record is what build_gguf.py and latency.py check), confirmatory, base the pinned Qwen3-0.6B."""
+    rec = {"training": {"run_id": "sft-t1-s0", "manifest_sha256": "1" * 64, "adapter_sha256": "2" * 64},
+           "base": {"repo": QWEN_REPO, "revision": QWEN_REV},
+           "files": {n: h for n, h in BG.checkpoint_hashes(ckpt).items() if n not in BG.TOKENIZER_FILES},
+           "confirmatory": True, "not_confirmatory_because": []}
+    rec.update(over)
+    (ckpt / BG.MERGE_NAME).write_bytes(BG.merge_canonical(rec))
+    return rec
+
+
 @unittest.skipUnless(INTEGRATION, INTEGRATION_SKIP)
 class LlamaCppIntegration(unittest.TestCase):
     @classmethod
@@ -1014,6 +1094,7 @@ class LlamaCppIntegration(unittest.TestCase):
         cls.root = Path(cls._td.name)
         cls.ckpt = cls.root / "ckpt"
         tiny_qwen3_checkpoint(cls.ckpt)
+        cls.merge = write_merge_record(cls.ckpt)
         cls.build = BG.build(str(cls.ckpt), LLAMA_CPP_DIR, LLAMA_CPP_PYTHON, str(cls.root / "gguf"),
                              tokenizer_from=str(SNAPSHOT))
         cls.gguf = cls.root / "gguf" / "model-Q8_0.gguf"
@@ -1045,6 +1126,8 @@ class LlamaCppIntegration(unittest.TestCase):
         self.assertEqual(b["tokenizer_from"], str(SNAPSHOT))
         self.assertTrue(b["tokenizer_pinned"])
         self.assertEqual(b["tokenizer_files"], LT.tokenizer_files(SNAPSHOT))
+        self.assertEqual((b["provenance"]["kind"], b["provenance"]["merge"]), ("merged", self.merge))
+        self.assertEqual(b["provenance"]["merge_json_sha256"], LT.file_sha256(self.ckpt / "merge.json"))
 
     def test_the_train_venv_tokenizer_files_do_not_convert(self):
         """Why --tokenizer-from exists: the checkpoint as saved here does not convert."""
@@ -1065,6 +1148,7 @@ class LlamaCppIntegration(unittest.TestCase):
         self.assertTrue(ac["cache_prompt"])
         self.assertEqual(ac["gguf_sha256"], LT.file_sha256(self.gguf))
         self.assertEqual(ac["build_record"]["problems"], [])
+        self.assertEqual(LT._canon_sha(ac["build_record"]["record"]), LT.file_sha256(self.record))
         self.assertTrue(ac["props"]["build_info"].startswith("b13761-e87e6459b"))
         self.assertEqual(ac["props"]["total_slots"], 1)
         argv = ac["server_argv"]
@@ -1261,7 +1345,15 @@ class Task22Ratios(Tmp):
                 rd = d / "runs" / f"{cid}-s{sd}"
                 rd.mkdir(parents=True)
                 rid = GBT_RUN["run_id"] if cid == "t1-gbt" else f"{cid}-s{sd}-val"
-                (rd / "manifest.json").write_text(json.dumps({"run_id": rid, "tier": tier, "technique": tech}))
+                rm = {"run_id": rid, "tier": tier, "technique": tech}
+                if mc == "llm":
+                    rm.update(student_checkpoint_id="Qwen/Qwen3-1.7B", student_checkpoint_revision="b" * 40)
+                if tech == "sft":  # a scored checkpoint run (train/score_checkpoint.py): its lineage
+                    rm["config"] = {"lineage": {"run_id": f"{cid}-s{sd}", "manifest_sha256": f"{sd}" * 64,
+                                                "adapter_sha256": f"{sd + 5}" * 64,
+                                                "student_checkpoint_id": "Qwen/Qwen3-1.7B",
+                                                "student_checkpoint_revision": "b" * 40}}
+                (rd / "manifest.json").write_text(json.dumps(rm))
                 runs[str(sd)] = {"run_id": rid, "manifest_sha256": LT.file_sha256(rd / "manifest.json")}
                 sruns.append({"seed": sd, "run_dir": str(rd)})
             sel[cid] = {"technique": tech, "prompt_variant": variant,
@@ -1287,7 +1379,7 @@ class Task22Ratios(Tmp):
         return str(d / "manifest.json"), str(d / "inputs.json")
 
     def result(self, name, arm, medians_ms, host, confirmatory=True, real=True, items=None, edit=None, gguf="f" * 64,
-               shots=0, model="lgbm", technique="classical-temperature"):
+               shots=0, model="lgbm", technique="classical-temperature", chain=None):
         self.n = getattr(self, "n", 0) + 1
         rd = self.root / f"{name}-{self.n}"
         rd.mkdir()
@@ -1304,7 +1396,7 @@ class Task22Ratios(Tmp):
                    {"median_ms": 1.0},
                    "items": {"path": str(items), "sha256": LT.file_sha256(items)},
                    "arm_config": ({"model": model, "run_id": GBT_RUN["run_id"], "run_manifest_sha256": self.gbt_sha}
-                                  if arm == "classical" else {"gguf_sha256": gguf, "shots": shots}),
+                                  if arm == "classical" else self.llm_config(gguf, shots, chain)),
                    "host": {"uname": {"node": h["node"], "machine": h["machine"]}, "cpu_model": h["cpu"],
                             "device_tree_model": h["dt"], "total_memory_bytes": h["mem"]}}
         if edit:
@@ -1321,6 +1413,28 @@ class Task22Ratios(Tmp):
         (rd / "summary.json").write_text(json.dumps(summary, indent=1, sort_keys=True))
         LT.T.write_manifest(rd / "manifest.json", man)
         return str(rd)
+
+    def llm_config(self, gguf, shots, chain=None):
+        """An LLM result's arm_config with its build record embedded: ``chain`` is the build record's provenance
+        (default: the merge of t1-sft seed 0 for the t1-sft GGUF, the pinned base otherwise)."""
+        if chain is None:
+            chain = self.merged_prov(0) if gguf == self.GGUF["t1-sft"] else self.base_prov()
+        rec = {"quant_type": "Q8_0", "outputs": {"q8_0": {"sha256": gguf}}, "provenance": chain}
+        return {"gguf_sha256": gguf, "shots": shots,
+                "build_record": {"path": "/b/build.json", "sha256": LT._canon_sha(rec), "record": rec}}
+
+    @staticmethod
+    def merged_prov(seed, **over):
+        merge = {"training": {"run_id": f"t1-sft-s{seed}", "manifest_sha256": f"{seed}" * 64,
+                              "adapter_sha256": f"{seed + 5}" * 64},
+                 "base": {"repo": "Qwen/Qwen3-1.7B", "revision": "b" * 40}, "files": {"model.safetensors": "c" * 64}}
+        for k, v in over.items():
+            merge[k] = {**merge[k], **v}
+        return {"kind": "merged", "merge": merge, "merge_json_sha256": LT._canon_sha(merge), "confirmatory": True}
+
+    @staticmethod
+    def base_prov(repo="Qwen/Qwen3-1.7B", rev="b" * 40):
+        return {"kind": "base", "repo": repo, "revision": rev, "confirmatory": True}
 
     MEDIANS = {"rpi4": ([1.0, 2.0, 3.0], {"t1-sft": [400.0, 500.0, 600.0], "t1-zeroshot": [300.0]}),
                "jetson_8gb": ([0.5, 0.5, 0.5], {"t1-sft": [40.0, 50.0, 60.0], "t1-zeroshot": [80.0]})}
@@ -1450,11 +1564,73 @@ class Task22Ratios(Tmp):
         self.refused("the result was measured 4shot", self.inputs(**{"rpi4_t1-sft": self.result(
             "r", "llm", [500.0], "rpi4", shots=4, gguf=self.GGUF["t1-sft"])}))
 
+    def chain_refused(self, text, **kw):
+        self.refused(text, self.inputs(**{"rpi4_t1-sft": self.result("r", "llm", [500.0], "rpi4",
+                                                                     gguf=self.GGUF["t1-sft"], **kw)}))
+
+    def test_chain_recorded(self):
+        rec = self.task22(self.inputs())
+        c = rec["machines"]["rpi4"]["llm"]["t1-sft"]["chain"]
+        self.assertEqual((c["kind"], c["seed"], c["training_run_id"], c["adapter_sha256"]),
+                         ("merged", 0, "t1-sft-s0", "5" * 64))
+        self.assertEqual(rec["machines"]["rpi4"]["llm"]["t1-zeroshot"]["chain"],
+                         {"kind": "base", "base": "Qwen/Qwen3-1.7B@" + "b" * 40})
+        self.assertNotIn("record", rec["machines"]["rpi4"]["llm"]["t1-sft"]["build_record"])
+        g, ll = self.inputs(**{f"{m}_t1-sft": self.result(f"{m}-s3", "llm", [50.0], m, gguf=self.GGUF["t1-sft"],
+                                                          chain=self.merged_prov(3)) for m in ("rpi4", "jetson_8gb")})
+        self.assertEqual(self.task22((g, ll))["machines"]["jetson_8gb"]["llm"]["t1-sft"]["chain"]["seed"], 3)
+
+    def test_chain_build_record_must_be_embedded_and_reproduce_its_digest(self):
+        self.chain_refused("carries no build record reproducing its build record sha256",
+                           edit=lambda s: s["arm_config"]["build_record"].pop("record"))
+        self.chain_refused("carries no build record reproducing its build record sha256",
+                           edit=lambda s: s["arm_config"]["build_record"]["record"].update(quant_type="F16"))
+
+    def test_chain_build_record_output_is_the_measured_gguf(self):
+        def other(s):
+            br = s["arm_config"]["build_record"]
+            br["record"]["outputs"]["q8_0"]["sha256"] = "9" * 64
+            br["sha256"] = LT._canon_sha(br["record"])
+        self.chain_refused("is not the build record's Q8_0 output", edit=other)
+
+    def test_chain_trained_arm_needs_a_merged_checkpoint(self):
+        self.chain_refused("is a trained arm (sft) but its GGUF was built from a 'base' checkpoint",
+                           chain=self.base_prov())
+        self.chain_refused("is a trained arm (sft) but its GGUF was built from a 'unverified' checkpoint",
+                           chain={"kind": "unverified", "confirmatory": False})
+
+    def test_chain_merge_copy_reproduces_its_digest(self):
+        prov = self.merged_prov(0)
+        prov["merge_json_sha256"] = "0" * 64
+        self.chain_refused("merge.json copy does not reproduce its merge_json_sha256", chain=prov)
+
+    def test_chain_merge_must_be_a_selected_runs_checkpoint(self):
+        for over in ({"training": {"run_id": "other"}}, {"training": {"adapter_sha256": "9" * 64}},
+                     {"training": {"manifest_sha256": "9" * 64}}):
+            self.chain_refused("is not the checkpoint of any selected validation run of configuration 't1-sft'",
+                               chain=self.merged_prov(0, **over))
+
+    def test_chain_merge_base_is_the_configurations(self):
+        self.chain_refused("the merge's base Qwen/Qwen3-0.6B@" + "b" * 40 + " is not configuration 't1-sft'",
+                           chain=self.merged_prov(0, base={"repo": "Qwen/Qwen3-0.6B"}))
+
+    def test_chain_prompting_arm_needs_the_pinned_base(self):
+        def z(**kw):
+            return self.inputs(**{"rpi4_t1-zeroshot": self.result("z", "llm", [300.0], "rpi4",
+                                                                  gguf=self.GGUF["t1-zeroshot"], **kw)})
+        self.refused("is a prompting arm (prompting-zeroshot) but its GGUF was built from a 'merged' checkpoint",
+                     z(chain=self.merged_prov(0)))
+        self.refused("the GGUF's base snapshot Qwen/Qwen3-0.6B@" + "b" * 40 + " is not configuration 't1-zeroshot'",
+                     z(chain=self.base_prov(repo="Qwen/Qwen3-0.6B")))
+        a = self.analysis_manifest(lambda s: s["t1-zeroshot"].update(base="Qwen/Qwen3-0.6B@" + "b" * 40), name="a10")
+        self.refused("is not configuration 't1-zeroshot'", self.inputs(), analysis=a)
+
     def test_one_gguf_per_configuration(self):
         self.refused("measured different GGUFs", self.inputs(**{"rpi4_t1-sft": self.result(
-            "r", "llm", [500.0], "rpi4", gguf="7" * 64)}))
+            "r", "llm", [500.0], "rpi4", gguf="7" * 64, chain=self.merged_prov(0))}))
         g, ll = self.inputs(arms=("t1-sft", "t1-zeroshot"),
-                            **{f"{m}_t1-zeroshot": self.result(f"{m}-z", "llm", [80.0], m, gguf=self.GGUF["t1-sft"])
+                            **{f"{m}_t1-zeroshot": self.result(f"{m}-z", "llm", [80.0], m, gguf=self.GGUF["t1-sft"],
+                                                                 chain=self.base_prov())
                                for m in ("rpi4", "jetson_8gb")})
         self.refused("two configurations name one GGUF", (g, ll))
 

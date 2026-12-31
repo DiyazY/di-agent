@@ -54,8 +54,24 @@ student's pinned Hub snapshot (`.../snapshots/<revision>` with the revision from
 `tokenizer_pinned: true`; any other source gives `tokenizer_pinned: false`, and a latency run on that build is not
 confirmatory. Pass the same snapshot directory as `latency.py --tokenizer`.
 
+**Provenance.** A trained arm is built from its merged checkpoint (`train/merge_adapter.py`, which writes
+`merge.json`); a prompting arm from the base student's pinned Hub snapshot itself. `build.json` records
+`provenance`: `kind: "merged"` (merge.json must be canonical JSON naming the training run_id, training manifest
+sha256, adapter sha256 and a STUDY.lock base pin, and every built file other than merge.json and the tokenizer files
+must hash exactly to its `files`, else refused; its sha256 and full record are carried, confirmatory only when it says
+so), `kind: "base"` (the checkpoint is a pinned snapshot; repo and revision), or `kind: "unverified"` (anything
+else: built, but `confirmatory: false` with the reason). A latency run lists a non-confirmatory or missing provenance
+among its `confirmatory_reasons`.
+
+```sh
+HF_HUB_OFFLINE=1 ladder-study/.venv-train/bin/python ladder-study/train/merge_adapter.py --run <training run dir> \
+    --out <merged dir> --require-confirmatory
+python ladder-study/deploy/tier1-latency/build_gguf.py --checkpoint <merged dir> ... \
+    --tokenizer-from <the base student's pinned snapshot>
+```
+
 `<dir>` then holds `model-f16.gguf`, `model-Q8_0.gguf`, `build.json` (lock, HEAD, `quant_type`, sha256 of every
-checkpoint file, `tokenizer_files`, `tokenizer_from`, `tokenizer_pinned`, both outputs, `llama-quantize`'s version
+checkpoint file, `tokenizer_files`, `tokenizer_from`, `tokenizer_pinned`, `provenance`, both outputs, `llama-quantize`'s version
 line, which must name the lock commit, the converter interpreter and its `pip freeze` sha256, both commands) and the
 two command logs. `--outtype f16` (tests only) stops before quantising; `latency.py` refuses it.
 
@@ -127,6 +143,13 @@ in `ratios` is descriptive only). Checks here:
   GBT other than `classical-temperature` is not confirmatory;
 - every LLM result is the llm arm of its configuration, of the configuration's prompt variant; one GGUF per
   configuration, the same on both machines, never shared; the same arms on both machines;
+- the provenance chain of every LLM result (`CHAIN_RULE`): its summary embeds the build record (`latency.py llm`
+  records it under `arm_config.build_record.record`), which must reproduce the recorded build-record sha256 and whose
+  Q8_0 output is the measured GGUF; a trained configuration's build must be `kind: "merged"`, its merge.json copy
+  reproducing `merge_json_sha256`, and its training run_id, training manifest sha256 and adapter sha256 equal to
+  `config.lineage` of one of the configuration's selected validation runs (`score_checkpoint.py`), with that run's
+  and the configuration's base; a prompting configuration's build must be `kind: "base"` with the configuration's
+  base, which every selected run has. Anything else is refused; the file records each chain (and the seed matched);
 - machine identity from the results' own host record (`TASK22_MACHINE_RULE`): rpi4 = aarch64 with a device-tree (or
   CPU) model "Raspberry Pi 4..."; jetson_8gb = aarch64, device-tree model containing "Jetson", 6-9 GiB memory (an x86
   host or swapped machines are refused); GBT and LLMs of one machine share a host, the two machines do not;
@@ -135,8 +158,8 @@ in `ratios` is descriptive only). Checks here:
 `confirmatory` is true only when every result is confirmatory under the rules above, each is a `--real-set-run`
 (Task 2.2: "over the real set"), and GBT is `classical-temperature`. Every input's sha256 is recorded; an existing
 `--out` is never overwritten. `host_facts` records `/proc/device-tree/model` for the machine check (results measured
-before it lack the field and must be re-measured). The GGUF build record does not yet name its source checkpoint, so
-the GGUF-to-configuration binding is by configuration id, prompt variant and one digest per configuration.
+before it lack the field and must be re-measured). Results measured before the build record was embedded (or built
+before `provenance` was recorded) are refused by the chain check and must be rebuilt/re-measured.
 
 ## Tests
 

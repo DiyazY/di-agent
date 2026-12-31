@@ -95,7 +95,9 @@ Confirmatory
 ------------
 ``confirmatory: true`` needs all of: a llama-server reporting ``LLAMA_CPP.lock``'s commit; a verified build record
 (``--build-record``: GGUF sha256 = its Q8_0 output, quant type Q8_0, its llama.cpp commit = the lock, the
-``--tokenizer`` files' sha256s = the tokenizer files the build used, and ``tokenizer_pinned`` true); ``--cache-prompt
+``--tokenizer`` files' sha256s = the tokenizer files the build used, ``tokenizer_pinned`` true, and a build
+``provenance`` that is confirmatory: a merged checkpoint whose merge.json says so, or the pinned base snapshot);
+``--cache-prompt
 on``; ``--warmup >= 1``; the default context (``--ctx`` 4096; a prompt that does not fit is refused); ``--ngl 0``, or
 ``--ngl > 0`` with ``--tegrastats``. A failed pin or build-record check is refused unless ``--allow-unpinned``; every
 reason a run is not confirmatory is listed in ``confirmatory_reasons``.
@@ -105,7 +107,8 @@ Server settings: ``--threads`` (default the CPUs this process may use), ``--ngl`
 process group, killed on exit, SIGTERM or SIGINT, and on Linux with ``PR_SET_PDEATHSIG=SIGKILL`` so that even a
 SIGKILLed harness cannot orphan them (macOS has no equivalent). A measured child gets its payload on stdin and returns
 its JSON result on a dedicated pipe (``--result-fd``); its stdout (fd 1) is redirected to stderr. Recorded: the argv, the binary's sha256, ``--version``, ``/props``
-(``build_info``, ``total_slots``, ``default_generation_settings``), the GGUF sha256 and build record, host facts.
+(``build_info``, ``total_slots``, ``default_generation_settings``), the GGUF sha256 and the build record (path, sha256
+and the whole record, so ``ratios`` can follow the chain to the training run, ``CHAIN_RULE``), host facts.
 
 Guards (house style of ``train/classical.py`` / ``train/prompting.py``)
 ---------------------------------------------------------------------
@@ -1012,6 +1015,12 @@ def llm_reasons(a, pinned: bool, problems: list[str], record: dict) -> list[str]
     reasons += problems
     if record.get("tokenizer_pinned") is not True:
         reasons.append("the build's tokenizer files are not a pinned Hub snapshot (tokenizer_pinned false)")
+    prov = record.get("provenance")
+    if not isinstance(prov, dict):
+        reasons.append("the build record has no checkpoint provenance (built before build_gguf.py recorded it)")
+    elif prov.get("confirmatory") is not True:
+        reasons.append(f"the build's checkpoint provenance ({prov.get('kind')!r}) is not confirmatory: "
+                       + ("; ".join(prov.get("not_confirmatory_because") or []) or "no reason recorded"))
     if a.cache_prompt != "on":
         reasons.append("--cache-prompt off")
     ctx = DEFAULT_CTX if a.ctx is None else a.ctx
@@ -1100,7 +1109,8 @@ def measure_llm(a, items: dict, warm: dict, tmp: Path | None) -> dict:
             "arm_config": {"gguf": str(Path(a.gguf).resolve()), "gguf_sha256": gguf_sha,
                            "build_record": {"path": str(Path(a.build_record).resolve()),
                                             "sha256": file_sha256(a.build_record), "problems": problems,
-                                            "tokenizer_pinned": record.get("tokenizer_pinned")},
+                                            "tokenizer_pinned": record.get("tokenizer_pinned"),
+                                            "record": record},
                            "tokenizer": str(Path(a.tokenizer).resolve()),
                            "tokenizer_files": tokenizer_files(a.tokenizer),
                            "chat_template": PR.template_record(tok, False), "shots": a.shots, "shot_ids": shot_ids,
@@ -1334,7 +1344,7 @@ def _selection(analysis_manifest: str, inputs: str, best_llms: str | None) -> di
     try:
         spec = json.loads(Path(inputs).read_bytes())
         configs, gbt_config = spec["configs"], spec["gbt_config"]
-        tiers = {}
+        tiers, run_manifests = {}, {}
         for cid, c in configs.items():
             if cid not in sel:
                 raise Refused(f"ratios: --inputs configuration {cid!r} is not a selected configuration")
@@ -1344,6 +1354,7 @@ def _selection(analysis_manifest: str, inputs: str, best_llms: str | None) -> di
                         or str(json.loads(mb).get("tier")) != str(c["tier"]):
                     raise Refused(f"ratios: --inputs configuration {cid!r} seed {r['seed']}: its run {r['run_dir']} is "
                                   "not the selected run, or not of the configuration's tier")
+                run_manifests.setdefault(cid, {})[str(r["seed"])] = json.loads(mb)
             tiers[cid] = (int(c["tier"]), c["model_class"])
     except Refused:
         raise
@@ -1355,7 +1366,8 @@ def _selection(analysis_manifest: str, inputs: str, best_llms: str | None) -> di
         raise Refused(f"ratios: --inputs gbt_config {gbt_config!r} is not a tier-1 classical configuration")
     out = {"analysis_manifest": {"path": str(Path(analysis_manifest).resolve()), "sha256": msha},
            "inputs": {"path": str(Path(inputs).resolve()), "sha256": file_sha256(inputs)}, "selected": sel,
-           "tier1_llm": tier1_llm, "gbt_config": gbt_config, "arms": tier1_llm, "best_llms_file": None}
+           "tier1_llm": tier1_llm, "gbt_config": gbt_config, "arms": tier1_llm, "best_llms_file": None,
+           "run_manifests": run_manifests, "trained_techniques": AR.TRAINED_TECHNIQUES}
     if best_llms:
         try:
             data = Path(best_llms).read_bytes()
@@ -1404,6 +1416,71 @@ def _bind_llm(sel: dict, cid: str, summary: dict, where: str) -> dict:
     return entry
 
 
+CHAIN_RULE = ("each LLM result's build record is embedded in its summary and reproduces the recorded build record "
+              "sha256 (canonical JSON, as build_gguf.py writes it); its Q8_0 output is the measured GGUF; for a trained "
+              "configuration its provenance is a merged checkpoint whose merge.json (embedded, reproducing its sha256) "
+              "names the training run_id, training manifest sha256 and adapter sha256 of one of the configuration's "
+              "selected validation runs (config.lineage, train/score_checkpoint.py) and that run's base; for a "
+              "prompting configuration its provenance is the pinned base snapshot of the configuration's base, the "
+              "base of every selected run")
+
+
+def _canon_sha(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, indent=1, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _bind_chain(sel: dict, cid: str, summary: dict, where: str) -> dict:
+    """The chain GGUF -> build record -> merge.json -> the selected validation run (``CHAIN_RULE``); returns what
+    the results file records of it. Anything broken is ``Refused``."""
+    ac = summary.get("arm_config") or {}
+    br = ac.get("build_record") or {}
+    rec = br.get("record")
+    if not isinstance(rec, dict) or not isinstance(br.get("sha256"), str) or _canon_sha(rec) != br["sha256"]:
+        raise Refused(f"ratios: {where}: the result carries no build record reproducing its build record sha256 "
+                      f"{str(br.get('sha256'))[:12]}; the GGUF cannot be traced to its checkpoint ({CHAIN_RULE})")
+    q8 = ((rec.get("outputs") or {}).get("q8_0") or {}).get("sha256")
+    if rec.get("quant_type") != "Q8_0" or q8 != ac.get("gguf_sha256"):
+        raise Refused(f"ratios: {where}: the measured GGUF {str(ac.get('gguf_sha256'))[:12]} is not the build record's "
+                      f"Q8_0 output {str(q8)[:12]}")
+    prov = rec.get("provenance") or {}
+    entry = sel["selected"][cid]
+    runs = sel["run_manifests"].get(cid) or {}
+    if entry["technique"] in sel["trained_techniques"]:
+        merge = prov.get("merge")
+        if prov.get("kind") != "merged" or not isinstance(merge, dict):
+            raise Refused(f"ratios: {where}: configuration {cid!r} is a trained arm ({entry['technique']}) but its GGUF "
+                          f"was built from a {prov.get('kind')!r} checkpoint, not a merged one (merge.json)")
+        if _canon_sha(merge) != prov.get("merge_json_sha256"):
+            raise Refused(f"ratios: {where}: the build record's merge.json copy does not reproduce its "
+                          "merge_json_sha256")
+        t, b = merge.get("training") or {}, merge.get("base") or {}
+        mine = (t.get("run_id"), t.get("manifest_sha256"), t.get("adapter_sha256"))
+        base = f"{b.get('repo')}@{b.get('revision')}"
+        for seed, m in sorted(runs.items()):
+            lin = (m.get("config") or {}).get("lineage") or {}
+            if (lin.get("run_id"), lin.get("manifest_sha256"), lin.get("adapter_sha256")) == mine:
+                if base != entry.get("base") or \
+                        f"{lin.get('student_checkpoint_id')}@{lin.get('student_checkpoint_revision')}" != base:
+                    raise Refused(f"ratios: {where}: the merge's base {base} is not configuration {cid!r}'s base "
+                                  f"{entry.get('base')}")
+                return {"kind": "merged", "seed": int(seed), "training_run_id": mine[0],
+                        "training_manifest_sha256": mine[1], "adapter_sha256": mine[2],
+                        "merge_json_sha256": prov["merge_json_sha256"], "base": base}
+        raise Refused(f"ratios: {where}: the GGUF's merged checkpoint (training run {mine[0]!r}, adapter "
+                      f"{str(mine[2])[:12]}) is not the checkpoint of any selected validation run of configuration "
+                      f"{cid!r}")
+    base = f"{prov.get('repo')}@{prov.get('revision')}"
+    if prov.get("kind") != "base":
+        raise Refused(f"ratios: {where}: configuration {cid!r} is a prompting arm ({entry['technique']}) but its GGUF "
+                      f"was built from a {prov.get('kind')!r} checkpoint, not the pinned base snapshot")
+    bad = sorted(s for s, m in runs.items()
+                 if f"{m.get('student_checkpoint_id')}@{m.get('student_checkpoint_revision')}" != base)
+    if base != entry.get("base") or bad or not runs:
+        raise Refused(f"ratios: {where}: the GGUF's base snapshot {base} is not configuration {cid!r}'s base "
+                      f"{entry.get('base')} (selected runs of seed {bad or 'none'} differ)")
+    return {"kind": "base", "base": base}
+
+
 def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms: str | None = None) -> dict:
     """``gbt`` = {machine: dir}, ``llms`` = {machine: {config_id: dir}} for both ``TASK22_MACHINES`` → the Task 2.2
     file: per-arm ratios (LLM median / GBT median, same machine), ``ratios[machine]`` = their minimum."""
@@ -1436,12 +1513,15 @@ def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms
             if gguf.setdefault(cid, sha) != sha or not sha:
                 raise Refused(f"ratios: configuration {cid!r}: the two machines measured different GGUFs "
                               f"({gguf[cid]} vs {sha}); one build per configuration")
+            chain = _bind_chain(sel, cid, ll["summary"], f"{mach} llm {cid}")
             if _host(g["summary"]) != _host(ll["summary"]):
                 raise Refused(f"ratios: {mach}: the GBT and {cid} results come from different hosts "
                               f"({_host(g['summary'])} vs {_host(ll['summary'])}); the ratio is taken on one machine")
             by_arm[mach][cid] = ll["median_ms"] / g["median_ms"]
             rows["llm"][cid] = {"dir": ll["dir"], "model_id": ll["summary"].get("model_id"), "gguf_sha256": sha,
-                                "build_record": (ll["summary"].get("arm_config") or {}).get("build_record"),
+                                "build_record": {k: v for k, v in ((ll["summary"].get("arm_config") or {})
+                                                                   .get("build_record") or {}).items() if k != "record"},
+                                "chain": chain,
                                 "median_ms": ll["median_ms"], "ratio": by_arm[mach][cid], "sha256": ll["sha256"]}
             results.append((f"llm {cid}", ll))
         bad = machine_problem(mach, g["summary"])
@@ -1471,7 +1551,7 @@ def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms
                       "set (the real set) on both machines")
     return {"task": "2.2", "ratios": ratios, "ratios_by_arm": by_arm, "ratio_definition": TASK22_RATIO,
             "plan": TASK22_PLAN, "confirmatory": not why, "not_confirmatory_because": why,
-            "confirmatory_rule": TASK22_CONFIRMATORY, "machine_rule": TASK22_MACHINE_RULE,
+            "confirmatory_rule": TASK22_CONFIRMATORY, "machine_rule": TASK22_MACHINE_RULE, "chain_rule": CHAIN_RULE,
             "analysis_manifest": sel["analysis_manifest"], "inputs": sel["inputs"],
             "best_llm_list": sel["best_llms_file"], "arms_complete": sel["arms"] == sel["tier1_llm"],
             "gbt_config": next(iter(gbt_cfg)), "items_sha256": next(iter(items)), "machines": machines,
