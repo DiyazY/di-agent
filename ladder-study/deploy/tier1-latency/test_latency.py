@@ -918,6 +918,44 @@ class LlmGuards(Tmp):
             rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), record=bad, extra=("--allow-unpinned",))
         self.assertIn("reached the prompts", err)
 
+    def test_gguf_rehashed_after_it_was_served(self):  # review 68 L3: the served file is the hashed file
+        gguf = self.gguf
+        record = self.record()
+
+        class FakeServer:
+            def __init__(self, argv, port, log):
+                self.argv = argv
+
+            def wait_healthy(self):
+                pass
+
+            def stop(self):
+                gguf.write_bytes(b"swapped while served")
+                return {"peak_rss_bytes": 1}
+
+            def kill(self):
+                pass
+
+        class FakeConn_:
+            def __init__(self, port):
+                pass
+
+            def request(self, *a):
+                return 200, {}
+
+            def close(self):
+                pass
+        tok = tiny_lm.tokenizer_for(["x"])
+        mem = {"peak_rss_bytes": 1}
+        with mock.patch.object(LT, "load_tokenizer", return_value=tok), \
+                mock.patch.object(LT, "llm_prompts", return_value=[("x", [1])]), \
+                mock.patch.object(LT, "check_server_tokens", return_value=1), \
+                mock.patch.object(LT, "run_child", return_value=({"rows": [], "predictions": []}, mem)), \
+                mock.patch.object(LT, "Server", FakeServer), mock.patch.object(LT, "ServerConn", FakeConn_):
+            rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), record=record)
+        self.assertEqual(rc, 2)
+        self.assertIn("changed while it was served", err)
+
     def test_val_shots_refused(self):
         rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), extra=("--shots", "4", "--shots-train", self.val))
         self.assertEqual(rc, 2)

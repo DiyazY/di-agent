@@ -485,7 +485,8 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python -m unittest discover -s train -p 'test_m
 ```
 
 - The run is verified by `score_checkpoint.verify_training_run` (whatever scoring refuses, merging refuses).
-- Pinned base at its revision in float32 on the CPU; adapter re-hashed and loaded non-trainable; `merge_and_unload`
+- Pinned base at its revision in float32 on the CPU; the adapter is copied, the copy must hash to the training record,
+  and peft loads the copy non-trainable (what is merged is what was hashed); `merge_and_unload`
   in float32; saved as safetensors in **bfloat16** (the Qwen3 students' published dtype, so the merged checkpoint
   goes through `convert_hf_to_gguf.py --outtype f16` and `Q8_0` exactly as a base build; float16 would add an overflow
   range the base arms do not have). No tokenizer is written: build with `--tokenizer-from` the base's pinned snapshot.
