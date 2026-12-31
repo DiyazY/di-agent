@@ -87,9 +87,12 @@ sha256, every other file was downloaded and its size and git blob sha1 checked a
 re-derives the 0.6B entry byte-identically). A repo or revision without an entry still fails closed: its base builds,
 the tokenizer pin of its builds and its merges are not confirmatory.
 
-**Before the Stage-2 merges:** `merge_adapter.MERGE_ATOL` (1e-4 absolute on logits) is calibrated on the tiny test
-models only; measure the fp32 merged-vs-adapter difference on a real student (0.6B) first. A too-tight bound refuses a
-merge; it cannot pass a wrong one.
+**Merge checks (P-03d):** `merge_adapter.py` merges layer by layer under a weight check. Every LoRA-targeted weight
+must be within float32 rounding of `W + s*(B@A)` computed in float64, every other tensor must be bit-identical to the
+base, and the modules checked must be the modules in the adapter. A logits check against adapter-on-base, within
+`2e-3 + 2e-3 × effect`, follows. Both are calibrated on the real Qwen3-0.6B (`train/README.md`, "Merging a trained
+adapter"); the larger students are not measured yet. `build_gguf.py` builds a checkpoint whose `merge.json` lacks
+`check.weights` (written by the pre-P-03d, logits-only merge) as `kind: "unverified"`, never confirmatory.
 When `LLAMA_CPP.lock` carries `llama_quantize_sha256`, another llama-quantize binary is refused. A latency run lists a non-confirmatory or missing provenance
 among its `confirmatory_reasons`.
 

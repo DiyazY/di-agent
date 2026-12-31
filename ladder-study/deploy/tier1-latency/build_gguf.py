@@ -25,8 +25,11 @@ Steps:
    (``train/merge_adapter.py``) must have it in canonical form (``merge_canonical``) with the training run_id,
    training manifest sha256, adapter sha256 and base repo/revision, every file going into the build other than
    ``merge.json`` and the tokenizer files must hash exactly to its ``files`` (no file missing or extra), and its base
-   must be a STUDY.lock student pin (refused otherwise); recorded as ``kind: "merged"`` with ``merge_json_sha256``
-   and the whole record, confirmatory only when ``merge.json`` says so. A checkpoint that is a pinned Hub snapshot
+   must be a STUDY.lock student pin (refused otherwise). It must also carry the weight-check record
+   (``has_weight_check``: ``check.weights`` with ``modules_checked`` > 0 and the rule, written since P-03d); without
+   it the checkpoint builds as ``kind: "unverified"``, ``confirmatory: false`` (``NO_WEIGHT_CHECK_WHY``). Otherwise
+   it is recorded as ``kind: "merged"`` with ``merge_json_sha256`` and the whole record, confirmatory only when
+   ``merge.json`` says so. A checkpoint that is a pinned Hub snapshot
    (``snapshot_pin``) is ``kind: "base"`` with its repo and revision; the files a load reads (``model_files``: not
    tokenizer, not documentation, ``DOC_WHY``) must hash exactly to ``PINNED_SNAPSHOTS.json``'s entry for the pin (refused otherwise: a directory shaped like the Hub cache is not the
    pinned weights), and without an entry it is ``confirmatory: false`` (bound by its path only). Anything else builds as ``kind: "unverified"``,
@@ -114,6 +117,10 @@ def is_pinned_snapshot(d: Path, pins: dict[str, set[str]]) -> bool:
 MERGE_NAME = "merge.json"  # train/merge_adapter.MERGE_NAME
 MERGE_FIELDS = (("training", "run_id"), ("training", "manifest_sha256"), ("training", "adapter_sha256"),
                 ("base", "repo"), ("base", "revision"))
+WEIGHT_RULE_PREFIX = "every LoRA-targeted Linear"  # train/merge_adapter.WEIGHT_CHECK_RULE starts so (a test binds them)
+NO_WEIGHT_CHECK_WHY = ("merge.json carries no weight-check record (check.weights with modules_checked > 0 and the "
+                       "rule of train/merge_adapter.py since P-03d): written by merge code that checked logits only, "
+                       "so the merged weights are not verified against the adapter")
 UNVERIFIED_WHY = ("the checkpoint is neither a merged checkpoint with merge.json (train/merge_adapter.py) nor a "
                   "STUDY.lock-pinned Hub snapshot: nothing ties its weights to a training run or a base pin")
 
@@ -163,6 +170,18 @@ def merge_canonical(record: dict) -> bytes:
     return json.dumps(record, indent=1, sort_keys=True).encode("utf-8")
 
 
+def has_weight_check(rec: dict) -> bool:
+    """merge.json carries train/merge_adapter.py's weight-check record (P-03d): ``check.weights`` with a positive
+    integer ``modules_checked`` and the weight-check rule."""
+    check = rec.get("check")
+    w = check.get("weights") if isinstance(check, dict) else None
+    if not isinstance(w, dict):
+        return False
+    n, rule = w.get("modules_checked"), w.get("rule")
+    return (isinstance(n, int) and not isinstance(n, bool) and n > 0 and isinstance(rule, str)
+            and rule.startswith(WEIGHT_RULE_PREFIX))
+
+
 def provenance(ckpt: Path, staged_hashes: dict, pins: dict[str, set[str]]) -> dict:
     """Where the checkpoint's weights come from (module docstring, step 3b). ``staged_hashes``: the sha256 of every
     file that goes into the build (``checkpoint_hashes`` of the staged or given directory)."""
@@ -188,6 +207,9 @@ def provenance(ckpt: Path, staged_hashes: dict, pins: dict[str, set[str]]) -> di
         base = rec["base"]
         if base["repo"] not in pins.get(base["revision"], ()):
             raise Refused(f"{mj}: base {base['repo']}@{base['revision']} is not a STUDY.lock student pin")
+        if not has_weight_check(rec):
+            return {"kind": "unverified", "merge_json_sha256": hashlib.sha256(raw).hexdigest(), "confirmatory": False,
+                    "not_confirmatory_because": [NO_WEIGHT_CHECK_WHY]}
         why = list(rec.get("not_confirmatory_because") or [])
         if rec.get("confirmatory") is not True:
             why = [f"the merge is not confirmatory: {r}" for r in why] or ["merge.json does not say confirmatory"]
