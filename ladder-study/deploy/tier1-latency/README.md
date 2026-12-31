@@ -57,8 +57,12 @@ confirmatory. Pass the same snapshot directory as `latency.py --tokenizer`.
 **After-reasoning arms.** A tier-1 distill-reasoning arm is measured as it is scored (D-19(ii)): `latency.py llm
 --reading after-reasoning [--reasoning-cap 2048]` renders thinking on, asks llama-server to generate greedily until
 `</think>` (a preserved stop token; `return_tokens`), then reads the letter at the next position after the template's
-separator with a second request that reuses the slot cache. Both requests are inside the timed span; a reasoning that
-hits the cap counts its full time and is counted in `summary.reasoning`.
+separator with a second request that reuses the slot cache. The reasoning ends on the `</think>` token id, as scoring
+(`GreedyPolicy`) ends it: when the model writes the characters `</think>` as ordinary tokens, the server's stop string
+fires but generation continues from what was generated, with the rest of the cap, until the token, the cap or end of
+turn. All requests are inside the timed span; a reasoning that hits the cap counts its full time and is counted in
+`summary.reasoning`. `ratios` also requires the measurement's separator and chat template sha256 to be the scored
+runs' (`config.separator`, `config.chat_template`).
 
 **Provenance.** A trained arm is built from its merged checkpoint (`train/merge_adapter.py`, which writes
 `merge.json`); a prompting arm from the base student's pinned Hub snapshot itself. `build.json` records
@@ -70,7 +74,14 @@ pin; refused if they do not, `confirmatory: false` without an entry), or `kind: 
 but `confirmatory: false` with the reason). `tokenizer_pinned` also needs the tokenizer snapshot to be the
 checkpoint's base and its files to hash to the pinned entry. Every checkpoint file is re-hashed after conversion
 (a change is refused). `PINNED_SNAPSHOTS.json` holds Qwen3-0.6B only (hashed from the local cache; its LFS blob names
-agree); the 1.7B/4B/8B entries must be filled from the Hub's file listing before their builds can be confirmatory.
+agree). **Qwen3-1.7B, 4B and 8B are not in it yet and fail closed:** their base builds, the tokenizer pin of every
+build of those sizes and their merges (`merge_adapter.py` checks the base snapshot against the same file) are not
+confirmatory until an entry is added, from the snapshot the scored runs loaded (check each blob name against its
+sha256 or git blob sha1) or the Hub's file listing at the pin, with the method recorded.
+
+**Before the Stage-2 merges:** `merge_adapter.MERGE_ATOL` (1e-4 absolute on logits) is calibrated on the tiny test
+models only; measure the fp32 merged-vs-adapter difference on a real student (0.6B) first. A too-tight bound refuses a
+merge; it cannot pass a wrong one.
 When `LLAMA_CPP.lock` carries `llama_quantize_sha256`, another llama-quantize binary is refused. A latency run lists a non-confirmatory or missing provenance
 among its `confirmatory_reasons`.
 
@@ -171,7 +182,9 @@ in `ratios` is descriptive only). Checks here:
   and the configuration's base; a prompting configuration's build must be `kind: "base"` with the configuration's
   base, which every selected run has (with `PINNED_SNAPSHOTS.json`'s files when it has the pin). The build's
   checkpoint files must be merge.json's files. build.json, the GGUF and merge.json are re-hashed from their recorded
-  paths when those exist on the machine running `ratios` (none is required; `verified_from_disk` says which were).
+  paths when those exist on the machine running `ratios` (none is required; each chain lists `rehashed_from_disk` and
+  `embedded_copies_only`: when the edge directories are not mounted, the chain rests on the embedded copies, which are
+  cross-checked against each other and the analysis run's selected runs).
   Anything else is refused; the file records each chain (and the seed matched);
 - `confirmatory` is re-derived from the embedded build, not taken from the result's flag alone: a non-confirmatory
   provenance or merge, an injected merge base, an unpinned tokenizer, build-record problems or an unpinned server each

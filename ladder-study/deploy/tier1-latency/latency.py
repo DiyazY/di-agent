@@ -192,7 +192,10 @@ AFTER_REASONING_RULE = (
     "D-19(ii) as train/score_checkpoint.AFTER_REASONING_RULE scores it, on llama-server: the messages rendered with "
     "the chat template, enable_thinking=True and the generation prompt (token ids sent as the prompt); request 1 "
     "/completion greedy (temperature 0) with n_predict = the reasoning cap, stop [\"</think>\"] with </think> a "
-    "preserved token (so it is rendered and matched) and return_tokens; request 2, only when the reasoning ended with "
+    "preserved token (so it is rendered and matched) and return_tokens; a stop on the characters </think> written as "
+    "ordinary tokens is not the end of the reasoning (scoring stops on the </think> token id only), so generation "
+    "continues from the prompt + the generated ids with the rest of the cap until the </think> token, the cap or end "
+    "of turn; request 2, only when the reasoning ended with "
     "</think>, /completion on the prompt + the generated ids + the chat template's separator ids with n_predict 1 and "
     "n_probs 10 -- tier1_llm.letter_probs on its top 10, as the first-token rule. No </think> within the cap, or end "
     "of turn first: no letter mass (the harness's low-mass rule scores 0.5), counted. Both requests take the run's "
@@ -902,29 +905,53 @@ class ReasoningServerPost(ServerPost):
                                             enable_thinking=True)
         return text, list(self.tok(text, add_special_tokens=False)["input_ids"])
 
-    def generation_body(self, ids: list[int]) -> dict:
-        return {"prompt": ids, "n_predict": self.cap, "temperature": 0, "cache_prompt": self.cache, "stream": False,
+    def generation_body(self, ids: list[int], n: int) -> dict:
+        return {"prompt": ids, "n_predict": n, "temperature": 0, "cache_prompt": self.cache, "stream": False,
                 "return_tokens": True, "stop": [THINK_END], "preserved_tokens": [THINK_END]}
 
     def read_body(self, ids: list[int]) -> dict:
         return {"prompt": ids, "n_predict": 1, "n_probs": self.n_probs, "temperature": 0, "cache_prompt": self.cache,
                 "stream": False}
 
-    def reasoning(self, resp: dict) -> tuple[list[int], bool]:
-        """(the generated ids, whether the reasoning ended with ``</think>``); a response that is neither a stop at
-        ``</think>``, the cap nor an end of turn is refused (its time would not be the scored decision's)."""
-        gen = resp.get("tokens")
-        if not isinstance(gen, list) or not all(isinstance(t, int) for t in gen):
-            raise Refused("llama-server returned no generated token ids (return_tokens ignored?)")
+    def step(self, resp: dict, gen: list[int]) -> str:
+        """One generation response, its tokens already appended to ``gen``: ``"ended"`` (the ``</think>`` token
+        closed the reasoning), ``"done"`` (the cap or an end of turn: no letter), or ``"more"`` (the server stopped
+        on the characters ``</think>`` written as ordinary tokens: scoring stops on the ``</think>`` token id only,
+        so generation continues). Anything else is refused (its time would not be the scored decision's)."""
+        new = resp.get("tokens")
         stop = resp.get("stop_type")
-        if stop == "word" and resp.get("stopping_word") == THINK_END and gen and gen[-1] == self.end_id \
-                and self.end_id not in gen[:-1]:
-            return gen, True
-        if self.end_id not in gen and ((stop == "limit" and len(gen) == self.cap) or stop == "eos"):
-            return gen, False
+        if self.end_id in gen:
+            if gen[-1] == self.end_id and gen.count(self.end_id) == 1 and stop == "word" \
+                    and resp.get("stopping_word") == THINK_END:
+                return "ended"
+        elif stop == "word" and resp.get("stopping_word") == THINK_END and new:
+            return "done" if len(gen) >= self.cap else "more"
+        elif (stop == "limit" and len(gen) == self.cap) or stop == "eos":
+            return "done"
         raise Refused(f"llama-server's reasoning stopped as {stop!r} (word {resp.get('stopping_word')!r}) after "
-                      f"{len(gen)} tokens, {'with' if self.end_id in gen else 'without'} </think>: not a reasoning "
-                      f"ended at </think>, at the cap {self.cap} or at end of turn")
+                      f"{len(gen)} tokens, {'with' if self.end_id in gen else 'without'} the </think> token: not a "
+                      f"reasoning ended at </think>, at the cap {self.cap} or at end of turn")
+
+    def generate(self, ids: list[int]) -> tuple[list[int], bool, list]:
+        """(the generated ids, whether the ``</think>`` token ended them, each request's timings): greedy reasoning
+        until the ``</think>`` token, the cap or end of turn, over as many requests as plain-text ``</think>`` stops
+        take (each continues from the prompt + what was generated; the slot cache makes that a short prefill)."""
+        gen, timings = [], []
+        while True:
+            prompt = ids + gen
+            g = self.conn.completion(self.generation_body(prompt, self.cap - len(gen)))
+            if g.get("tokens_evaluated") != len(prompt):
+                raise Refused(f"llama-server evaluated {g.get('tokens_evaluated')} prompt tokens, the HF tokenizer "
+                              f"rendered {len(prompt)}")
+            new = g.get("tokens")
+            if not isinstance(new, list) or not all(isinstance(t, int) for t in new):
+                raise Refused("llama-server returned no generated token ids (return_tokens ignored?)")
+            gen += new
+            timings.append({"timings": g.get("timings"), "stop_type": g.get("stop_type"), "n_tokens": len(new),
+                            "tokens_cached": g.get("tokens_cached")})
+            state = self.step(g, gen)
+            if state != "more":
+                return gen, state == "ended", timings
 
     def post(self, path: str, body: dict) -> dict:
         if path != "/v1/chat/completions" or body.get("max_tokens") != 1 or body.get("temperature") != 0:
@@ -934,11 +961,7 @@ class ReasoningServerPost(ServerPost):
         r0 = time.perf_counter_ns()
         _, ids = self.prompt(body["messages"])
         render_ns = time.perf_counter_ns() - r0
-        g = self.conn.completion(self.generation_body(ids))
-        if g.get("tokens_evaluated") != len(ids):
-            raise Refused(f"llama-server evaluated {g.get('tokens_evaluated')} prompt tokens, the HF tokenizer "
-                          f"rendered {len(ids)}")
-        gen, ended = self.reasoning(g)
+        gen, ended, steps = self.generate(ids)
         top, rd, first = [], None, {"token": "", "logprob": None}
         if ended:
             full = ids + gen + self.sep_ids
@@ -951,9 +974,10 @@ class ReasoningServerPost(ServerPost):
                 raise Refused("llama-server returned no completion_probabilities (n_probs ignored?)")
             top = [{"token": t["token"], "logprob": float(t["logprob"])} for t in cp[0].get("top_logprobs") or []]
             first = {"token": cp[0].get("token"), "logprob": cp[0].get("logprob")}
-        self.calls.append({"timings": g.get("timings"), "timings_read": rd.get("timings") if rd else None,
-                           "tokens_cached": g.get("tokens_cached"), "tokens_evaluated": g.get("tokens_evaluated"),
-                           "reasoning_tokens": len(gen), "reasoning_ended": ended, "stop_type": g.get("stop_type"),
+        self.calls.append({"timings": steps[0]["timings"], "generation_requests": steps,
+                           "timings_read": rd.get("timings") if rd else None,
+                           "tokens_cached": steps[0]["tokens_cached"], "tokens_evaluated": len(ids),
+                           "reasoning_tokens": len(gen), "reasoning_ended": ended, "stop_type": steps[-1]["stop_type"],
                            "client_render_ns": render_ns})
         return {"choices": [{"message": {"role": "assistant", "content": (rd or {}).get("content", "")},
                              "logprobs": {"content": [{**first, "top_logprobs": top}]}}],
@@ -1621,7 +1645,15 @@ def _arm(sel: dict, cid: str) -> dict:
     cap = next(iter(caps)) if reading == READING_AFTER else None
     if reading == READING_AFTER and (len(caps) != 1 or not isinstance(cap, int) or isinstance(cap, bool)):
         raise Refused(f"ratios: configuration {cid!r}: its after-reasoning runs record reasoning caps {sorted(map(str, caps))}")
-    return {"kind": kind, "reading": reading, "cap": cap, "seeds": sorted(int(k) for k in runs)}
+    out = {"kind": kind, "reading": reading, "cap": cap, "seeds": sorted(int(k) for k in runs)}
+    if reading == READING_AFTER:  # what the measurement must reproduce: the decision position and the template
+        seps = {json.dumps((m.get("config") or {}).get("separator"), sort_keys=True) for m in runs.values()}
+        tpls = {((m.get("config") or {}).get("chat_template") or {}).get("chat_template_sha256") for m in runs.values()}
+        if len(seps) != 1 or len(tpls) != 1 or None in tpls or json.loads(next(iter(seps))) is None:
+            raise Refused(f"ratios: configuration {cid!r}: its after-reasoning runs do not record one separator and one "
+                          "chat template sha256 (config.separator, config.chat_template)")
+        out.update(separator=json.loads(next(iter(seps))), chat_template_sha256=next(iter(tpls)))
+    return out
 
 
 CHAIN_RULE = ("each LLM result's build record is embedded in its summary and reproduces the recorded build record "
@@ -1649,6 +1681,11 @@ def _disk(path, want: str, what: str, where: str) -> bool:
     if file_sha256(path) != want:
         raise Refused(f"ratios: {where}: {what} {path} on this machine does not hash to the recorded {str(want)[:12]}")
     return True
+
+
+def _disk_record(disk: dict) -> dict:
+    return {"verified_from_disk": disk, "rehashed_from_disk": sorted(k for k, v in disk.items() if v),
+            "embedded_copies_only": sorted(k for k, v in disk.items() if not v)}
 
 
 def _bind_chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[dict, list]:
@@ -1680,6 +1717,14 @@ def _chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[d
     if arm["reading"] == READING_AFTER and ac.get("reasoning_cap") != arm["cap"]:
         raise Refused(f"ratios: {where}: reasoning cap {ac.get('reasoning_cap')!r}, the configuration's runs were "
                       f"scored with {arm['cap']!r}")
+    if arm["reading"] == READING_AFTER:
+        if ac.get("separator") != arm["separator"]:
+            raise Refused(f"ratios: {where}: separator {ac.get('separator')!r} at the decision position, the "
+                          f"configuration's runs were scored with {arm['separator']!r}")
+        if (ac.get("chat_template") or {}).get("chat_template_sha256") != arm["chat_template_sha256"]:
+            raise Refused(f"ratios: {where}: chat template sha256 "
+                          f"{(ac.get('chat_template') or {}).get('chat_template_sha256')!r} is not the scored runs' "
+                          f"{arm['chat_template_sha256']!r}")
     prov = rec.get("provenance")
     if not isinstance(prov, dict):
         raise Refused(f"ratios: {where}: the build record has no provenance object")
@@ -1731,8 +1776,7 @@ def _chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[d
                                   f"{lin.get('student_checkpoint_id')}@{lin.get('student_checkpoint_revision')}")
                 return ({"kind": "merged", "seed": int(seed), "training_run_id": mine[0],
                          "training_manifest_sha256": mine[1], "adapter_sha256": mine[2],
-                         "merge_json_sha256": prov["merge_json_sha256"], "base": base, "verified_from_disk": disk},
-                        why)
+                         "merge_json_sha256": prov["merge_json_sha256"], "base": base, **_disk_record(disk)}, why)
         raise Refused(f"ratios: {where}: the GGUF's merged checkpoint (training run {mine[0]!r}, adapter "
                       f"{str(mine[2])[:12]}) is not the checkpoint of any selected validation run of configuration "
                       f"{cid!r}")
@@ -1752,7 +1796,7 @@ def _chain(sel: dict, cid: str, arm: dict, summary: dict, where: str) -> tuple[d
     if pinned is not None and built != {n: h for n, h in pinned.items() if n not in TOKENIZER_FILES}:
         raise Refused(f"ratios: {where}: the build's checkpoint files are not the pinned snapshot's "
                       "(PINNED_SNAPSHOTS.json)")
-    return {"kind": "base", "base": base, "verified_from_disk": disk}, why
+    return {"kind": "base", "base": base, **_disk_record(disk)}, why
 
 
 def task22(gbt: dict, llms: dict, analysis_manifest: str, inputs: str, best_llms: str | None = None) -> dict:

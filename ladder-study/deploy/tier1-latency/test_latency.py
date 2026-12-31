@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -735,18 +736,23 @@ class ReasoningConn:
     """A fake llama-server for the after-reasoning reading: request 1 (``return_tokens``) answers ``gen`` with
     ``stop`` (and ``word``), request 2 the canned top 10; each request sleeps ``delay`` seconds."""
 
-    def __init__(self, gen, stop="word", word="</think>", delay=0.0, read_evaluated=None):
+    def __init__(self, gen, stop="word", word="</think>", delay=0.0, read_evaluated=None, script=None,
+                 gen_evaluated=None):
         self.gen, self.stop, self.word, self.delay, self.read_evaluated = gen, stop, word, delay, read_evaluated
+        self.script, self.gen_evaluated = list(script or []), gen_evaluated  # script: [(tokens, stop), ...]
         self.bodies = []
 
     def completion(self, body):
         self.bodies.append(body)
         time.sleep(self.delay)
         if body.get("return_tokens"):
-            gen = self.gen(body) if callable(self.gen) else list(self.gen)
-            return {"tokens": gen, "stop_type": self.stop, "stopping_word": self.word if self.stop == "word" else "",
-                    "tokens_evaluated": len(body["prompt"]), "tokens_predicted": len(gen or []), "tokens_cached": 0,
-                    "content": "reasoning", "timings": {"prompt_ms": 2.0, "predicted_ms": 3.0}}
+            if self.script:
+                gen, stop = self.script.pop(0)
+            else:
+                gen, stop = (self.gen(body) if callable(self.gen) else list(self.gen)), self.stop
+            return {"tokens": gen, "stop_type": stop, "stopping_word": self.word if stop == "word" else "",
+                    "tokens_evaluated": self.gen_evaluated or len(body["prompt"]), "tokens_predicted": len(gen or []),
+                    "tokens_cached": 0, "content": "reasoning", "timings": {"prompt_ms": 2.0, "predicted_ms": 3.0}}
         r = copy.deepcopy(CANNED)
         r["tokens_evaluated"] = self.read_evaluated if self.read_evaluated is not None else len(body["prompt"])
         return r
@@ -800,6 +806,46 @@ class ReasoningPostUnit(Tmp):
         self.assertEqual(sp.calls[0]["reasoning_tokens"], 3)
         self.assertTrue(sp.calls[0]["reasoning_ended"])
 
+    def test_the_letter_is_read_after_the_separator(self):  # review 70 L51
+        if SNAPSHOT is None:
+            self.skipTest("the cached Qwen3-0.6B tokenizer is needed (a separator that is not empty)")
+        tok = LT.load_tokenizer(str(SNAPSHOT))
+        end = tok.convert_tokens_to_ids("</think>")
+        conn = ReasoningConn([20, end])
+        sp = LT.ReasoningServerPost(tok, conn, True, 8)
+        self.assertEqual(sp.sep, "\n\n")
+        self.assertTrue(sp.sep_ids)
+        be = LT.llm_backend(sp.post, "gguf:x", None)
+        be.ask(self.recs[0]["rendering"], self.P.ACTION_QUESTION, self.P.ACTION_OPTIONS)
+        gen_body, read_body = conn.bodies
+        self.assertEqual(read_body["prompt"], gen_body["prompt"] + [20, end] + sp.sep_ids)
+        self.assertEqual(read_body["prompt"][-len(sp.sep_ids):], sp.sep_ids)
+
+    def test_reader_setup_refusals(self):  # review 70 X6, X10
+        class FakeTok:
+            def __init__(self, think=(1,), text="u</think>XLETTERSENTINEL", merge=True):
+                self.think, self.text, self.merge = list(think), text, merge
+
+            def __call__(self, t, add_special_tokens=False):
+                if t == "</think>":
+                    return {"input_ids": self.think}
+                if self.merge and t.endswith(("XA", "XB", "XC")):
+                    return {"input_ids": [ord(c) for c in t[:-2]] + [999]}  # the separator merges with the letter
+                return {"input_ids": [ord(c) for c in t]}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "</think>" if list(ids) == [1] else "?"
+
+            def apply_chat_template(self, *a, **k):
+                return self.text
+        with self.assertRaisesRegex(LT.Refused, "is not one token of this tokenizer"):
+            LT.reader_setup(FakeTok(think=(1, 2)))
+        with self.assertRaisesRegex(LT.Refused, "merges with option letter 'A'"):
+            LT.reader_setup(FakeTok())
+        with self.assertRaisesRegex(LT.Refused, "does not render a final assistant turn with reasoning"):
+            LT.reader_setup(FakeTok(text="no reasoning here"))
+        self.assertEqual(LT.reader_setup(FakeTok(merge=False)), (1, [88], "X"))
+
     def test_reader_setup_matches_score_checkpoint(self):
         import score_checkpoint as SC
         self.assertEqual(LT.reader_setup(self.tok), SC.reader_setup(self.tok))
@@ -822,17 +868,43 @@ class ReasoningPostUnit(Tmp):
     def test_inconsistent_generation_refused(self):
         e = self.think_end()
         cases = [(lambda b: [20, e, 21], "word"),  # </think> not last
-                 (lambda b: [20, 21], "word"),  # stopped on the word without the token
                  (lambda b: [20] * 3, "limit"),  # "limit" before the cap
                  (lambda b: [20, e], "eos"),  # </think> generated but not stopped on
+                 (lambda b: [], "word"),  # a word stop with nothing generated
                  ]
         for gen, stop in cases:
             with self.assertRaisesRegex(LT.Refused, "not a reasoning ended at </think>"):
                 self.ask(self.rpost(ReasoningConn(gen, stop=stop)))
+        with self.assertRaisesRegex(LT.Refused, "evaluated 3 prompt tokens"):  # review 70 L46
+            self.ask(self.rpost(ReasoningConn([20, e], gen_evaluated=3)))
         with self.assertRaisesRegex(LT.Refused, "no generated token ids"):
             self.ask(self.rpost(ReasoningConn(lambda b: None)))
         with self.assertRaisesRegex(LT.Refused, "at the decision position"):
             self.ask(self.rpost(ReasoningConn([e], read_evaluated=1)))
+
+    def test_plain_text_think_end_continues_as_scoring_does(self):  # review 70 N1
+        """The characters </think> written as ordinary tokens stop the server (a stop string) but not the reasoning
+        (scoring stops on the </think> token id): generation continues from what was generated, with the rest of the
+        cap, until the token, the cap or end of turn, all inside the call."""
+        e = self.think_end()
+        conn = ReasoningConn(None, script=[([20, 21], "word"), ([22, e], "word")])
+        sp = self.rpost(conn, cap=8)
+        a = self.ask(sp)
+        g1, g2, rd = conn.bodies
+        self.assertEqual(g2["prompt"], g1["prompt"] + [20, 21])
+        self.assertEqual((g1["n_predict"], g2["n_predict"]), (8, 6))
+        self.assertEqual(rd["prompt"], g1["prompt"] + [20, 21, 22, e] + sp.sep_ids)
+        self.assertTrue(sp.calls[0]["reasoning_ended"])
+        self.assertEqual((sp.calls[0]["reasoning_tokens"], len(sp.calls[0]["generation_requests"])), (4, 2))
+        self.assertGreater(a["mass"], 0)
+        for script, n_req in (([([20, 21], "word"), ([22], "eos")], 2),  # then end of turn: no letter
+                              ([([20, 21], "word"), ([22] * 6, "limit")], 2),  # then the cap
+                              ([([20] * 4, "word"), ([21] * 4, "word")], 2)):  # the textual stop at the cap itself
+            conn = ReasoningConn(None, script=script)
+            sp = self.rpost(conn, cap=8)
+            self.assertEqual(self.ask(sp)["mass"], 0.0)
+            self.assertEqual(len(conn.bodies), n_req)
+            self.assertFalse(sp.calls[0]["reasoning_ended"])
 
     def test_cap_validated(self):
         with self.assertRaisesRegex(LT.Refused, "--reasoning-cap must be an integer >= 1"):
@@ -971,6 +1043,15 @@ class LlmGuards(Tmp):
         tok = tiny_lm.tokenizer_for([r["rendering"] for r in TC.read_lines(self.val) + TC.read_lines(self.train)])
         with mock.patch.object(LT, "load_tokenizer", return_value=tok):
             rc, err = self.llm(fake_binary(self.root, PINNED_VERSION), extra=("--ctx", "16"))
+        self.assertEqual(rc, 2)
+        self.assertIn("does not fit the longest prompt", err)
+
+    def test_ctx_must_hold_the_reasoning_and_the_decision(self):  # review 70 L49: refused before the server starts
+        tok = tiny_lm.tokenizer_for([r["rendering"] for r in TC.read_lines(self.val) + TC.read_lines(self.train)])
+        with mock.patch.object(LT, "load_tokenizer", return_value=tok), \
+                mock.patch.object(LT, "run_child", side_effect=AssertionError("the run went past the context check")):
+            rc, err = self.llm(fake_binary(self.root, PINNED_VERSION),
+                               extra=("--reading", "after-reasoning", "--reasoning-cap", "4090"))
         self.assertEqual(rc, 2)
         self.assertIn("does not fit the longest prompt", err)
 
@@ -1348,6 +1429,91 @@ def write_merge_record(ckpt: Path, **over) -> dict:
     rec.update(over)
     (ckpt / BG.MERGE_NAME).write_bytes(BG.merge_canonical(rec))
     return rec
+
+
+def chain_checkpoint(path: Path, chain: dict) -> None:
+    """A Qwen3 checkpoint whose greedy next token is a function of the current token (``chain``: id -> next id),
+    saved with the pinned Qwen3-0.6B tokenizer (review 70's real-server probe): attention and MLP outputs zeroed,
+    each chained token's embedding a unit vector the output layer maps to its successor."""
+    import torch
+    from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
+    tok = AutoTokenizer.from_pretrained(str(SNAPSHOT), local_files_only=True)
+    torch.manual_seed(0)
+    cfg = Qwen3Config(vocab_size=len(tok), hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+                      num_attention_heads=4, num_key_value_heads=2, head_dim=16, max_position_embeddings=4096,
+                      eos_token_id=tok.eos_token_id, bos_token_id=None, tie_word_embeddings=False)
+    m = Qwen3ForCausalLM(cfg)
+    with torch.no_grad():
+        for layer in m.model.layers:
+            layer.self_attn.o_proj.weight.zero_()
+            layer.mlp.down_proj.weight.zero_()
+        m.model.norm.weight.fill_(1.0)
+        m.lm_head.weight.zero_()
+        m.model.embed_tokens.weight.mul_(0.01)
+        for k, (a, b) in enumerate(chain.items()):
+            m.model.embed_tokens.weight[a] = 0
+            m.model.embed_tokens.weight[a, k] = 1.0
+            m.lm_head.weight[b, k] = 2.0
+    m.save_pretrained(path)
+    tok.save_pretrained(path)
+
+
+NL, SEP2, THINK_END_ID, IM_END = 198, 271, 151668, 151645  # Qwen3: "\n", "\n\n", </think>, <|im_end|>
+CHAINS = {
+    # after the generation prompt's "\n": "Hmm" " ok" </think>; after the separator "\n\n": "A"
+    "ended": {NL: 80022, 80022: 5394, 5394: THINK_END_ID, SEP2: 32},
+    # "Hmm" then the characters </think> as the plain tokens "</" "think" ">", then end of turn
+    "textual": {NL: 80022, 80022: 522, 522: 26865, 26865: 29, 29: IM_END},
+}
+
+
+@unittest.skipUnless(INTEGRATION, INTEGRATION_SKIP)
+class ReasoningOnTheRealServer(unittest.TestCase):
+    """--reading after-reasoning against llama-server at the pin with deterministic checkpoints (review 70 N1, L51)."""
+
+    def run_chain(self, name):
+        root = Path(self._td.name) / name
+        ck = root / "ck"
+        chain_checkpoint(ck, CHAINS[name])
+        write_merge_record(ck)
+        BG.build(str(ck), LLAMA_CPP_DIR, LLAMA_CPP_PYTHON, str(root / "g"), tokenizer_from=str(SNAPSHOT))
+        train, val = toy_split(root, n_val=4, n_val_scen=2)
+        rc, err = run_main(["llm", "--gguf", str(root / "g" / "model-Q8_0.gguf"),
+                            "--build-record", str(root / "g" / "build.json"), "--tokenizer", str(SNAPSHOT),
+                            "--llama-server", str(Path(LLAMA_CPP_DIR) / "build" / "bin" / "llama-server"),
+                            "--items", val, "--warmup-file", train, "--out", str(root / "o"), "--threads", "2",
+                            "--reading", "after-reasoning", "--reasoning-cap", "16"])
+        self.assertEqual(rc, 0, err)
+        rows = [r for r in TC.read_lines(root / "o" / "latency.jsonl") if not r["warmup"]]
+        return json.loads((root / "o" / "summary.json").read_text()), rows, TC.read_lines(root / "o" / "predictions.jsonl")
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_ended_reasoning_reads_the_letter_after_the_separator(self):
+        s, rows, preds = self.run_chain("ended")
+        self.assertEqual(s["reasoning"]["n_calls_no_end"], 0)
+        for row in rows:
+            for c in row["server"]:
+                self.assertEqual((c["reasoning_tokens"], c["reasoning_ended"], c["stop_type"]), (3, True, "word"))
+                self.assertEqual(c["timings_read"]["prompt_n"], 2)  # the cache: only </think> and "\n\n" prefilled
+        for p in preds:  # "A" after "\n\n" only: read at the scored position, the letter carries the mass
+            self.assertGreater(p["option_mass"], 0.5)
+
+    def test_plain_text_think_end_does_not_end_the_reasoning(self):
+        s, rows, preds = self.run_chain("textual")
+        self.assertEqual(s["reasoning"]["n_calls_no_end"], s["reasoning"]["n_calls"])
+        for row in rows:
+            for c in row["server"]:
+                self.assertFalse(c["reasoning_ended"])
+                self.assertEqual(c["stop_type"], "eos")  # continued past the text stop to the end of turn
+                self.assertEqual([g["stop_type"] for g in c["generation_requests"]], ["word", "eos"])
+                self.assertEqual(c["reasoning_tokens"], 5)
+                self.assertIsNone(c["timings_read"])
+        self.assertTrue(all(p["option_mass"] <= 1e-6 for p in preds))
 
 
 @unittest.skipUnless(INTEGRATION, INTEGRATION_SKIP)
@@ -1873,7 +2039,8 @@ class Task22Ratios(Tmp):
                          ("merged", 0, "t1-sft-s0", "5" * 64))
         self.assertEqual(rec["machines"]["rpi4"]["llm"]["t1-zeroshot"]["chain"],
                          {"kind": "base", "base": "Qwen/Qwen3-1.7B@" + "b" * 40,
-                          "verified_from_disk": {"build_record": False, "gguf": False}})
+                          "verified_from_disk": {"build_record": False, "gguf": False}, "rehashed_from_disk": [],
+                          "embedded_copies_only": ["build_record", "gguf"]})
         self.assertNotIn("record", rec["machines"]["rpi4"]["llm"]["t1-sft"]["build_record"])
         g, ll = self.inputs(**{f"{m}_t1-sft": self.result(f"{m}-s3", "llm", [50.0], m, gguf=self.GGUF["t1-sft"],
                                                           chain=self.merged_prov(3)) for m in ("rpi4", "jetson_8gb")})
@@ -2022,8 +2189,10 @@ class Task22Ratios(Tmp):
                                edit=lambda s: at_paths(s, good))
         g, ll = self.inputs(**{f"{m}_t1-sft": sft(m) for m in ("rpi4", "jetson_8gb")})
         rec = self.task22((g, ll))
-        self.assertEqual(rec["machines"]["rpi4"]["llm"]["t1-sft"]["chain"]["verified_from_disk"],
-                         {"build_record": True, "gguf": True, "merge_json": True})
+        ch = rec["machines"]["rpi4"]["llm"]["t1-sft"]["chain"]
+        self.assertEqual(ch["verified_from_disk"], {"build_record": True, "gguf": True, "merge_json": True})
+        self.assertEqual((ch["rehashed_from_disk"], ch["embedded_copies_only"]),
+                         (["build_record", "gguf", "merge_json"], []))
         gg.write_bytes(b"other")
         self.refused("the GGUF", (g, ll))
         gg.write_bytes(b"gguf bytes")
@@ -2050,6 +2219,8 @@ class Task22Ratios(Tmp):
                 m["technique"] = "distill-reasoning"
                 m["config"]["reading"] = "after-reasoning"
                 m["config"]["decoding"] = {"reasoning_cap": cap}
+                m["config"]["separator"] = dict(self.SEP)
+                m["config"]["chat_template"] = {"chat_template_sha256": "7" * 64, "kwargs": {"enable_thinking": True}}
             if run_edit:
                 run_edit(c, sd, m)
 
@@ -2059,12 +2230,20 @@ class Task22Ratios(Tmp):
                 edit(s)
         return self.analysis_manifest(sel, name=name, run_edit=runs)
 
-    def reasoning_inputs(self, seeds=range(5), cap=2048, medians=None, **over):
+    SEP = {"text": "\n\n", "token_ids": [271], "think_end_id": 151668}
+
+    def reasoning_inputs(self, seeds=range(5), cap=2048, medians=None, edit=None, **over):
+        def measured(s):
+            s["arm_config"]["separator"] = dict(self.SEP)
+            s["arm_config"]["chat_template"] = {"chat_template_sha256": "7" * 64}
+            if edit:
+                edit(s)
         llm_over = {}
         for m in ("rpi4", "jetson_8gb"):
             llm_over[f"{m}_t1-sft"] = [
                 self.result(f"{m}-r{sd}", "llm", [(medians or {}).get((m, sd), 400.0 + sd)], m, gguf=f"{sd + 3}" * 64,
-                            chain=self.merged_prov(sd), reading="after-reasoning", cap=cap) for sd in seeds]
+                            chain=self.merged_prov(sd), reading="after-reasoning", cap=cap, edit=measured)
+                for sd in seeds]
         llm_over.update(over)
         return self.inputs(**llm_over)
 
@@ -2074,7 +2253,8 @@ class Task22Ratios(Tmp):
                      self.inputs(), analysis=a)
         rec = self.task22(self.reasoning_inputs(medians={("rpi4", 3): 100.0, ("jetson_8gb", 1): 20.0}), analysis=a)
         self.assertEqual(rec["arms"]["t1-sft"], {"kind": "trained", "reading": "after-reasoning", "cap": 2048,
-                                                 "seeds": [0, 1, 2, 3, 4]})
+                                                 "seeds": [0, 1, 2, 3, 4], "separator": self.SEP,
+                                                 "chat_template_sha256": "7" * 64})
         r = rec["machines"]["rpi4"]["llm"]["t1-sft"]
         self.assertEqual((r["reading"], r["min_seed"], r["ratio"]), ("after-reasoning", 3, 50.0))
         self.assertEqual(rec["ratios_by_arm"]["jetson_8gb"]["t1-sft"], 40.0)  # min over seeds: 20 ms / 0.5 ms
@@ -2086,8 +2266,10 @@ class Task22Ratios(Tmp):
         self.refused("an after-reasoning arm is measured at every selected seed [0, 1, 2, 3, 4], got [0, 1, 2, 3]",
                      self.reasoning_inputs(seeds=range(4)), analysis=a)
         g, ll = self.reasoning_inputs()
-        ll["rpi4"]["t1-sft"].append(self.result("dup", "llm", [400.0], "rpi4", gguf="3" * 64, chain=self.merged_prov(0),
-                                                reading="after-reasoning", cap=2048))
+        ll["rpi4"]["t1-sft"].append(self.result(
+            "dup", "llm", [400.0], "rpi4", gguf="3" * 64, chain=self.merged_prov(0), reading="after-reasoning", cap=2048,
+            edit=lambda s: s["arm_config"].update(separator=dict(self.SEP),
+                                                  chat_template={"chat_template_sha256": "7" * 64})))
         self.refused("two results of seed 0", (g, ll), analysis=a)
         self.refused("reasoning cap 1024, the configuration's runs were scored with 2048",
                      self.reasoning_inputs(cap=1024), analysis=a)
@@ -2095,6 +2277,18 @@ class Task22Ratios(Tmp):
                                     if c == "t1-sft" and sd == 4 else None)
         self.refused("its selected runs' readings ['after-reasoning', 'first-token'] are not one of",
                      self.reasoning_inputs(), analysis=b)
+
+    def test_after_reasoning_separator_and_template_are_the_scored_runs(self):  # review 70 P15
+        a = self.reasoning_analysis("r5")
+        self.refused("separator {'text': '\\n', 'think_end_id': 151668, 'token_ids': [198]} at the decision position",
+                     self.reasoning_inputs(edit=lambda s: s["arm_config"].update(
+                         separator={"text": "\n", "token_ids": [198], "think_end_id": 151668})), analysis=a)
+        self.refused("chat template sha256 '" + "8" * 64 + "' is not the scored runs'",
+                     self.reasoning_inputs(edit=lambda s: s["arm_config"].update(
+                         chat_template={"chat_template_sha256": "8" * 64})), analysis=a)
+        b = self.reasoning_analysis("r6", run_edit=lambda c, sd, m: m["config"].pop("separator")
+                                    if c == "t1-sft" and sd == 2 else None)
+        self.refused("do not record one separator and one chat template sha256", self.reasoning_inputs(), analysis=b)
 
     def test_first_token_arm_takes_one_result_per_machine(self):  # lead decision 2
         g, ll = self.inputs()
