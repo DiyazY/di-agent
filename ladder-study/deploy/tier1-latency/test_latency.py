@@ -1973,6 +1973,11 @@ class Task22Ratios(Tmp):
         self.refused("its selected runs' techniques ['dpo', 'sft'] are not the configuration's 'sft'", self.inputs(),
                      analysis=a)
         self.assertEqual(set(LT.TRAINED_TIER1), set(__import__("analysis_run").TRAINED_TECHNIQUES))
+        a = self.analysis_manifest(lambda s: s["t1-zeroshot"].update(technique="prompting-constrained"), name="m2e",
+                                   run_edit=lambda c, sd, m: m.update(technique="prompting-constrained")
+                                   if c == "t1-zeroshot" else None)
+        self.refused("technique 'prompting-constrained' with 0 of 1 selected runs a scored checkpoint is neither",
+                     self.inputs(), analysis=a)  # an unregistered prompting variant (round-2 survivor L23b)
 
     def test_confirmatory_rederived_from_the_embedded_build(self):  # review 68 M3 / probe P2
         def sft(m, **kw):
