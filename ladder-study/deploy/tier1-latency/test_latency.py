@@ -1408,6 +1408,28 @@ class LlamaCppIntegration(unittest.TestCase):
         self.assertEqual(m["harness_summary"]["sha256"], LT.file_sha256(o1 / "harness_summary.json"))
         self.assertTrue((o1 / "server.log").stat().st_size > 0)
 
+    def test_after_reasoning_reading_on_the_real_server(self):
+        """--reading after-reasoning against llama-server at the pin: the generation request is accepted (stop at
+        </think> as a preserved token, return_tokens), every call is recorded with its reasoning, and the span covers
+        it. The random checkpoint rarely closes its reasoning within the cap, so most calls end at the cap or end of
+        turn (no letter mass, counted)."""
+        rc, err = self.llm("rr", extra=("--reading", "after-reasoning", "--reasoning-cap", "8"))
+        self.assertEqual(rc, 0, err)
+        s = json.loads((self.root / "rr" / "summary.json").read_text())
+        ac = s["arm_config"]
+        self.assertEqual((ac["reading"], ac["reasoning_cap"]), ("after-reasoning", 8))
+        self.assertEqual(ac["separator"]["think_end_id"], LT.load_tokenizer(str(SNAPSHOT)).convert_tokens_to_ids("</think>"))
+        r = s["reasoning"]
+        self.assertGreaterEqual(r["n_calls"], 6)
+        self.assertLessEqual(r["max_tokens"], 8)
+        rows = [x for x in TC.read_lines(self.root / "rr" / "latency.jsonl") if not x["warmup"]]
+        for row in rows:
+            for c in row["server"]:
+                self.assertIn(c["stop_type"], ("word", "limit", "eos"))
+                self.assertEqual(c["reasoning_ended"], c["stop_type"] == "word")
+                gen_ms = c["timings"]["prompt_ms"] + c["timings"]["predicted_ms"]
+                self.assertGreaterEqual(row["latency_ms"], gen_ms)
+
     def test_4shot_and_cache_off(self):
         rc, err = self.llm("r4", extra=("--shots", "4", "--shots-train", self.train, "--cache-prompt", "off"))
         self.assertEqual(rc, 0, err)
@@ -1667,7 +1689,7 @@ class Task22Ratios(Tmp):
                  "base": {"repo": "Qwen/Qwen3-1.7B", "revision": "b" * 40, "injected": False},
                  "files": {"model.safetensors": "c" * 64}, "confirmatory": True, "not_confirmatory_because": []}
         for k, v in over.items():
-            merge[k] = {**merge[k], **v}
+            merge[k] = {**merge[k], **v} if isinstance(merge.get(k), dict) and isinstance(v, dict) else v
         return {"kind": "merged", "merge": merge, "merge_json_sha256": LT._canon_sha(merge), "confirmatory": True}
 
     @staticmethod
@@ -1866,6 +1888,196 @@ class Task22Ratios(Tmp):
                      z(chain=self.base_prov(repo="Qwen/Qwen3-0.6B")))
         a = self.analysis_manifest(lambda s: s["t1-zeroshot"].update(base="Qwen/Qwen3-0.6B@" + "b" * 40), name="a10")
         self.refused("is not configuration 't1-zeroshot'", self.inputs(), analysis=a)
+
+    # --- review 68 survivors and Medium items, review 67 M1 ---------------------------------------
+
+    def test_merged_base_must_be_the_configurations(self):  # L13: merge base == lineage base != entry base
+        a = self.analysis_manifest(lambda s: s["t1-sft"].update(base="Qwen/Qwen3-0.6B@" + "b" * 40), name="l13",
+                                   run_edit=lambda c, sd, m: m.update(student_checkpoint_id="Qwen/Qwen3-0.6B")
+                                   if c == "t1-sft" else None)
+        self.refused("the merge's base Qwen/Qwen3-1.7B@" + "b" * 40 + " is not configuration 't1-sft''s base "
+                     "Qwen/Qwen3-0.6B@", self.inputs(), analysis=a)
+
+    def test_merged_base_must_be_its_validation_runs(self):  # L14: merge base == entry base != lineage base
+        def lin(c, sd, m):
+            if c == "t1-sft" and sd == 0:
+                m["config"]["lineage"]["student_checkpoint_id"] = "Qwen/Qwen3-0.6B"
+        a = self.analysis_manifest(name="l14", run_edit=lin)
+        self.refused("is not its validation run's base Qwen/Qwen3-0.6B@", self.inputs(), analysis=a)
+
+    def test_prompting_runs_must_all_be_on_the_gguf_base(self):  # L15
+        a = self.analysis_manifest(name="l15", run_edit=lambda c, sd, m: m.update(student_checkpoint_id="Other/X")
+                                   if c == "t1-zeroshot" else None)
+        self.refused("configuration 't1-zeroshot''s selected run(s) of seed ['0'] are not on the GGUF's base",
+                     self.inputs(), analysis=a)
+
+    def test_an_arm_without_selected_runs_refused(self):  # L17: "runs": [] in --inputs
+        a = self.analysis_manifest(spec_edit=lambda sp: sp["configs"]["t1-zeroshot"].update(runs=[]), name="l17")
+        self.refused("configuration 't1-zeroshot': no selected run in --inputs", self.inputs(), analysis=a)
+
+    def test_arm_kind_from_the_selected_runs(self):  # review 68 M2 / probe P3
+        a = self.analysis_manifest(lambda s: s["t1-sft"].update(technique="sft-lora"), name="m2a",
+                                   run_edit=lambda c, sd, m: m.update(technique="sft-lora") if c == "t1-sft" else None)
+        g, ll = self.inputs(**{f"{m}_t1-sft": self.result(f"{m}-b", "llm", [50.0], m, gguf=self.GGUF["t1-sft"],
+                                                          chain=self.base_prov()) for m in ("rpi4", "jetson_8gb")})
+        self.refused("technique 'sft-lora' with 5 of 5 selected runs a scored checkpoint is neither a trained nor a "
+                     "prompting arm", (g, ll), analysis=a)
+        a = self.analysis_manifest(lambda s: s["t1-sft"].update(technique="prompting-zeroshot"), name="m2b",
+                                   run_edit=lambda c, sd, m: m.update(technique="prompting-zeroshot")
+                                   if c == "t1-sft" else None)
+        self.refused("technique 'prompting-zeroshot' with 5 of 5 selected runs a scored checkpoint", self.inputs(),
+                     analysis=a)
+        a = self.analysis_manifest(name="m2c", run_edit=lambda c, sd, m: m["config"].pop("lineage")
+                                   if c == "t1-sft" and sd == 1 else None)
+        self.refused("technique 'sft' with 4 of 5 selected runs a scored checkpoint", self.inputs(), analysis=a)
+        a = self.analysis_manifest(name="m2d", run_edit=lambda c, sd, m: m.update(technique="dpo")
+                                   if c == "t1-sft" and sd == 2 else None)
+        self.refused("its selected runs' techniques ['dpo', 'sft'] are not the configuration's 'sft'", self.inputs(),
+                     analysis=a)
+        self.assertEqual(set(LT.TRAINED_TIER1), set(__import__("analysis_run").TRAINED_TECHNIQUES))
+
+    def test_confirmatory_rederived_from_the_embedded_build(self):  # review 68 M3 / probe P2
+        def sft(m, **kw):
+            return self.result(f"{m}-c", "llm", [500.0 if m == "rpi4" else 50.0], m, gguf=self.GGUF["t1-sft"], **kw)
+        cases = {
+            "build provenance 'merged' not confirmatory": dict(chain={**self.merged_prov(0), "confirmatory": False}),
+            "the merge is not confirmatory: x": dict(chain=self.merged_prov(
+                0, confirmatory=False, not_confirmatory_because=["x"])),
+            "the merge's base was injected (True)": dict(chain=self.merged_prov(0, base={"injected": True})),
+            "the build's tokenizer is not pinned": dict(record_edit=lambda r: r.update(tokenizer_pinned=False)),
+            "the GGUF/tokenizer were not the build record's: p": dict(
+                edit=lambda s: s["arm_config"]["build_record"].update(problems=["p"])),
+            "llama-server was not at LLAMA_CPP.lock's commit": dict(edit=lambda s: s["arm_config"].update(pinned=False)),
+        }
+        for text, kw in cases.items():
+            rec = self.task22(self.inputs(**{"rpi4_t1-sft": sft("rpi4", **kw)}))
+            self.assertFalse(rec["confirmatory"], text)
+            self.assertTrue(any(text in r for r in rec["not_confirmatory_because"]), (text, rec["not_confirmatory_because"]))
+
+    def test_merge_files_are_the_built_checkpoint(self):  # review 68 M4(a) / probe P1
+        self.chain_refused("the build's checkpoint files are not merge.json's files",
+                           record_edit=lambda r: r["checkpoint_sha256"].update({"model.safetensors": "d" * 64}))
+        with mock.patch.object(BG, "pinned_files", return_value={"model.safetensors": "9" * 64}):
+            self.refused("the build's checkpoint files are not the pinned snapshot's", self.inputs())
+
+    def test_recorded_files_rehashed_from_disk_when_present(self):  # review 68 M4(b)
+        bj, gg, ck = self.root / "build.json", self.root / "m.gguf", self.root / "merged"
+        ck.mkdir()
+        gg.write_bytes(b"gguf bytes")
+
+        def at_paths(s, good=True):
+            br = s["arm_config"]["build_record"]
+            br["path"], s["arm_config"]["gguf"] = str(bj), str(gg)
+            br["record"]["checkpoint"] = str(ck)
+            br["record"]["outputs"]["q8_0"]["sha256"] = s["arm_config"]["gguf_sha256"] = LT.file_sha256(gg)
+            br["sha256"] = LT._canon_sha(br["record"])
+            bj.write_text(json.dumps(br["record"], indent=1, sort_keys=True) if good else "{}")
+            (ck / "merge.json").write_bytes(BG.merge_canonical(br["record"]["provenance"]["merge"]) if good else b"{}")
+
+        def sft(m, good=True):
+            return self.result(f"{m}-d", "llm", [500.0 if m == "rpi4" else 50.0], m, gguf=self.GGUF["t1-sft"],
+                               edit=lambda s: at_paths(s, good))
+        g, ll = self.inputs(**{f"{m}_t1-sft": sft(m) for m in ("rpi4", "jetson_8gb")})
+        rec = self.task22((g, ll))
+        self.assertEqual(rec["machines"]["rpi4"]["llm"]["t1-sft"]["chain"]["verified_from_disk"],
+                         {"build_record": True, "gguf": True, "merge_json": True})
+        gg.write_bytes(b"other")
+        self.refused("the GGUF", (g, ll))
+        gg.write_bytes(b"gguf bytes")
+        good_merge = (ck / "merge.json").read_bytes()
+        (ck / "merge.json").write_bytes(b"{}")
+        self.refused("merge.json " + str(ck / "merge.json"), (g, ll))
+        (ck / "merge.json").write_bytes(good_merge)
+        self.refused("build.json", self.inputs(**{"rpi4_t1-sft": sft("rpi4", good=False)}))
+
+    def test_malformed_provenance_refused_not_a_traceback(self):  # probe P9
+        def bad(value):
+            def ed(r):
+                r["provenance"] = value
+            return ed
+        self.chain_refused("the build record has no provenance object", record_edit=bad("merged"))
+        self.chain_refused("malformed build record or provenance (AttributeError",
+                           record_edit=lambda r: r["provenance"].update(merge={**r["provenance"]["merge"], "base": "x"},
+                                                                        merge_json_sha256=LT._canon_sha(
+                                                                            {**r["provenance"]["merge"], "base": "x"})))
+
+    def reasoning_analysis(self, name, cap=2048, edit=None, run_edit=None):
+        def runs(c, sd, m):
+            if c == "t1-sft":
+                m["technique"] = "distill-reasoning"
+                m["config"]["reading"] = "after-reasoning"
+                m["config"]["decoding"] = {"reasoning_cap": cap}
+            if run_edit:
+                run_edit(c, sd, m)
+
+        def sel(s):
+            s["t1-sft"]["technique"] = "distill-reasoning"
+            if edit:
+                edit(s)
+        return self.analysis_manifest(sel, name=name, run_edit=runs)
+
+    def reasoning_inputs(self, seeds=range(5), cap=2048, medians=None, **over):
+        llm_over = {}
+        for m in ("rpi4", "jetson_8gb"):
+            llm_over[f"{m}_t1-sft"] = [
+                self.result(f"{m}-r{sd}", "llm", [(medians or {}).get((m, sd), 400.0 + sd)], m, gguf=f"{sd + 3}" * 64,
+                            chain=self.merged_prov(sd), reading="after-reasoning", cap=cap) for sd in seeds]
+        llm_over.update(over)
+        return self.inputs(**llm_over)
+
+    def test_after_reasoning_arm_measured_as_scored(self):  # review 67 M1 / 68 H1 / probe P4
+        a = self.reasoning_analysis("r1")
+        self.refused("measured with reading 'first-token'; configuration 't1-sft' was scored 'after-reasoning'",
+                     self.inputs(), analysis=a)
+        rec = self.task22(self.reasoning_inputs(medians={("rpi4", 3): 100.0, ("jetson_8gb", 1): 20.0}), analysis=a)
+        self.assertEqual(rec["arms"]["t1-sft"], {"kind": "trained", "reading": "after-reasoning", "cap": 2048,
+                                                 "seeds": [0, 1, 2, 3, 4]})
+        r = rec["machines"]["rpi4"]["llm"]["t1-sft"]
+        self.assertEqual((r["reading"], r["min_seed"], r["ratio"]), ("after-reasoning", 3, 50.0))
+        self.assertEqual(rec["ratios_by_arm"]["jetson_8gb"]["t1-sft"], 40.0)  # min over seeds: 20 ms / 0.5 ms
+        self.assertEqual(sorted(r["seeds"]), ["0", "1", "2", "3", "4"])
+        self.assertTrue(rec["confirmatory"], rec["not_confirmatory_because"])
+
+    def test_after_reasoning_needs_every_seed_once_and_the_cap(self):  # lead decision 2
+        a = self.reasoning_analysis("r2")
+        self.refused("an after-reasoning arm is measured at every selected seed [0, 1, 2, 3, 4], got [0, 1, 2, 3]",
+                     self.reasoning_inputs(seeds=range(4)), analysis=a)
+        g, ll = self.reasoning_inputs()
+        ll["rpi4"]["t1-sft"].append(self.result("dup", "llm", [400.0], "rpi4", gguf="3" * 64, chain=self.merged_prov(0),
+                                                reading="after-reasoning", cap=2048))
+        self.refused("two results of seed 0", (g, ll), analysis=a)
+        self.refused("reasoning cap 1024, the configuration's runs were scored with 2048",
+                     self.reasoning_inputs(cap=1024), analysis=a)
+        b = self.reasoning_analysis("r3", run_edit=lambda c, sd, m: m["config"].update(reading="first-token")
+                                    if c == "t1-sft" and sd == 4 else None)
+        self.refused("its selected runs' readings ['after-reasoning', 'first-token'] are not one of",
+                     self.reasoning_inputs(), analysis=b)
+
+    def test_first_token_arm_takes_one_result_per_machine(self):  # lead decision 2
+        g, ll = self.inputs()
+        ll["rpi4"]["t1-sft"] = [ll["rpi4"]["t1-sft"], self.result("x", "llm", [500.0], "rpi4", gguf=self.GGUF["t1-sft"])]
+        self.refused("a first-token arm takes one result per machine, got 2", (g, ll))
+        g, ll = self.inputs()
+        ll["rpi4"]["t1-sft"] = [ll["rpi4"]["t1-sft"]] * 2
+        self.refused("one result directory given twice", (g, ll))
+        g, ll = self.inputs()
+        ll["rpi4"]["t1-sft"] = [ll["rpi4"]["t1-sft"]]  # a one-element list is the same input
+        self.assertEqual(self.task22((g, ll))["ratios"], {"rpi4": 150.0, "jetson_8gb": 100.0})
+
+    def test_cli_takes_one_llm_per_seed(self):
+        a = self.reasoning_analysis("r4")
+        g, ll = self.reasoning_inputs()
+        argv = ["ratios", "--analysis-manifest", a[0], "--inputs", a[1],
+                "--gbt", f"rpi4={g['rpi4']}", "--gbt", f"jetson_8gb={g['jetson_8gb']}"]
+        for m in ("rpi4", "jetson_8gb"):
+            argv += ["--llm", f"{m}=t1-zeroshot={ll[m]['t1-zeroshot']}"]
+            for d in ll[m]["t1-sft"]:
+                argv += ["--llm", f"{m}=t1-sft={d}"]
+        rc, err = run_main(argv + ["--out", str(self.root / "r.json")])
+        self.assertEqual(rc, 0, err)
+        rc, err = run_main(argv + ["--llm", f"rpi4=t1-sft={ll['rpi4']['t1-sft'][0]}", "--out", str(self.root / "s.json")])
+        self.assertEqual(rc, 2)
+        self.assertIn("given twice", err)
 
     def test_one_gguf_per_configuration(self):
         self.refused("measured different GGUFs", self.inputs(**{"rpi4_t1-sft": self.result(

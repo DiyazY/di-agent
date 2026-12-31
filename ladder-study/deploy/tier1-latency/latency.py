@@ -10,8 +10,10 @@ of one tier-1 arm on one machine.
         --tokenizer <tokenizer dir the build used> --llama-server <llama.cpp>/build/bin/llama-server \
         --items <split>/tier1/val.jsonl --warmup-file <split>/tier1/train.jsonl --out <dir> \
         [--shots 0|4 --shots-train <split>/tier1/train.jsonl] [--cache-prompt on|off] [--threads N] \
-        [--ngl 0|99 --tegrastats /usr/bin/tegrastats] [--ctx 4096] [--warmup 3] [--allow-unpinned]
-    # Task 2.2 results file (eval/analysis_run.py's h1_latency_results) from four saved result directories
+        [--ngl 0|99 --tegrastats /usr/bin/tegrastats] [--ctx 4096] [--warmup 3] [--allow-unpinned] \
+        [--reading first-token|after-reasoning [--reasoning-cap 2048]]
+    # Task 2.2 results file (eval/analysis_run.py's h1_latency_results) from the saved result directories
+    # (an after-reasoning arm: one --llm per selected seed and machine; SEED_RULE)
     python ladder-study/deploy/tier1-latency/latency.py ratios --analysis-manifest results/stage1/manifest.json \
         --inputs results/stage1/inputs.json \
         --gbt rpi4=<dir> --gbt jetson_8gb=<dir> --llm rpi4=<config id>=<dir> --llm jetson_8gb=<config id>=<dir> \
@@ -57,6 +59,12 @@ symmetric step: turning the record into the model's input).
   ``post_sampling_probs`` defaults to false; a probability 0 is sent as the lowest float, not null),
   ``content``, ``tokens_evaluated`` (prompt tokens; must equal the HF count), ``tokens_predicted``, ``tokens_cached``
   and ``timings`` (``cache_n``, ``prompt_n``, ``prompt_ms``, ``predicted_n``, ``predicted_ms``), secondary.
+* **after-reasoning** (``--reading after-reasoning``, ``ReasoningServerPost``, ``AFTER_REASONING_RULE``): a tier-1
+  distill-reasoning arm is scored after its own reasoning (D-19(ii), ``train/score_checkpoint.AfterReasoningBackend``),
+  so its decision is measured the same way: thinking on, greedy generation until ``</think>`` (``--reasoning-cap``,
+  default 2048 as scoring), then the letter at the position after ``</think>`` and the template's separator. Two
+  ``/completion`` requests per call, both inside the span; a reasoning that hits the cap counts its full time and is
+  counted (``reasoning``). ``ratios`` binds each arm's reading to its selected runs' ``config.reading``.
 * **Prompt identity** (pre-pass, outside the span, server running): every prompt the run will send is rendered with the
   HF tokenizer, must survive decode -> encode, and must tokenise to the same ids on the server (``POST /tokenize`` with
   ``add_special`` and ``parse_special`` true, as ``/completion`` tokenises); a mismatch is refused.
