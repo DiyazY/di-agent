@@ -135,6 +135,38 @@ class TestMerge(Tier1Fixture):
             self.assertRefused(lambda: self.merge(run), "the adapter changed while it was merged")
         self.assertFalse((self.root / "merged").exists())
 
+    def test_the_loaded_copy_rehashed_after_merging(self):
+        run = self.run_dir()
+        made, real_mkdtemp, real_logits = [], MA.tempfile.mkdtemp, MA.logits
+
+        def mkdtemp(*a, **k):
+            made.append(real_mkdtemp(*a, **k))
+            return made[-1]
+        calls = []
+
+        def tamper(model, ids):  # the copy peft loaded changes while the merged model is computed
+            calls.append(1)
+            if len(calls) == 3:
+                (Path(made[0]) / "adapter" / "late.txt").write_text("x")
+            return real_logits(model, ids)
+        with mock.patch.object(MA.tempfile, "mkdtemp", side_effect=mkdtemp), \
+                mock.patch.object(MA, "logits", side_effect=tamper):
+            self.assertRefused(lambda: self.merge(run), "the adapter changed while it was merged")
+
+    def test_peft_loads_the_hashed_copy_not_the_run(self):  # review 68 L2
+        import peft
+        run = self.run_dir()
+        real, seen = peft.PeftModel.from_pretrained, []
+
+        def spy(model, path, *a, **k):
+            seen.append(Path(path).resolve())
+            return real(model, path, *a, **k)
+        with mock.patch.object(peft.PeftModel, "from_pretrained", side_effect=spy):
+            self.merge(run)
+        self.assertEqual(len(seen), 1)
+        self.assertNotEqual(seen[0], (run / "adapter").resolve())
+        self.assertTrue(seen[0].name == "adapter" and seen[0].parent.name.startswith("merge-adapter-"), seen)
+
     def test_adapter_rehashed_before_merge_json_is_written(self):  # review 68 M6
         run = self.run_dir()
         real = MA.file_hashes
