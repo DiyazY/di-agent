@@ -2225,6 +2225,12 @@ class Task22Ratios(Tmp):
                      "selected [], listed twice [3])", self.inputs(),
                      analysis=self.analysis_manifest(spec_edit=twice, name="s3"))
 
+        def again(sp):  # every selected seed listed, one of them twice
+            sp["configs"]["t1-sft"]["runs"].append(dict(sp["configs"]["t1-sft"]["runs"][2]))
+        self.refused("seeds [0, 1, 2, 2, 3, 4] are not the selected runs' seeds [0, 1, 2, 3, 4] (missing [], not "
+                     "selected [], listed twice [2])", self.inputs(),
+                     analysis=self.analysis_manifest(spec_edit=again, name="s5"))
+
         def extra(sp):
             sp["configs"]["t1-zeroshot"]["runs"].append({"seed": 7, "run_dir": sp["configs"]["t1-zeroshot"]["runs"][0]
                                                          ["run_dir"]})
