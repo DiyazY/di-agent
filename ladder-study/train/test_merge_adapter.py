@@ -34,7 +34,7 @@ import loop as L  # noqa: E402
 import prompting as PR  # noqa: E402
 
 
-PER_LAYER = ("left_out", "double_scale", "float16", "float16_update", "off64ulp", "nan")
+PER_LAYER = ("left_out", "double_scale", "float16", "float16_update", "off64ulp", "nan", "bfloat16_param")
 
 
 @contextlib.contextmanager
@@ -46,7 +46,7 @@ def tampered_merge(how, module=None):
     about 400x the bound and 1.6e-4 in the logits), ``off64ulp`` moves every entry by 64 float32 ulps of
     ``|W| + (r+2)*s*(|B|@|A|)`` (always between about 30x and 150x the bound: past the true bound, inside a 1000x
     looser one), ``nan`` puts a NaN in entry [0, 0]. Whole model (``MA._unload``): ``non_target`` moves
-    ``model.norm.weight`` by one float32 ulp, ``extra_key`` registers a persistent buffer. Yields a dict that receives
+    ``model.norm.weight`` by one float32 ulp (``bfloat16_param`` per layer stores the merged weight as bfloat16), ``extra_key`` registers a persistent buffer. Yields a dict that receives
     the modules tampered with."""
     import torch
     real_merge, real_unload, seen = MA._merge_layer, MA._unload, {"modules": []}
@@ -74,6 +74,8 @@ def tampered_merge(how, module=None):
                 w.copy_((w.double() + 64 * MA._ulp32(m)).float())
             elif how == "nan":
                 w[0, 0] = float("nan")
+            elif how == "bfloat16_param":  # the merged weight stored in another dtype
+                layer.get_base_layer().weight = torch.nn.Parameter(w.detach().bfloat16(), requires_grad=False)
         seen["modules"].append(name)
 
     def unload(peft_model):
@@ -243,6 +245,10 @@ class TestMerge(Tier1Fixture):
     def test_weight_check_refuses_an_update_added_in_float16(self):
         self.assert_weight_refused("float16_update")
 
+    def test_weight_check_refuses_a_merged_weight_of_another_dtype(self):  # review r2: M17
+        msg, modules = self.merge_refusal("bfloat16_param")
+        self.assertIn(f"weight check: {modules[0]}.weight is torch.bfloat16", msg)
+
     def test_weight_check_refuses_a_nan(self):
         self.assertIn("by up to nan", self.assert_weight_refused("nan"))
 
@@ -395,6 +401,14 @@ class TestMerge(Tier1Fixture):
         self.assertIn("aLoRA does not support merging.", err.getvalue())
         self.assertFalse((self.root / "m-ni").exists())
 
+    def test_a_merge_peft_refuses_is_a_refusal(self):  # review r2 L6: peft's own merge guard (gptq, replication)
+        from peft.tuners.lora import LoraModel
+        run = self.run_dir()
+        with mock.patch.object(LoraModel, "_check_merge_allowed",
+                               side_effect=ValueError("Cannot merge LORA layers when the model is gptq quantized")):
+            self.assertRefused(lambda: self.merge(run), "peft refuses to merge this adapter: Cannot merge LORA layers")
+        self.assertFalse((self.root / "merged").exists())
+
     def test_tensor_hash_covers_dtype_and_shape(self):  # review r2 L7
         import torch
         x = torch.arange(6, dtype=torch.bfloat16)
@@ -510,6 +524,12 @@ class TestMerge(Tier1Fixture):
             rc = MA.main(["--run", "x", "--out", str(self.root / "m")])
         self.assertEqual(rc, 2)
         self.assertIn("merge_adapter: OSError: disk gone", err.getvalue())
+        err = io.StringIO()  # review r2 L6: a NotImplementedError from anywhere in peft is a refusal, not a traceback
+        with contextlib.redirect_stderr(err), \
+                mock.patch.object(MA, "merge", side_effect=NotImplementedError("aLoRA does not support merging.")):
+            rc = MA.main(["--run", "x", "--out", str(self.root / "m")])
+        self.assertEqual(rc, 2)
+        self.assertIn("merge_adapter: NotImplementedError: aLoRA does not support merging.", err.getvalue())
 
     def pinned_file(self, entry):
         self._pins = getattr(self, "_pins", 0) + 1
