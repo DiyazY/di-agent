@@ -494,35 +494,72 @@ HF_HUB_OFFLINE=1 .venv-train/bin/python -m unittest discover -s train -p 'test_m
   `deploy/tier1-latency/PINNED_SNAPSHOTS.json` (missing, other sha256 or an unpinned extra file refuses; a size with
   no entry is recorded unpinned and the merge is not confirmatory).
 - Checks (each refuses):
-  - **Weights (the primary guard).** The LoRA factors are read from the hashed copy; the adapter must be plain LoRA
-    (no rsLoRA, DoRA, rank/alpha patterns), so the scale is `lora_alpha / r`, and every peft LoRA layer must report
-    it. The modules peft wrapped must be exactly the modules in the adapter file. After `merge_and_unload` each
-    targeted weight is compared with `e = W + s*(B@A)` computed in float64:
-    `|merged - e| <= 1.01 * 2^-24 * (|e| + (r+1)*s*(|B|@|A|)) + 2^-149`. That is the float32 rounding bound of
-    peft's `W += (B@A)*s`, about one ulp of the weight when the update is small. Every other tensor must be
-    bit-identical to the base.
+  - **Weights (the primary guard).**
+    - The LoRA factors are read from the hashed copy.
+    - The adapter must be plain LoRA, so the scale is `lora_alpha / r`, and every peft LoRA layer must report it.
+      Refused: rsLoRA, DoRA, rank/alpha patterns, fan_in_fan_out, LoRA bias, modules_to_save,
+      layers_to_transform/pattern, aLoRA, QALoRA, BD-LoRA, Arrow, KaSA, MonteCLoRA, layer replication,
+      target_parameters, trainable tokens, weight tying, Megatron, and any `init_lora_weights` other than
+      true/false/gaussian.
+    - The modules peft wrapped must be exactly the modules in the adapter file.
+    - peft merges one layer at a time (`LoraLayer.merge`). Each layer's base weight is cloned just before its merge,
+      and the merged weight is compared with `e = W + s*(B@A)` computed in float64:
+      `|merged - e| <= 1.01 * 2^-24 * (|e| + (r+2)*s*(|B|@|A|)) + 2^-149`. This is the float32 rounding bound of
+      peft's `W += (B@A)*s`; the `r+2` covers torch rounding a non-dyadic `s` to float32 before it multiplies. It is
+      about one ulp of the weight when the update is small. The clone is then dropped.
+    - The modules checked must be the modules in the adapter.
+    - `unload()` gives the model `merge_and_unload()` would (a test compares their state dicts). Its state-dict keys
+      must equal the base's, and every other tensor must be bit-identical to the base.
+    - A merge peft refuses or cannot do (e.g. aLoRA's `NotImplementedError`) exits 2 with a message.
+    - Peak extra memory on the real 0.6B is +0.38 GiB (it was +2.00 GiB when every targeted weight was cloned up
+      front).
   - **Logits (end to end).** The merged float32 logits must match adapter-on-base on 4 synthetic token sequences
-    within **1e-2** absolute.
+    within **2e-3 + 2e-3 × effect**, where effect = max |adapter-on-base − base| logits.
   - The saved checkpoint reloaded must equal the merged model cast to bfloat16, tensor by tensor.
   - The adapter is re-hashed after merging.
 
-  The bfloat16 cast's logit deviation is recorded, not checked. `merge.json` records the modules checked, the worst
-  weight deviation (absolute, in ulps, and as a fraction of the bound) and the largest update.
-- Calibrated on the real Qwen3-0.6B at its pin (CPU, float32, all-linear LoRA with B ~ N(0, s)).
-  `RealModelMerge` in `test_merge_adapter.py` reruns the measurement; it is skipped when the snapshot is not cached
-  or with `MERGE_SKIP_REAL_MODEL=1`.
+  The bfloat16 cast's logit deviation is recorded, not checked. `merge.json` records the logits tolerance and the
+  effect. For the weights it records the modules checked, the worst module by fraction of the bound (with its
+  deviation absolute and in ulps), the largest deviation and ulps over all modules, and the largest update.
+  `deploy/tier1-latency/build_gguf.py` builds a checkpoint whose merge.json lacks the weight-check record as
+  `unverified`.
+- Calibrated on the real Qwen3-0.6B at its pin (CPU, float32, all-linear LoRA with alpha = 2r and B ~ N(0, s)).
+  `RealModelMerge` in `test_merge_adapter.py` reruns parts of the measurement; it is skipped when the snapshot is not
+  cached or with `MERGE_SKIP_REAL_MODEL=1`. Logits, as max |merged − adapter-on-base| (left out = layer 14
+  `mlp.down_proj` not folded in):
 
-  | case | logit diff (merged vs adapter-on-base) | weight check |
+  | r | s | effect | honest | tolerance | left out |
+  |---|---|---|---|---|---|
+  | 16 | 0.002 | 1.18 | 1.4e-4 | 4.4e-3 | 3.5e-2 |
+  | 16 | 0.02 | 9.09 | 1.8e-4 | 2.0e-2 | 0.41 |
+  | 16 | 0.2 | 29.1 | 1.02e-2 | 6.0e-2 | 22.9 |
+  | 16 | 0.5 | 26.3 | 1.85e-2 | 5.5e-2 | 25.9 |
+  | 16 | 1.0 | 24.7 | 7.3e-3 | 5.1e-2 | 26.5 |
+  | 64 | 0.002 | 2.03 | 1.8e-4 | 6.1e-3 | 7.5e-2 |
+  | 64 | 0.02 | 20.2 | 3.3e-4 | 4.2e-2 | 1.38 |
+  | 64 | 0.2 | 23.0 | 9.4e-3 | 4.8e-2 | 25.5 |
+  | 64 | 0.5 | 24.8 | 6.4e-3 | 5.2e-2 | 26.4 |
+  | 64 | 1.0 | 27.3 | 4.7e-3 | 5.7e-2 | 29.1 |
+
+  Other seeds (P-03d lead and adversarial review, r=16) gave honest 1.64e-2 at s=0.3 and 2.53e-2 at s=1.0, and left
+  out 3.3e-2 at s=0.002. Every honest case in the table passes with at least a 2.9x margin. The adversarial 2.53e-2
+  passes with about 2x, if its effect is near the 24.7–27.3 measured at s=1.0. Every left-out case is refused with at
+  least a 7.9x margin. The honest error is not monotonic in s, so the tolerance grows with the adapter's effect
+  instead of being one absolute number: the old 1e-4 refused every honest merge, and 1e-2 refused honest merges of
+  larger adapters.
+
+  Weight check, r=16, s=0.02 unless stated:
+
+  | case | logit diff | weight check |
   |---|---|---|
-  | honest, r=16, s = 0.002 / 0.02 / 0.2 | 1.4e-4 / 2.3e-4 / 4.0e-3 (lead's run: 1.6e-4 / 3.2e-4 / 6.1e-3) | passes, at most 0.95 of the bound |
-  | honest, r=64, s = 0.02 / 0.2 | 4.4e-4 / 6.2e-3 (lead's run: 1.1e-3 at s=0.02) | passes, at most 0.31 of the bound |
-  | layer 14 `mlp.down_proj` left out, r=16 | 0.43 at s=0.02 (lead's run: 3.3e-2 / 0.55 / 18.3 at s = 0.002 / 0.02 / 0.2) | refused, about 1e6x the bound |
-  | layer 14 `mlp.down_proj` at 2x scale, r=16, s=0.02 | 0.43 | refused, about 1e6x the bound |
-  | layer 14 `mlp.down_proj` rounded through float16 (a reduced-precision merge), r=16, s=0.02 | 1.1e-3 (passes the logits check) | refused, 5.6e3x the bound |
-  | its update added after rounding through float16, r=16, s = 0.002 / 0.02 | 1.6e-4 / 1.9e-4 (as small as honest noise) | refused, 380x / 431x the bound |
+  | honest, r=16/64, s = 0.002 to 0.2 | see above | passes, 0.31–0.95 of the bound |
+  | layer 14 `mlp.down_proj` left out | 0.41 | refused, about 1e6x the bound |
+  | layer 14 `mlp.down_proj` at 2x scale | 0.43 | refused, about 1e6x the bound |
+  | layer 14 `mlp.down_proj` rounded through float16 | 1.1e-3 (passes the logits check) | refused, 5.6e3x the bound |
+  | its update added after rounding through float16, s = 0.002 / 0.02 | 1.6e-4 / 1.9e-4 (as small as honest noise) | refused, 380x / 431x the bound |
 
-  Only the weight check sees the reduced-precision cases. The old 1e-4 logits tolerance refused every honest merge. 1e-2 passes the largest honest value with a 1.6x margin
-  and sits 3.3x below the smallest wrong one.
+  Only the weight check sees the reduced-precision cases. A module left out of a very small adapter would also fall
+  under the logits tolerance: below about s = 1.2e-4, by linear extrapolation from s = 0.002.
 - `merge.json` (canonical JSON): training run_id, run_dir, manifest sha256, adapter sha256 (before and after), base
   repo/revision and whether it was injected, dtypes, sha256 of every merged file, the check, torch/transformers/peft
   versions, git commit/dirty, and `confirmatory` (`score_checkpoint.confirmatory_status` plus an injected base or a

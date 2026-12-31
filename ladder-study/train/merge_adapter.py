@@ -16,7 +16,7 @@ DPO/GRPO run's warm-start parent verified); whatever it refuses is refused here,
 Steps: the pinned base is loaded at its exact revision (``from_pretrained(repo, revision=<40-hex>)``) in float32 on
 the CPU; the adapter is copied to a temporary directory, the copy must hash to ``training.adapter_sha256``, and peft
 loads the copy (non-trainable, eval mode), so what is merged is what was hashed;
-``merge_and_unload()`` folds ``B @ A * scale`` into the base weights in float32; the merged model is saved as
+peft folds ``B @ A * scale`` into the base weights in float32, one layer at a time (below); the merged model is saved as
 safetensors in ``SAVE_DTYPE`` (``SAVE_DTYPE_WHY``); the copy and the run's adapter are re-hashed after merging and
 the run's adapter again before ``merge.json`` is written (a change is refused).
 
@@ -27,21 +27,30 @@ another sha256, or the snapshot holds an unpinned one (an extra weight shard); t
 recorded ``pinned: false`` and the merge is not confirmatory (as a base build of that size is not).
 
 Weight check (``WEIGHT_CHECK_RULE``, the primary guard): before peft loads the adapter, the LoRA factors are read
-from the hashed copy (``adapter_model.safetensors``: every tensor must be a ``lora_A``/``lora_B`` pair of one module),
-the base weights of those modules are cloned and every other base tensor is hashed. The adapter config must be plain
-LoRA (no rsLoRA, DoRA, rank/alpha patterns, fan_in_fan_out, LoRA bias or modules_to_save), so the scale is
+from the hashed copy (``adapter_model.safetensors``: every tensor must be a ``lora_A``/``lora_B`` pair of one module)
+and every base tensor the adapter does not target is hashed (dtype, shape and bytes). The adapter config must be plain
+LoRA: none of ``UNSUPPORTED_CONFIG`` (rsLoRA, DoRA, rank/alpha patterns, fan_in_fan_out, LoRA bias, modules_to_save,
+layers_to_transform/pattern, aLoRA, QALoRA, BD-LoRA, Arrow, KaSA, MonteCLoRA, layer replication, target_parameters,
+trainable tokens, weight tying, Megatron) and ``init_lora_weights`` in ``PLAIN_INITS``, so the scale is
 ``lora_alpha / r``; every peft LoRA layer must report that scale, and the set of modules peft wrapped must equal the
-set of modules in the adapter file (none missing, none extra). After ``merge_and_unload()`` every targeted weight is
-recomputed in float64, ``e = W + s*(B@A)``, and the merged float32 weight must satisfy, entry by entry,
-``|merged - e| <= 1.01 * u * (|e| + (r+1) * s * (|B|@|A|)) + 2**-149`` with ``u = 2**-24``
-(``WEIGHT_BOUND_WHY``); every other tensor must be bit-identical to the base and the state-dict keys unchanged. ``merge.json`` records the modules
-checked, the worst deviation (absolute, in float32 ulps of ``|W| + s*(|B|@|A|)``, and as a fraction of the bound)
-and the largest update ``|s*(B@A)|`` (the check is not vacuous when the update is many bounds wide).
+set of modules in the adapter file (none missing, none extra). The merge is peft's own, one layer at a time
+(``merge_checked``): each layer's base weight is cloned, the layer merged (``LoraLayer.merge``), its merged float32
+weight compared entry by entry with ``e = W + s*(B@A)`` computed in float64,
+``|merged - e| <= 1.01 * u * (|e| + (r+2) * s * (|B|@|A|)) + 2**-149`` with ``u = 2**-24`` (``WEIGHT_BOUND_WHY``),
+and the clone dropped, so the extra memory is one module, not the model. The modules checked must be the modules in
+the adapter. ``unload()`` then gives the model ``merge_and_unload()`` would (a test compares the two); its state-dict
+keys must equal the base's and every tensor the adapter does not target must be bit-identical to the base. A merge
+peft refuses (``ValueError``) or cannot do (``NotImplementedError``) is a refusal. ``merge.json`` records the modules
+checked, the worst module by fraction of the bound (with its deviation in float32 ulps of ``|W| + s*(|B|@|A|)`` and
+absolute), the largest deviation and ulps over all modules, and the largest update ``|s*(B@A)|`` (the check is not
+vacuous when the update is many bounds wide).
 
 Logits check (``MERGE_CHECK_RULE``, end to end): on ``N_PROMPTS`` synthetic token sequences (fixed seed, ids drawn
 from the vocabulary; no data file is read) the merged float32 model's logits must equal the adapter-on-base model's
-within ``MERGE_ATOL`` (absolute, max over every position and vocabulary entry), else refused. ``MERGE_ATOL`` is
-calibrated on the real Qwen3-0.6B at its STUDY.lock pin (``MERGE_ATOL_WHY``). The saved checkpoint is then
+within ``MERGE_ATOL + MERGE_RTOL * effect`` (max over every position and vocabulary entry; effect = max
+|adapter-on-base - base| logits), else refused. The tolerance is calibrated on the real Qwen3-0.6B at its STUDY.lock
+pin (``MERGE_ATOL_WHY``): every honest merge measured passes and every merge with one module left out is refused. The
+weight check is the exact guard; this one sees what the state dict cannot. The saved checkpoint is then
 reloaded and its tensors must equal the merged model's cast to ``SAVE_DTYPE`` exactly (else refused); the logit
 deviation the cast costs is recorded (``check.saved_max_abs_logit_diff``), not a guard: llama.cpp converts the saved
 weights to f16 and then Q8_0 exactly as it converts a base checkpoint.
@@ -94,37 +103,58 @@ SAVE_DTYPE_WHY = ("the Qwen3 students are published in bfloat16 (their config.js
 N_PROMPTS = 4
 PROMPT_LEN = 16
 PROMPT_SEED = 0
-MERGE_ATOL = 1e-2
+MERGE_ATOL = 2e-3
+MERGE_RTOL = 2e-3
 MERGE_ATOL_WHY = ("measured on the real Qwen3-0.6B at its STUDY.lock pin (CPU, float32, the study's all-linear LoRA "
-                  "with B ~ N(0, s)): an honest merge differs from adapter-on-base by 1.6e-4 / 3.2e-4 / 6.1e-3 at "
-                  "r=16 and s = 0.002 / 0.02 / 0.2 (adapter effect 1.3 / 13.9 / 26.9 logits) and by 1.1e-3 at r=64, "
-                  "s=0.02 (float32 reassociation through 28 layers; it grows with the adapter); one module left "
-                  "unmerged (layer 14 mlp.down_proj) differs by 3.3e-2 / 0.55 / 18.3; re-measured (other seed): 1.4e-4 / "
-                  "2.3e-4 / 4.0e-3 at r=16, 4.4e-4 / 6.2e-3 at r=64 and s = 0.02 / 0.2. 1e-2 passes the largest "
-                  "honest value 1.6x over and sits 3.3x under the smallest wrong one; the weight check is the exact "
-                  "guard")
+                  "with alpha = 2r and B ~ N(0, s), seed 1; effect = max |adapter-on-base - base| logits; honest = "
+                  "max |merged - adapter-on-base|; left out = layer 14 mlp.down_proj not folded in). "
+                  "r=16, s = 0.002 / 0.02 / 0.2 / 0.5 / 1.0: effect 1.18 / 9.09 / 29.1 / 26.3 / 24.7, honest "
+                  "1.4e-4 / 1.8e-4 / 1.02e-2 / 1.85e-2 / 7.3e-3, left out 3.5e-2 / 0.41 / 22.9 / 25.9 / 26.5. "
+                  "r=64, same s: effect 2.03 / 20.2 / 23.0 / 24.8 / 27.3, honest 1.8e-4 / 3.3e-4 / 9.4e-3 / "
+                  "6.4e-3 / 4.7e-3, left out 7.5e-2 / 1.38 / 25.5 / 26.4 / 29.1. Other seeds (P-03d lead and "
+                  "adversarial review, r=16): honest 1.64e-2 at s=0.3 and 2.53e-2 at s=1.0, left out 3.3e-2 at "
+                  "s=0.002 (effect 1.29). The honest error is float32 reassociation through 28 layers, grows with "
+                  "the adapter and is not monotonic in s, so the tolerance is MERGE_ATOL + MERGE_RTOL * effect: "
+                  "2e-3 + 2e-3 * effect passes every honest case above with at least a 2.9x margin (2.53e-2 at "
+                  "about 2x, if its effect is near the 24.7-27.3 measured at s=1.0) and refuses every left-out case "
+                  "with at least 7.9x (3.5e-2 against 4.4e-3 at effect 1.18); a module left out of an adapter below "
+                  "about s = 1.2e-4 (linear extrapolation) would pass it. The weight check is the exact guard; this is "
+                  "the end-to-end sanity bound (what the state "
+                  "dict cannot show: config, non-persistent buffers, leftover hooks)")
 MERGE_CHECK_RULE = (f"{N_PROMPTS} synthetic sequences of {PROMPT_LEN} token ids (torch.Generator seed {PROMPT_SEED}, "
                     "uniform over the vocabulary); logits of the merged float32 model vs the float32 base with the "
-                    f"adapter loaded: max |difference| <= {MERGE_ATOL} (calibrated on the real Qwen3-0.6B, "
-                    f"MERGE_ATOL_WHY); the saved {SAVE_DTYPE} checkpoint reloaded equals the merged model cast to "
-                    f"{SAVE_DTYPE} tensor by tensor")
+                    f"adapter loaded: max |difference| <= {MERGE_ATOL} + {MERGE_RTOL} * effect, effect = max "
+                    "|adapter-on-base - base| logits (calibrated on the real Qwen3-0.6B, MERGE_ATOL_WHY); the saved "
+                    f"{SAVE_DTYPE} checkpoint reloaded equals the merged model cast to {SAVE_DTYPE} tensor by tensor")
 U32 = 2.0 ** -24  # float32 unit roundoff
 WEIGHT_SLACK = 1.01
 SUBNORMAL = 2.0 ** -149  # float32's smallest spacing: the relative bound does not hold for subnormal results
-WEIGHT_BOUND_WHY = ("peft merges in float32 as W += (B@A) * s: the r-term product has error <= gamma_r * (|B|@|A|) "
-                    "in any summation order (FMA or not), the multiply by s one rounding, the add one more, so "
-                    "|merged - e| <= u*|e| + (1+u)*gamma_(r+1)*s*(|B|@|A|) with gamma_n = n*u/(1-n*u); the factor 1.01 "
+WEIGHT_BOUND_WHY = ("peft merges each layer in float32 as W += (B@A) * s, s a Python float that torch rounds to "
+                    "float32 before it multiplies: the r-term product has error <= gamma_r * (|B|@|A|) in any "
+                    "summation order (FMA or not), rounding s to float32 one more relative u, the multiply one more, "
+                    "the add one more, so |merged - e| <= u*|e| + (1+u)*gamma_(r+2)*s*(|B|@|A|) with gamma_n = "
+                    "n*u/(1-n*u) (r+1 suffices when s is a power of two, as alpha = 2r gives; a non-dyadic s such as "
+                    "0.3/2 needs r+2: an honest merge cancelling W reached 1.07x of the r+1 bound). The factor 1.01 "
                     "covers gamma's denominator and the float64 rounding of e (about 2**-29 of the bound), 2**-149 a "
-                    "subnormal result. Not "
-                    "k*ulp(|e|) alone: where W and s*(B@A) cancel, |e| is small but the update's rounding is not. "
-                    "When the update is small against W the bound is about one ulp of the weight, and it is nearly "
-                    "attained: honest merges of the real 0.6B (r=16/64) reach 0.31-0.95 of it, at most 5.7 ulp of "
-                    "|W| + s*(|B|@|A|); a module left out or folded at 2x scale exceeds it about 1e6 times")
-WEIGHT_CHECK_RULE = ("every LoRA-targeted Linear: the merged float32 weight vs e = W + s*(B@A) in float64, W the "
-                     "cloned base weight, A and B from the hashed adapter copy, s = lora_alpha/r (rsLoRA off): "
-                     f"|merged - e| <= {WEIGHT_SLACK} * 2**-24 * (|e| + (r+1)*s*(|B|@|A|)) + 2**-149 entry by entry; the "
-                     "modules peft wrapped == the modules in the adapter file; every other tensor bit-identical to "
-                     "the base (sha256 of its bytes), the state-dict keys unchanged")
+                    "subnormal result. Not k*ulp(|e|) alone: where W and s*(B@A) cancel, |e| is small but the "
+                    "update's rounding is not. When the update is small against W the bound is about one ulp of the "
+                    "weight and the u*|e| term is attained up to the slack (0.989 measured with every weight x1e4); "
+                    "honest merges of the real 0.6B (r=16/64, alpha=2r) reach 0.31-0.95 of it, at most 5.7 ulp of "
+                    "|W| + s*(|B|@|A|); a module left out or folded at 2x scale exceeds it about 1e6 times, a module "
+                    "rounded through float16 5.6e3 times, an update added in float16 380-446 times")
+WEIGHT_CHECK_RULE = ("every LoRA-targeted Linear, merged one layer at a time: the merged float32 weight vs e = W + "
+                     "s*(B@A) in float64, W the layer's base weight cloned just before its merge, A and B from the "
+                     "hashed adapter copy, s = lora_alpha/r (plain LoRA only): "
+                     f"|merged - e| <= {WEIGHT_SLACK} * 2**-24 * (|e| + (r+2)*s*(|B|@|A|)) + 2**-149 entry by entry; "
+                     "the modules peft wrapped == the modules in the adapter file == the modules checked; every other "
+                     "tensor bit-identical to the base (sha256 of its dtype, shape and bytes), the state-dict keys "
+                     "unchanged")
+UNSUPPORTED_CONFIG = ("use_rslora", "use_dora", "fan_in_fan_out", "lora_bias", "rank_pattern", "alpha_pattern",
+                      "modules_to_save", "layers_to_transform", "layers_pattern", "alora_invocation_tokens",
+                      "use_qalora", "use_bdlora", "arrow_config", "kasa_config", "monteclora_config",
+                      "layer_replication", "target_parameters", "trainable_token_indices", "ensure_weight_tying",
+                      "megatron_config")
+PLAIN_INITS = (True, False, "gaussian")  # init_lora_weights values whose load leaves the base weights untouched
 ADAPTER_PREFIX = "base_model.model."  # peft's saved key prefix: base_model.model.<module>.lora_{A,B}.weight
 
 
@@ -250,21 +280,26 @@ def _tensor_sha256(t) -> str:
 
 
 def base_snapshot(base, modules) -> dict:
-    """Before peft touches the base: the targeted weights cloned (float32), every other state-dict tensor hashed."""
+    """Before peft touches the base: every state-dict tensor the adapter does not target, hashed, and the targeted
+    weights' shapes (they are cloned one at a time during the merge, not here)."""
     sd = base.state_dict()
     targets = {f"{m}.weight" for m in modules}
     missing = sorted(t for t in targets if t not in sd or sd[t].dim() != 2)
     if missing:
         raise Refused(f"the adapter has factors for modules the base has no Linear weight for: {missing[:5]}")
-    return {"weights": {k: sd[k].detach().float().clone() for k in sorted(targets)},
+    return {"targets": {k: tuple(sd[k].shape) for k in sorted(targets)},
             "hashes": {k: _tensor_sha256(v) for k, v in sd.items() if k not in targets}}
 
 
-def lora_modules(peft_model) -> set:
-    """The modules peft wrapped with a LoRA layer, named as in the base."""
+def lora_layers(peft_model) -> dict:
+    """The modules peft wrapped with a LoRA layer, named as in the base: ``{name: layer}``."""
     from peft.tuners.lora import LoraLayer
-    return {n[len(ADAPTER_PREFIX):] if n.startswith(ADAPTER_PREFIX) else n
+    return {n[len(ADAPTER_PREFIX):] if n.startswith(ADAPTER_PREFIX) else n: mod
             for n, mod in peft_model.named_modules() if isinstance(mod, LoraLayer)}
+
+
+def lora_modules(peft_model) -> set:
+    return set(lora_layers(peft_model))
 
 
 def module_set_check(in_file: set, wrapped: set) -> None:
@@ -275,13 +310,14 @@ def module_set_check(in_file: set, wrapped: set) -> None:
 
 
 def lora_scale(peft_model) -> float:
-    """``lora_alpha / r`` from the loaded adapter config, refused unless it is plain LoRA; every LoRA layer must
-    report that scale (what peft multiplies by when it merges)."""
+    """``lora_alpha / r`` from the loaded adapter config, refused unless it is plain LoRA (``UNSUPPORTED_CONFIG``
+    unset, ``init_lora_weights`` in ``PLAIN_INITS``); every LoRA layer must report that scale and r."""
     from peft.tuners.lora import LoraLayer
     cfg = peft_model.peft_config["default"]
-    unsupported = [k for k in ("use_rslora", "use_dora", "fan_in_fan_out", "lora_bias", "rank_pattern",
-                               "alpha_pattern", "modules_to_save", "layers_to_transform")
-                   if getattr(cfg, k, None)]
+    unsupported = [k for k in UNSUPPORTED_CONFIG if getattr(cfg, k, None)]
+    init = getattr(cfg, "init_lora_weights", True)
+    if not any(init is v or (isinstance(v, str) and init == v) for v in PLAIN_INITS):
+        unsupported.append(f"init_lora_weights={init!r}")
     if unsupported:
         raise Refused(f"weight check: the adapter config sets {unsupported}; the check covers plain LoRA with "
                       "scale lora_alpha / r only")
@@ -296,99 +332,148 @@ def lora_scale(peft_model) -> float:
 
 
 def _ulp32(x):
-    """The float32 ulp of non-negative float64 values (the subnormal spacing below the normal range)."""
+    """The float32 ulp of non-negative float64 values (2**-149, the subnormal spacing, below the normal range and
+    at 0)."""
     import torch
     _, e = torch.frexp(x)
-    return torch.ldexp(torch.ones_like(x), (e - 24).clamp(min=-149))
+    u = torch.ldexp(torch.ones_like(x), (e - 24).clamp(min=-149))
+    return torch.where(x == 0, torch.full_like(x, SUBNORMAL), u)
 
 
-def weight_check(merged, snap: dict, factors: dict, scale: float) -> dict:
-    """``WEIGHT_CHECK_RULE`` on the merged model; refuses naming the module and its deviation."""
+def check_module(name: str, got, W, A, B, scale: float) -> dict:
+    """One merged weight against ``e = W + s*(B@A)`` (``WEIGHT_CHECK_RULE``); refuses naming the module."""
     import torch
+    k = f"{name}.weight"
+    if got.dtype != torch.float32 or tuple(got.shape) != tuple(W.shape):
+        raise Refused(f"weight check: {k} is {got.dtype} {tuple(got.shape)}, not float32 {tuple(W.shape)}")
+    W64, A64, B64 = W.double(), A.double(), B.double()
+    if B64.shape[0] != W64.shape[0] or A64.shape[1] != W64.shape[1]:
+        raise Refused(f"weight check: {name}: B {tuple(B.shape)} @ A {tuple(A.shape)} does not fit W {tuple(W.shape)}")
+    r = A64.shape[0]
+    update = scale * (B64 @ A64)
+    e = W64 + update
+    spread = scale * (B64.abs() @ A64.abs())
+    bound = WEIGHT_SLACK * U32 * (e.abs() + (r + 2) * spread) + SUBNORMAL
+    dev = (got.detach().double() - e).abs()
+    f = float((dev / bound).max())
+    u = float((dev / _ulp32(W64.abs() + spread)).max())
+    a = float(dev.max())
+    if not f <= 1.0:  # NaN refuses too
+        raise Refused(f"weight check: {k} deviates from W + {scale:g}*(B@A) by up to {a:.3g} ({u:.3g} ulp, "
+                      f"{f:.3g}x the float32 rounding bound) ({WEIGHT_CHECK_RULE}); not saved")
+    return {"bound_fraction": f, "ulps": u, "abs_deviation": a, "max_abs_update": float(update.abs().max())}
+
+
+def _merge_layer(name: str, layer) -> None:
+    """peft's own per-layer merge (what ``merge_and_unload`` calls for each layer); a merge peft cannot do refuses."""
+    try:
+        layer.merge(adapter_names=["default"])
+    except NotImplementedError as e:
+        raise Refused(f"peft cannot merge {name}: {e}") from e
+
+
+def _unload(peft_model):
+    """The base model with the (already merged) LoRA layers replaced by their base layers: with every layer merged,
+    the model ``merge_and_unload`` returns."""
+    return peft_model.unload()
+
+
+def merge_checked(peft_model, factors: dict, scale: float) -> dict:
+    """Merge layer by layer, each checked against its factors right after its merge; one base weight is cloned at a
+    time (peak extra memory: one module, not the model). Returns the per-module summary."""
+    layers = lora_layers(peft_model)
+    try:
+        peft_model.base_model._check_merge_allowed()
+    except ValueError as e:
+        raise Refused(f"peft refuses to merge this adapter: {e}") from e
+    checked, worst, max_abs, max_ulps, max_update = [], None, 0.0, 0.0, 0.0
+    for m in sorted(factors):
+        layer = layers[m]
+        W = layer.get_base_layer().weight.detach().float().clone()
+        _merge_layer(m, layer)
+        st = check_module(m, layer.get_base_layer().weight, W, *factors[m], scale)
+        del W
+        checked.append(m)
+        if worst is None or st["bound_fraction"] > worst["bound_fraction"]:
+            worst = {"module": m, **{k: st[k] for k in ("bound_fraction", "ulps", "abs_deviation")}}
+        max_abs, max_ulps = max(max_abs, st["abs_deviation"]), max(max_ulps, st["ulps"])
+        max_update = max(max_update, st["max_abs_update"])
+    if set(checked) != set(factors) or len(checked) != len(factors):
+        raise Refused(f"weight check: checked {len(checked)} modules, the adapter has {len(factors)}: "
+                      f"{sorted(set(factors) - set(checked))[:5]} unchecked")
+    return {"rule": WEIGHT_CHECK_RULE, "bound_why": WEIGHT_BOUND_WHY, "scale": scale, "modules_checked": len(checked),
+            "max_bound_fraction": worst["bound_fraction"] if worst else 0.0,
+            "worst_module": worst and worst["module"],
+            "worst_module_ulps": worst and worst["ulps"],
+            "worst_module_abs_deviation": worst and worst["abs_deviation"],
+            "max_abs_deviation_any_module": max_abs, "max_ulps_any_module": max_ulps, "max_abs_update": max_update}
+
+
+def model_check(merged, snap: dict) -> int:
+    """The merged model's state-dict keys equal the base's, and every tensor the adapter does not target is
+    bit-identical to the base; returns the number of such tensors."""
     sd = merged.state_dict()
-    want_keys = set(snap["weights"]) | set(snap["hashes"])
+    want_keys = set(snap["targets"]) | set(snap["hashes"])
     if set(sd) != want_keys:
         raise Refused(f"weight check: the merged state-dict keys differ from the base's: missing "
                       f"{sorted(want_keys - set(sd))[:5]}, extra {sorted(set(sd) - want_keys)[:5]}")
-    worst = {"ulps": 0.0, "bound_fraction": 0.0, "abs": 0.0, "module": None}
-    max_update = 0.0
-    for m, (A, B) in sorted(factors.items()):
-        k = f"{m}.weight"
-        got = sd[k]
-        if got.dtype != torch.float32 or got.shape != snap["weights"][k].shape:
-            raise Refused(f"weight check: {k} is {got.dtype} {tuple(got.shape)}, not float32 "
-                          f"{tuple(snap['weights'][k].shape)}")
-        W, A64, B64 = snap["weights"][k].double(), A.double(), B.double()
-        if B64.shape[0] != W.shape[0] or A64.shape[1] != W.shape[1]:
-            raise Refused(f"weight check: {m}: B {tuple(B.shape)} @ A {tuple(A.shape)} does not fit W {tuple(W.shape)}")
-        r = A64.shape[0]
-        update = scale * (B64 @ A64)
-        e = W + update
-        spread = scale * (B64.abs() @ A64.abs())
-        bound = WEIGHT_SLACK * U32 * (e.abs() + (r + 1) * spread) + SUBNORMAL
-        dev = (got.double() - e).abs()
-        frac = dev / bound
-        ulps = dev / _ulp32(W.abs() + spread)
-        f, u, a = float(frac.max()), float(ulps.max()), float(dev.max())
-        max_update = max(max_update, float(update.abs().max()))
-        if not f <= 1.0:
-            raise Refused(f"weight check: {k} deviates from W + {scale:g}*(B@A) by up to {a:.3g} ({u:.3g} ulp, "
-                          f"{f:.3g}x the float32 rounding bound) ({WEIGHT_CHECK_RULE}); not saved")
-        if f > worst["bound_fraction"]:
-            worst.update(bound_fraction=f, module=m)
-        worst["ulps"], worst["abs"] = max(worst["ulps"], u), max(worst["abs"], a)
     changed = sorted(k for k, h in snap["hashes"].items() if _tensor_sha256(sd[k]) != h)
     if changed:
         raise Refused(f"weight check: tensors the adapter does not target changed in the merge: {changed[:5]} "
                       f"({WEIGHT_CHECK_RULE}); not saved")
-    return {"rule": WEIGHT_CHECK_RULE, "bound_why": WEIGHT_BOUND_WHY, "scale": scale,
-            "modules_checked": len(factors), "non_target_tensors_identical": len(snap["hashes"]),
-            "max_abs_deviation": worst["abs"], "max_ulps": worst["ulps"],
-            "max_bound_fraction": worst["bound_fraction"], "worst_module": worst["module"],
-            "max_abs_update": max_update}
+    return len(snap["hashes"])
 
 
-def logits_check(got, ref) -> float:
+def logits_tolerance(effect: float) -> float:
+    return MERGE_ATOL + MERGE_RTOL * effect
+
+
+def logits_check(got, ref, effect: float) -> float:
     diff = float((got - ref).abs().max())
-    if not diff <= MERGE_ATOL:
-        raise Refused(f"the merged model's logits differ from the adapter-on-base model's by {diff:.3g} > "
-                      f"{MERGE_ATOL} ({MERGE_CHECK_RULE}); not saved")
+    tol = logits_tolerance(effect)
+    if not diff <= tol:
+        raise Refused(f"the merged model's logits differ from the adapter-on-base model's by {diff:.3g} > {tol:.3g} "
+                      f"(adapter effect {effect:.3g}; {MERGE_CHECK_RULE}); not saved")
     return diff
 
 
 def merge_and_check(base, adapter_dir: Path, ids):
-    """Load the adapter at ``adapter_dir`` onto ``base`` (non-trainable, eval), merge, and run both checks. Returns
-    (merged model, adapter-on-base logits, max |merged - adapter-on-base| logits, the weight-check record)."""
+    """Load the adapter at ``adapter_dir`` onto ``base`` (non-trainable, eval), merge it layer by layer under the
+    weight check, unload, and run the model and logits checks. Returns (merged model, adapter-on-base logits,
+    max |merged - adapter-on-base| logits, the adapter's logit effect, the weight-check record)."""
     import peft
     factors = adapter_factors(adapter_dir)
     snap = base_snapshot(base, factors)
+    base_logits = logits(base, ids)
     peft_model = peft.PeftModel.from_pretrained(base, str(adapter_dir), is_trainable=False)
     peft_model.eval()
     scale = lora_scale(peft_model)
     module_set_check(set(factors), lora_modules(peft_model))
     ref = logits(peft_model, ids)
-    merged = peft_model.merge_and_unload()
+    weights = merge_checked(peft_model, factors, scale)
+    merged = _unload(peft_model)
     merged.eval()
-    weights = weight_check(merged, snap, factors, scale)
-    diff = logits_check(logits(merged, ids), ref)
-    return merged, ref, diff, weights
+    weights["non_target_tensors_identical"] = model_check(merged, snap)
+    effect = float((ref - base_logits).abs().max())
+    diff = logits_check(logits(merged, ids), ref, effect)
+    return merged, ref, diff, effect, weights
 
 
 def _merge_from_copy(run: SC.TrainedRun, base, ids, adir: Path):
     """Hash what is opened: the adapter is copied into ``adir``, the copy must hash to the training record, and
     peft loads the copy (a swap-and-restore of the run's files cannot reach the merge). Returns (merged model,
-    adapter-on-base logits, max |merged - adapter-on-base|, the weight-check record, the adapter sha256 re-read
-    after merging)."""
+    adapter-on-base logits, max |merged - adapter-on-base|, the adapter's logit effect, the weight-check record, the
+    adapter sha256 re-read after merging)."""
     copy = adir / L.ADAPTER_DIR
     shutil.copytree(run.adapter_dir, copy)
     if L.adapter_sha256(copy) != run.adapter_sha256:
         raise Refused(f"{run.adapter_dir}: the adapter copied for the merge does not hash to the training record "
                       f"{run.adapter_sha256}")
-    merged, ref, diff, weights = merge_and_check(base, copy, ids)
+    merged, ref, diff, effect, weights = merge_and_check(base, copy, ids)
     after = L.adapter_sha256(copy)
     if after != run.adapter_sha256 or L.adapter_sha256(run.adapter_dir) != run.adapter_sha256:
         raise Refused(f"{run.adapter_dir}: the adapter changed while it was merged ({after} != {run.adapter_sha256})")
-    return merged, ref, diff, weights, after
+    return merged, ref, diff, effect, weights, after
 
 
 def merge(run_dir: str, out_dir: str, *, require_confirmatory: bool = False, model=None,
@@ -413,10 +498,9 @@ def merge(run_dir: str, out_dir: str, *, require_confirmatory: bool = False, mod
     base = load_base(run) if model is None else model.float()
     base.eval()
     ids = synthetic_ids(base.config.vocab_size)
-    base_logits = logits(base, ids)
     adir = Path(tempfile.mkdtemp(prefix="merge-adapter-"))
     try:
-        merged, ref, diff, weights, after = _merge_from_copy(run, base, ids, adir)
+        merged, ref, diff, effect, weights, after = _merge_from_copy(run, base, ids, adir)
     finally:
         shutil.rmtree(adir, ignore_errors=True)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -447,8 +531,9 @@ def merge(run_dir: str, out_dir: str, *, require_confirmatory: bool = False, mod
                      "files_check": files_check},
             "merge_dtype": MERGE_DTYPE, "dtype": SAVE_DTYPE, "dtype_why": SAVE_DTYPE_WHY,
             "files": file_hashes(tmp),
-            "check": {"rule": MERGE_CHECK_RULE, "atol": MERGE_ATOL, "max_abs_logit_diff": diff,
-                      "adapter_effect_max_abs_logit_diff": float((ref - base_logits).abs().max()),
+            "check": {"rule": MERGE_CHECK_RULE, "atol": MERGE_ATOL, "rtol": MERGE_RTOL,
+                      "tolerance": logits_tolerance(effect), "max_abs_logit_diff": diff,
+                      "adapter_effect_max_abs_logit_diff": effect,
                       "saved_tensors_equal": True, "saved_max_abs_logit_diff": saved_diff, "weights": weights},
             "versions": PR.versions(), "git_commit": commit, "git_dirty": dirty,
             "confirmatory": confirmatory, "not_confirmatory_because": why}
@@ -476,7 +561,8 @@ def main(argv=None, **inject) -> int:
     except Refused as e:
         print(f"merge_adapter: {e}", file=sys.stderr)
         return 2
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, T.TrackingError) as e:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, NotImplementedError,
+            T.TrackingError) as e:
         print(f"merge_adapter: {type(e).__name__}: {e}", file=sys.stderr)  # a refusal, not a traceback
         return 2
     print(json.dumps({"out": str(Path(a.out).resolve()), "files": rec["files"], "confirmatory": rec["confirmatory"]},
