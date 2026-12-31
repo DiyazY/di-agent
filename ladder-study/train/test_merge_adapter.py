@@ -123,14 +123,56 @@ class TestMerge(Tier1Fixture):
 
     def test_adapter_rehashed_after_merging(self):
         run = self.run_dir()
-        real = L.adapter_sha256
-        n = []
+        real = MA.logits
+        calls = []
 
-        def changing(d):
-            n.append(1)
-            return real(d) if len(n) < 3 else "0" * 64  # verify, load_adapter, then the post-merge re-hash
-        with mock.patch.object(L, "adapter_sha256", side_effect=changing):
+        def tamper(model, ids):  # the run's adapter changes while the merged model is computed
+            calls.append(1)
+            if len(calls) == 3:
+                (run / "adapter" / "late.txt").write_text("x")
+            return real(model, ids)
+        with mock.patch.object(MA, "logits", side_effect=tamper):
             self.assertRefused(lambda: self.merge(run), "the adapter changed while it was merged")
+        self.assertFalse((self.root / "merged").exists())
+
+    def test_adapter_rehashed_before_merge_json_is_written(self):  # review 68 M6
+        run = self.run_dir()
+        real = MA.file_hashes
+
+        def tamper(d):
+            (run / "adapter" / "late.txt").write_text("x")
+            return real(d)
+        with mock.patch.object(MA, "file_hashes", side_effect=tamper):
+            self.assertRefused(lambda: self.merge(run), "the adapter changed while the merged checkpoint was saved")
+        self.assertFalse((self.root / "merged").exists())
+
+    def test_the_merged_adapter_is_the_hashed_copy(self):  # review 68 L2: hash what is opened
+        run = self.run_dir()
+        real = MA.shutil.copytree
+
+        def tampered_copy(src, dst, *a, **k):
+            out = real(src, dst, *a, **k)
+            (Path(dst) / "swapped.txt").write_text("x")
+            return out
+        with mock.patch.object(MA.shutil, "copytree", side_effect=tampered_copy):
+            self.assertRefused(lambda: self.merge(run), "the adapter copied for the merge does not hash")
+
+    def test_dirty_tree_is_not_confirmatory(self):  # review 68 M8
+        run = self.run_dir()
+        with mock.patch.object(MA.T, "_git_info", return_value=("0" * 40, True)):
+            rec = self.merge(run)
+        self.assertTrue(rec["git_dirty"])
+        self.assertIn("this checkout's git tree is dirty: the merge code is not a commit", rec["not_confirmatory_because"])
+        with mock.patch.object(MA.SC, "confirmatory_status", return_value=(True, [])):
+            ok, why = MA.merge_status(None, False, True)
+        self.assertEqual((ok, why), (False, ["this checkout's git tree is dirty: the merge code is not a commit"]))
+
+    def test_unreadable_run_exits_2_not_a_traceback(self):  # review 68 L1
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(MA, "merge", side_effect=OSError("disk gone")):
+            rc = MA.main(["--run", "x", "--out", str(self.root / "m")])
+        self.assertEqual(rc, 2)
+        self.assertIn("merge_adapter: OSError: disk gone", err.getvalue())
 
     def test_cli_refusal_exit_2(self):
         run = self.run_dir()

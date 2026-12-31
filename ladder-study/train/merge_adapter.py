@@ -14,9 +14,11 @@ technique, ``status: finished``, read from the directory it was written to, ``ad
 DPO/GRPO run's warm-start parent verified); whatever it refuses is refused here, with its message.
 
 Steps: the pinned base is loaded at its exact revision (``from_pretrained(repo, revision=<40-hex>)``) in float32 on
-the CPU; the adapter is re-hashed and loaded (``score_checkpoint.load_adapter``: non-trainable, eval mode);
+the CPU; the adapter is copied to a temporary directory, the copy must hash to ``training.adapter_sha256``, and peft
+loads the copy (non-trainable, eval mode), so what is merged is what was hashed;
 ``merge_and_unload()`` folds ``B @ A * scale`` into the base weights in float32; the merged model is saved as
-safetensors in ``SAVE_DTYPE`` (``SAVE_DTYPE_WHY``); the adapter is re-hashed after merging (a change is refused).
+safetensors in ``SAVE_DTYPE`` (``SAVE_DTYPE_WHY``); the copy and the run's adapter are re-hashed after merging and
+the run's adapter again before ``merge.json`` is written (a change is refused).
 
 Numerical check (``MERGE_CHECK_RULE``): on ``N_PROMPTS`` synthetic token sequences (fixed seed, ids drawn from the
 vocabulary; no data file is read) the merged float32 model's logits must equal the adapter-on-base model's within
@@ -35,7 +37,8 @@ reasons it is not (``score_checkpoint.confirmatory_status`` of the training run,
 tree here). ``--require-confirmatory`` refuses a run that would not be, before any model work.
 
 Everything is written to a temporary directory next to ``--out`` and renamed into place; an existing ``--out`` is
-refused; a refusal (``prompting.Refused``) exits 2 with a message and leaves nothing. Tests inject the base model
+refused; a refusal (``prompting.Refused``, or an unreadable input or unwritable ``--out``) exits 2 with a message
+and leaves nothing. Tests inject the base model
 (``model=``); the merge is then never confirmatory.
 """
 
@@ -116,6 +119,32 @@ def merge_status(run: SC.TrainedRun, injected: bool, git_dirty: bool) -> tuple[b
     return not why, why
 
 
+def _merge_from_copy(run: SC.TrainedRun, base, ids, adir: Path):
+    """Hash what is opened: the adapter is copied into ``adir``, the copy must hash to the training record, and
+    peft loads the copy (a swap-and-restore of the run's files cannot reach the merge). Returns (merged model,
+    adapter-on-base logits, max |merged - adapter-on-base|, the adapter sha256 re-read after merging)."""
+    import peft
+    copy = adir / L.ADAPTER_DIR
+    shutil.copytree(run.adapter_dir, copy)
+    if L.adapter_sha256(copy) != run.adapter_sha256:
+        raise Refused(f"{run.adapter_dir}: the adapter copied for the merge does not hash to the training record "
+                      f"{run.adapter_sha256}")
+    peft_model = peft.PeftModel.from_pretrained(base, str(copy), is_trainable=False)
+    peft_model.eval()
+    ref = logits(peft_model, ids)
+    merged = peft_model.merge_and_unload()
+    merged.eval()
+    got = logits(merged, ids)
+    diff = float((got - ref).abs().max())
+    if not diff <= MERGE_ATOL:
+        raise Refused(f"the merged model's logits differ from the adapter-on-base model's by {diff:.3g} > "
+                      f"{MERGE_ATOL} ({MERGE_CHECK_RULE}); not saved")
+    after = L.adapter_sha256(copy)
+    if after != run.adapter_sha256 or L.adapter_sha256(run.adapter_dir) != run.adapter_sha256:
+        raise Refused(f"{run.adapter_dir}: the adapter changed while it was merged ({after} != {run.adapter_sha256})")
+    return merged, ref, diff, after
+
+
 def merge(run_dir: str, out_dir: str, *, require_confirmatory: bool = False, model=None,
           repo_dir=PR.STUDY.parent) -> dict:
     out = Path(out_dir)
@@ -133,18 +162,11 @@ def merge(run_dir: str, out_dir: str, *, require_confirmatory: bool = False, mod
     base.eval()
     ids = synthetic_ids(base.config.vocab_size)
     base_logits = logits(base, ids)
-    peft_model = SC.load_adapter(base, run)
-    ref = logits(peft_model, ids)
-    merged = peft_model.merge_and_unload()
-    merged.eval()
-    got = logits(merged, ids)
-    diff = float((got - ref).abs().max())
-    if not diff <= MERGE_ATOL:
-        raise Refused(f"the merged model's logits differ from the adapter-on-base model's by {diff:.3g} > "
-                      f"{MERGE_ATOL} ({MERGE_CHECK_RULE}); not saved")
-    after = L.adapter_sha256(run.adapter_dir)
-    if after != run.adapter_sha256:
-        raise Refused(f"{run.adapter_dir}: the adapter changed while it was merged ({after} != {run.adapter_sha256})")
+    adir = Path(tempfile.mkdtemp(prefix="merge-adapter-"))
+    try:
+        merged, ref, diff, after = _merge_from_copy(run, base, ids, adir)
+    finally:
+        shutil.rmtree(adir, ignore_errors=True)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".merge-", dir=out.parent))
     try:
@@ -200,6 +222,9 @@ def main(argv=None, **inject) -> int:
         rec = merge(a.run, a.out, require_confirmatory=a.require_confirmatory, **inject)
     except Refused as e:
         print(f"merge_adapter: {e}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, T.TrackingError) as e:
+        print(f"merge_adapter: {type(e).__name__}: {e}", file=sys.stderr)  # a refusal, not a traceback
         return 2
     print(json.dumps({"out": str(Path(a.out).resolve()), "files": rec["files"], "confirmatory": rec["confirmatory"]},
                      sort_keys=True))
